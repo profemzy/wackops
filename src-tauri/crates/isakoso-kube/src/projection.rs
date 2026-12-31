@@ -4,8 +4,20 @@ use isakoso_domain::{
     MaskedSecretKey, OwnerRefSummary, ResourceDetail, ResourceRef, ResourceSummary,
 };
 use kube::api::DynamicObject;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
+
+/// Secret annotations whose values are safe to show. All others are masked, because deploy tools
+/// and platforms store manifest copies and live tokens in Secret annotations.
+const VISIBLE_SECRET_ANNOTATION_PREFIXES: [&str; 7] = [
+    "argocd.argoproj.io/",
+    "kustomize.toolkit.fluxcd.io/",
+    "helm.toolkit.fluxcd.io/",
+    "meta.helm.sh/",
+    "objectset.rio.cattle.io/id",
+    "cert-manager.io/",
+    "kubernetes.io/service-account.",
+];
 
 /// Projects a Kubernetes `DynamicObject` into a canonical `ResourceSummary`.
 ///
@@ -62,7 +74,17 @@ pub fn project_dynamic_object(
     let age_seconds = created_at.map(|ts| (Utc::now() - ts).num_seconds().max(0));
 
     let labels = obj.metadata.labels.clone().unwrap_or_default();
-    let annotations = obj.metadata.annotations.clone().unwrap_or_default();
+    let mut annotations = obj.metadata.annotations.clone().unwrap_or_default();
+    if kind == "Secret" {
+        for (key, value) in &mut annotations {
+            if !VISIBLE_SECRET_ANNOTATION_PREFIXES
+                .iter()
+                .any(|prefix| key.starts_with(prefix))
+            {
+                *value = "<MASKED>".to_string();
+            }
+        }
+    }
     let owner_refs = obj
         .metadata
         .owner_references
@@ -1083,7 +1105,7 @@ pub fn build_resource_detail(
     obj: &DynamicObject,
     events: Vec<EventSummary>,
 ) -> ResourceDetail {
-    let mut summary = project_dynamic_object(context_id, api_version_hint, kind_hint, plural, obj);
+    let summary = project_dynamic_object(context_id, api_version_hint, kind_hint, plural, obj);
     let is_secret = summary.resource_ref.kind == "Secret";
 
     let mut yaml_obj = serde_json::to_value(obj).unwrap_or(Value::Null);
@@ -1112,25 +1134,9 @@ pub fn build_resource_detail(
 
     if let Some(meta) = yaml_obj.get_mut("metadata").and_then(Value::as_object_mut) {
         meta.remove("managedFields");
-        if is_secret
-            && let Some(ann) = meta.get_mut("annotations").and_then(Value::as_object_mut)
-            && ann.contains_key("kubectl.kubernetes.io/last-applied-configuration")
-        {
-            ann.insert(
-                "kubectl.kubernetes.io/last-applied-configuration".to_string(),
-                Value::String("<MASKED>".to_string()),
-            );
+        if is_secret && meta.contains_key("annotations") {
+            meta.insert("annotations".to_string(), json!(summary.annotations));
         }
-    }
-    if is_secret
-        && summary
-            .annotations
-            .contains_key("kubectl.kubernetes.io/last-applied-configuration")
-    {
-        summary.annotations.insert(
-            "kubectl.kubernetes.io/last-applied-configuration".to_string(),
-            "<MASKED>".to_string(),
-        );
     }
 
     let mut secret_keys = None;
@@ -1478,7 +1484,6 @@ fn i32_at(val: &Value, path: &[&str]) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     fn dyn_obj_without_types(val: Value) -> DynamicObject {
         let obj: DynamicObject = serde_json::from_value(val).expect("valid DynamicObject");
@@ -1805,5 +1810,38 @@ mod tests {
             vec![],
         );
         assert!(dep_detail.metrics_note.contains("pod templates"));
+    }
+
+    #[test]
+    fn secret_rows_and_detail_show_only_known_safe_annotation_values() {
+        const LEAK: &str = "RFVNTVktVkFMVUU=";
+        let secret = dyn_obj_without_types(json!({
+            "metadata": {
+                "name": "db",
+                "namespace": "payments",
+                "annotations": {
+                    "argocd.argoproj.io/tracking-id": "payments-app:/Secret:payments/db",
+                    "kubectl.kubernetes.io/last-applied-configuration":
+                        format!("{{\"data\":{{\"password\":\"{LEAK}\"}}}}"),
+                    "objectset.rio.cattle.io/applied": LEAK,
+                    "openshift.io/token-secret.value": LEAK,
+                    "example.com/unknown-tool": LEAK
+                }
+            },
+            "type": "Opaque",
+            "data": { "password": LEAK }
+        }));
+        let ctx = ContextId::new("live");
+        let row = project_dynamic_object(&ctx, "v1", "Secret", "secrets", &secret);
+        let detail = build_resource_detail(&ctx, "v1", "Secret", "secrets", &secret, vec![]);
+
+        for payload in [
+            serde_json::to_string(&row).unwrap(),
+            serde_json::to_string(&detail).unwrap(),
+        ] {
+            assert!(!payload.contains(LEAK), "{payload}");
+            assert!(payload.contains("payments-app:/Secret:payments/db"));
+        }
+        assert_eq!(row.gitops_owner().unwrap().tool, "Argo CD");
     }
 }
