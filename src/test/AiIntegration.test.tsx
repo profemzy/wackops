@@ -391,6 +391,134 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
     expect(container.textContent).not.toContain('\u{E0041}');
   });
 
+  it('AiMarkdown renders verified shorthand/range log citations ([L35], [L1-L4], [L1..L4], [Log L1-L4]) as clickable buttons and keeps fenced code inert', () => {
+    const clicked: string[] = [];
+    const { container } = render(
+      <AiMarkdown
+        markdown={
+          'Startup ok [L1-L4], [L1..L4], [Log L1-L4], spike at [L35], bogus [L999].\n\n```text\n[L35] raw quoted log inside fence\n```'
+        }
+        citations={[
+          {
+            tag: '[L1-L4]',
+            kind: 'log',
+            targetLabel: 'Log L1-L4',
+            logSeq: 1,
+            yamlPath: null,
+            eventReason: null,
+            resourceKind: null,
+            resourceName: null,
+            resourceNamespace: null,
+            verified: true,
+          },
+          {
+            tag: '[L1..L4]',
+            kind: 'log',
+            targetLabel: 'Log L1-L4',
+            logSeq: 1,
+            yamlPath: null,
+            eventReason: null,
+            resourceKind: null,
+            resourceName: null,
+            resourceNamespace: null,
+            verified: true,
+          },
+          {
+            tag: '[Log L1-L4]',
+            kind: 'log',
+            targetLabel: 'Log L1-L4',
+            logSeq: 1,
+            yamlPath: null,
+            eventReason: null,
+            resourceKind: null,
+            resourceName: null,
+            resourceNamespace: null,
+            verified: true,
+          },
+          {
+            tag: '[L35]',
+            kind: 'log',
+            targetLabel: 'Log L35',
+            logSeq: 35,
+            yamlPath: null,
+            eventReason: null,
+            resourceKind: null,
+            resourceName: null,
+            resourceNamespace: null,
+            verified: true,
+          },
+          {
+            tag: '[L999]',
+            kind: 'log',
+            targetLabel: 'Log L999',
+            logSeq: 999,
+            yamlPath: null,
+            eventReason: null,
+            resourceKind: null,
+            resourceName: null,
+            resourceNamespace: null,
+            verified: false,
+          },
+        ]}
+        onClickCitation={(c) => clicked.push(c.tag)}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: '[L1-L4]' }));
+    fireEvent.click(screen.getByRole('button', { name: '[L1..L4]' }));
+    fireEvent.click(screen.getByRole('button', { name: '[Log L1-L4]' }));
+    fireEvent.click(screen.getByRole('button', { name: '[L35]' }));
+    expect(clicked).toEqual(['[L1-L4]', '[L1..L4]', '[Log L1-L4]', '[L35]']);
+    expect(screen.getByText('[L999] (unverified)')).toBeTruthy();
+    expect(container.querySelector('pre code')?.textContent).toContain('[L35] raw quoted log inside fence');
+  });
+
+  it('AiSettingsSection shows inline Enable AI Assistant banner only when a profile exists while AI is disabled', async () => {
+    const saveSettingsSpy = vi.fn(async (next: AiSettings) => next);
+    const refreshSpy = vi.fn(async () => {});
+    setApiClientForTesting(
+      buildMinimalMockApi({
+        saveAiSettings: saveSettingsSpy,
+      }),
+    );
+
+    const { rerender } = render(
+      <AiSettingsSection
+        contexts={[]}
+        settings={defaultAiSettings(false)}
+        profiles={[]}
+        contextPolicies={[]}
+        onRefreshAiState={refreshSpy}
+      />,
+    );
+    expect(screen.queryByRole('button', { name: /Enable AI Assistant now/i })).toBeNull();
+
+    rerender(
+      <AiSettingsSection
+        contexts={[]}
+        settings={defaultAiSettings(false)}
+        profiles={[sampleProfile()]}
+        contextPolicies={[]}
+        onRefreshAiState={refreshSpy}
+      />,
+    );
+    const enableBtn = screen.getByRole('button', { name: /Enable AI Assistant now/i });
+    fireEvent.click(enableBtn);
+    await waitFor(() => expect(saveSettingsSpy).toHaveBeenCalledWith(expect.objectContaining({ enabled: true })));
+    await waitFor(() => expect(refreshSpy).toHaveBeenCalledTimes(1));
+
+    rerender(
+      <AiSettingsSection
+        contexts={[]}
+        settings={defaultAiSettings(true)}
+        profiles={[sampleProfile()]}
+        contextPolicies={[]}
+        onRefreshAiState={refreshSpy}
+      />,
+    );
+    expect(screen.queryByRole('button', { name: /Enable AI Assistant now/i })).toBeNull();
+  });
+
   it('clears write-only API key input immediately after storing and never renders raw secret', async () => {
     const setSecretSpy = vi.fn(async () => ({
       ...sampleProfile(),

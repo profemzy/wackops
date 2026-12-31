@@ -2883,6 +2883,8 @@ dialog::backdrop {
   background: var(--isakoso-bg-sunken);
   border: 1px solid var(--isakoso-border-subtle);
   overflow-x: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
   font-family: var(--isakoso-font-mono);
   font-size: 0.76rem;
   line-height: 1.45;

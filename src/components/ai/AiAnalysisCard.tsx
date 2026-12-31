@@ -447,26 +447,33 @@ export function AiAnalysisCard({
             Evidence Citations (Rust-verified against sent context)
           </span>
           <div className="ai-citation-row">
-            {result.citations.map((cite, idx) =>
-              cite.verified && onClickCitation ? (
-                <button
-                  key={`${cite.tag}-${idx}`}
-                  type="button"
-                  className="ai-citation-chip"
-                  onClick={() => onClickCitation(cite)}
-                >
-                  {cite.targetLabel}
-                </button>
-              ) : (
-                <span
-                  key={`${cite.tag}-${idx}`}
-                  className={`ai-citation-chip${cite.verified ? '' : ' unverified'}`}
-                >
-                  {cite.targetLabel}
-                  {cite.verified ? '' : ' (unverified)'}
-                </span>
-              ),
-            )}
+            {result.citations
+              .filter((cite, idx, arr) => {
+                const dedupKey = `${cite.kind}|${cite.targetLabel}|${cite.verified}`;
+                return (
+                  arr.findIndex((other) => `${other.kind}|${other.targetLabel}|${other.verified}` === dedupKey) === idx
+                );
+              })
+              .map((cite, idx) =>
+                cite.verified && onClickCitation ? (
+                  <button
+                    key={`${cite.tag}-${idx}`}
+                    type="button"
+                    className="ai-citation-chip"
+                    onClick={() => onClickCitation(cite)}
+                  >
+                    {cite.targetLabel}
+                  </button>
+                ) : (
+                  <span
+                    key={`${cite.tag}-${idx}`}
+                    className={`ai-citation-chip${cite.verified ? '' : ' unverified'}`}
+                  >
+                    {cite.targetLabel}
+                    {cite.verified ? '' : ' (unverified)'}
+                  </span>
+                ),
+              )}
           </div>
         </div>
       )}

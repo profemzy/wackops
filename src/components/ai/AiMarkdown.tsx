@@ -278,7 +278,7 @@ function parseBlocks(text: string): BlockNode[] {
 
 // Inline tokenizer: images (blocked), links (inert), inline code, bold, italic, strikethrough, and verified citation tags
 const INLINE_RE =
-  /(!\[[^\]]*\]\([^)]*\))|(\[[^\]]+\]\([^)]*\))|(`[^`\n]+`)|(\*\*[^*\n]+\*\*)|(~~[^~\n]+~~)|(\*[^*\n]+\*)|(\[(?:Log\s+L\d+|YAML\s+[^\]]+|Event:\s*[^\]]+|(?:Pod|Node|Deployment|ReplicaSet|StatefulSet|DaemonSet|Job|CronJob|Service|Ingress|ConfigMap|Secret|PersistentVolumeClaim|Role|ClusterRole|RoleBinding|ClusterRoleBinding|ServiceAccount|NetworkPolicy)\/[A-Za-z0-9._-]+)\])/g;
+  /(!\[[^\]]*\]\([^)]*\))|(\[[^\]]+\]\([^)]*\))|(`[^`\n]+`)|(\*\*[^*\n]+\*\*)|(~~[^~\n]+~~)|(\*[^*\n]+\*)|(\[(?:(?:Log\s+)?L\d+(?:\s*(?:-|\.\.)\s*L?\d+)?|YAML\s+[^\]]+|Event:\s*[^\]]+|(?:Pod|Node|Deployment|ReplicaSet|StatefulSet|DaemonSet|Job|CronJob|Service|Ingress|ConfigMap|Secret|PersistentVolumeClaim|Role|ClusterRole|RoleBinding|ClusterRoleBinding|ServiceAccount|NetworkPolicy)\/[A-Za-z0-9._-]+)\])/g;
 
 function renderInline(
   text: string,

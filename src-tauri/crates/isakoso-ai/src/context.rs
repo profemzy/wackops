@@ -21,7 +21,9 @@ static ANSI_CSI_RE: LazyLock<Regex> =
 static ANSI_OSC_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)").unwrap());
 static INLINE_LOG_CITE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\[Log\s+L(\d+)\]").unwrap());
+    LazyLock::new(|| Regex::new(r"\[(?:(Log)\s+)?L(\d+)(?:\s*(?:-|\.\.)\s*L?(\d+))?\]").unwrap());
+static INLINE_CODE_SPAN_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"`[^`\n]+`").unwrap());
 static INLINE_YAML_CITE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\[YAML\s+([^\]]+)\]").unwrap());
 static INLINE_EVENT_CITE_RE: LazyLock<Regex> =
@@ -824,21 +826,49 @@ fn extract_fenced_yaml_drafts(
     drafts
 }
 
+fn strip_code_spans_and_fences(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_fence = false;
+    for line in text.lines() {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if !in_fence {
+            out.push_str(&INLINE_CODE_SPAN_RE.replace_all(line, ""));
+            out.push('\n');
+        }
+    }
+    out
+}
+
 fn extract_and_verify_citations(text: &str, index: &CitationIndex) -> Vec<AiCitation> {
+    let prose = strip_code_spans_and_fences(text);
     let mut seen = HashSet::new();
     let mut out = Vec::new();
 
-    for caps in INLINE_LOG_CITE_RE.captures_iter(text) {
+    for caps in INLINE_LOG_CITE_RE.captures_iter(&prose) {
         let full = caps[0].to_string();
+        let has_log_prefix = caps.get(1).is_some();
+        // Avoid misclassifying bare OSI terms like [L4] / [L7] in non-log contexts
+        if !has_log_prefix && index.log_seqs.is_empty() {
+            continue;
+        }
         if !seen.insert(full.clone()) {
             continue;
         }
-        let seq = caps[1].parse::<u64>().ok();
+        let start_raw = &caps[2];
+        let start_seq = start_raw.parse::<u64>().ok();
+        let range_match = caps.get(3);
+        let target_label = match range_match {
+            Some(end_m) => format!("Log L{start_raw}-L{}", end_m.as_str()),
+            None => format!("Log L{start_raw}"),
+        };
         let mut cite = AiCitation {
             tag: full,
             kind: "log".into(),
-            target_label: format!("Log L{}", &caps[1]),
-            log_seq: seq,
+            target_label,
+            log_seq: start_seq,
             yaml_path: None,
             event_reason: None,
             resource_kind: None,
@@ -847,10 +877,18 @@ fn extract_and_verify_citations(text: &str, index: &CitationIndex) -> Vec<AiCita
             verified: false,
         };
         index.verify_citation(&mut cite);
+        if let Some(end_m) = range_match {
+            cite.verified = match (start_seq, end_m.as_str().parse::<u64>().ok()) {
+                (Some(start), Some(end)) => {
+                    cite.verified && end >= start && index.log_seqs.contains(&end)
+                }
+                _ => false,
+            };
+        }
         out.push(cite);
     }
 
-    for caps in INLINE_YAML_CITE_RE.captures_iter(text) {
+    for caps in INLINE_YAML_CITE_RE.captures_iter(&prose) {
         let full = caps[0].to_string();
         if !seen.insert(full.clone()) {
             continue;
@@ -872,7 +910,7 @@ fn extract_and_verify_citations(text: &str, index: &CitationIndex) -> Vec<AiCita
         out.push(cite);
     }
 
-    for caps in INLINE_EVENT_CITE_RE.captures_iter(text) {
+    for caps in INLINE_EVENT_CITE_RE.captures_iter(&prose) {
         let full = caps[0].to_string();
         if !seen.insert(full.clone()) {
             continue;
@@ -894,7 +932,7 @@ fn extract_and_verify_citations(text: &str, index: &CitationIndex) -> Vec<AiCita
         out.push(cite);
     }
 
-    for caps in INLINE_RES_CITE_RE.captures_iter(text) {
+    for caps in INLINE_RES_CITE_RE.captures_iter(&prose) {
         let full = caps[0].to_string();
         if !seen.insert(full.clone()) {
             continue;
@@ -940,15 +978,43 @@ mod tests {
             .insert(("pod".into(), "api-0".into()));
         idx.yaml_text_lower = "spec:\n  containers:\n    - name: api\n      memory: 256Mi\n".into();
 
-        let resp = r#"{"summary":"OOM crash","markdown":"Container died at [Log L188] and [Log L999] with [Event: OOMKilled] and [Event: FakeEvent] on [Pod/api-0] ([YAML spec.containers[0].memory]).","drafts":[{"kind":"delete","title":"Delete pod","rationale":"bad"}]}"#;
+        let resp = r#"{"summary":"OOM crash","markdown":"Container died at [Log L188], [Log L188-L189], [L188-189], [L188..L189], [L188], [L189-L188], [L188-L999], [L188-L99999999999999999999999999], `[L777]`, and [Log L999] with [Event: OOMKilled] and [Event: FakeEvent] on [Pod/api-0] ([YAML spec.containers[0].memory]).\n```text\n[L999] quoted inside code fence\n```\nAfter fence still sees [L189].","drafts":[{"kind":"delete","title":"Delete pod","rationale":"bad"}]}"#;
+        idx.log_seqs.insert(189);
         let ctx = isakoso_domain::ContextId::new("ctx-test");
         let result = parse_and_verify_analysis(resp, "json_schema", &idx, None, &ctx);
         assert!(result.drafts.is_empty());
 
-        let log188 = result.citations.iter().find(|c| c.log_seq == Some(188)).unwrap();
-        assert!(log188.verified);
-        let log999 = result.citations.iter().find(|c| c.log_seq == Some(999)).unwrap();
-        assert!(!log999.verified);
+        assert!(result.citations.iter().find(|c| c.tag == "[Log L188]").unwrap().verified);
+        assert!(result.citations.iter().find(|c| c.tag == "[Log L188-L189]").unwrap().verified);
+        assert!(result.citations.iter().find(|c| c.tag == "[L188-189]").unwrap().verified);
+        assert!(result.citations.iter().find(|c| c.tag == "[L188..L189]").unwrap().verified);
+        assert!(result.citations.iter().find(|c| c.tag == "[L188]").unwrap().verified);
+        assert!(result.citations.iter().find(|c| c.tag == "[L189]").unwrap().verified);
+        // Reversed, partial-missing, and overflowing ranges must NEVER verify
+        assert!(!result.citations.iter().find(|c| c.tag == "[L189-L188]").unwrap().verified);
+        assert!(!result.citations.iter().find(|c| c.tag == "[L188-L999]").unwrap().verified);
+        let overflow = result
+            .citations
+            .iter()
+            .find(|c| c.tag == "[L188-L99999999999999999999999999]")
+            .unwrap();
+        assert!(!overflow.verified);
+        assert!(overflow.target_label.contains("99999999999999999999999999"));
+        assert!(!result.citations.iter().find(|c| c.tag == "[Log L999]").unwrap().verified);
+        // Inline code `[L777]` and fenced `[L999]` must not be extracted as prose citations
+        assert!(!result.citations.iter().any(|c| c.tag == "[L777]"));
+        assert!(!result.citations.iter().any(|c| c.tag == "[L999]"));
+
+        // Bare OSI terms like [L4]/[L7] in non-log contexts must not be misclassified as log citations
+        let no_logs_idx = CitationIndex::default();
+        let net_res = parse_and_verify_analysis(
+            "Envoy routes [L4] TCP and [L7] HTTP traffic.",
+            "prompt_only",
+            &no_logs_idx,
+            None,
+            &ctx,
+        );
+        assert!(net_res.citations.is_empty());
         let oom = result
             .citations
             .iter()

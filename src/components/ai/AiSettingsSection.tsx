@@ -203,6 +203,7 @@ export function AiSettingsSection({
   const [replacingKey, setReplacingKey] = useState(false);
   const [savingProfile, setSavingProfile] = useState(false);
   const [savingKey, setSavingKey] = useState(false);
+  const [togglingEnabled, setTogglingEnabled] = useState(false);
   const [testing, setTesting] = useState(false);
   const [fetchingModels, setFetchingModels] = useState(false);
   const [models, setModels] = useState<AiModelInfo[]>([]);
@@ -269,6 +270,8 @@ export function AiSettingsSection({
   const urlClass = classifyUrlPreview(draft.baseUrl, draft.allowInsecureLanHttp);
 
   const handleToggleEnabled = async (nextEnabled: boolean) => {
+    if (togglingEnabled) return;
+    setTogglingEnabled(true);
     try {
       await getApi().saveAiSettings({ ...settings, enabled: nextEnabled });
       await onRefreshAiState();
@@ -281,6 +284,8 @@ export function AiSettingsSection({
       );
     } catch (err) {
       setFormError(String(err));
+    } finally {
+      setTogglingEnabled(false);
     }
   };
 
@@ -427,6 +432,7 @@ export function AiSettingsSection({
             <input
               type="checkbox"
               checked={settings.enabled}
+              disabled={togglingEnabled}
               onChange={(e) => void handleToggleEnabled(e.target.checked)}
             />
             Enable AI Assistant
@@ -832,6 +838,40 @@ export function AiSettingsSection({
                 )}
               </div>
             </div>
+
+            {profiles.length > 0 && !settings.enabled && (
+              <div
+                className="state-banner info"
+                role="status"
+                style={{
+                  fontSize: '0.8rem',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 10,
+                  flexWrap: 'wrap',
+                }}
+              >
+                <span style={{ flex: '1 1 260px', minWidth: 0 }}>
+                  <strong>
+                    {selectedProfile
+                      ? 'AI profile saved, but AI Assistant is still disabled.'
+                      : 'AI Assistant is currently disabled.'}
+                  </strong>{' '}
+                  Enable it to show AI triage tabs and Explain actions across the app.
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-ai"
+                  style={{ flexShrink: 0 }}
+                  disabled={togglingEnabled}
+                  onClick={() => void handleToggleEnabled(true)}
+                >
+                  <BrainCircuit size={14} aria-hidden="true" />
+                  {togglingEnabled ? 'Enabling...' : 'Enable AI Assistant now'}
+                </button>
+              </div>
+            )}
 
             {testResult && (
               <div
