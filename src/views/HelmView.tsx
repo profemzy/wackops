@@ -13,7 +13,13 @@ import type {
   NamespaceScope,
   RequestState,
 } from '@/types/ipc';
-import { allowsNumericCount, formatRelativeTime, formatUtcTimestamp, scopeLabel } from '@/types/ipc';
+import {
+  allowsNumericCount,
+  formatOutcomeLabel,
+  formatRelativeTime,
+  formatUtcTimestamp,
+  scopeLabel,
+} from '@/types/ipc';
 
 interface HelmViewProps {
   context: ContextInfo | null;
@@ -27,14 +33,6 @@ interface HelmViewProps {
     lastContactAt: string | null,
     error?: ErrorDetail | null,
   ) => void;
-}
-
-function titleCaseStatus(raw: string): string {
-  if (!raw) return 'Unknown';
-  return raw
-    .split(/[-_\s]+/)
-    .map((part) => (part ? part[0]!.toUpperCase() + part.slice(1).toLowerCase() : ''))
-    .join(' ');
 }
 
 export function HelmView({
@@ -133,6 +131,7 @@ export function HelmView({
       id: 'name',
       header: 'Release',
       sortable: true,
+      width: '19%',
       sortValue: (r) => r.name,
       render: (r) => (
         <strong className="mono" title={r.name}>
@@ -144,20 +143,24 @@ export function HelmView({
       id: 'namespace',
       header: 'Namespace',
       sortable: true,
-      width: '150px',
+      width: '17%',
       sortValue: (r) => r.namespace,
-      render: (r) => <span className="mono cell-secondary">{r.namespace}</span>,
+      render: (r) => (
+        <span className="mono cell-secondary" title={r.namespace}>
+          {r.namespace}
+        </span>
+      ),
     },
     {
       id: 'status',
       header: 'Status',
       sortable: true,
-      width: '124px',
+      width: '12%',
       sortValue: (r) => r.status,
       render: (r) => (
         <HealthBadge
           health={r.status === 'deployed' ? 'healthy' : r.status === 'failed' ? 'danger' : 'warning'}
-          label={titleCaseStatus(r.status)}
+          label={formatOutcomeLabel(r.status)}
         />
       ),
     },
@@ -165,7 +168,7 @@ export function HelmView({
       id: 'chart',
       header: 'Chart',
       sortable: true,
-      width: '230px',
+      width: '25%',
       sortValue: (r) => `${r.chartName}-${r.chartVersion}`,
       render: (r) => (
         <span className="mono" title={`${r.chartName}-${r.chartVersion}`}>
@@ -176,15 +179,19 @@ export function HelmView({
     {
       id: 'appVersion',
       header: 'App Version',
-      width: '126px',
-      render: (r) => <span className="mono cell-secondary">{r.appVersion || '-'}</span>,
+      width: '10%',
+      render: (r) => (
+        <span className="mono cell-secondary" title={r.appVersion || undefined}>
+          {r.appVersion || '-'}
+        </span>
+      ),
     },
     {
       id: 'revision',
       header: 'Rev',
       sortable: true,
       type: 'number',
-      width: '72px',
+      width: '7%',
       sortValue: (r) => r.revision,
       render: (r) => <span className="tabular">{r.revision}</span>,
     },
@@ -193,7 +200,7 @@ export function HelmView({
       header: 'Updated',
       sortable: true,
       type: 'number',
-      width: '96px',
+      width: '10%',
       sortValue: (r) => (r.updatedAt ? Date.parse(r.updatedAt) || 0 : 0),
       render: (r) => (
         <span className="tabular cell-secondary" title={r.updatedAt ? formatUtcTimestamp(r.updatedAt) : undefined}>
@@ -265,6 +272,7 @@ export function HelmView({
           getRowId={(r) => `${r.namespace}/${r.name}`}
           selectedRowId={selected ? `${selected.namespace}/${selected.name}` : null}
           onSelectRow={setSelected}
+          defaultSort={{ colId: 'name', dir: 'ascending' }}
           rowHeight={density === 'compact' ? 34 : 40}
           tableLayout="fixed"
           emptyContent={

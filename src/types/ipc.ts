@@ -530,6 +530,13 @@ export function formatUtcTimestamp(iso: string | null | undefined): string {
   return `${dt.getUTCFullYear()}-${pad(dt.getUTCMonth() + 1)}-${pad(dt.getUTCDate())} ${pad(dt.getUTCHours())}:${pad(dt.getUTCMinutes())}:${pad(dt.getUTCSeconds())} UTC`;
 }
 
+export function formatOutcomeLabel(outcome: string | null | undefined): string {
+  if (!outcome) return 'Unknown';
+  const parts = outcome.split(/[-_\s]+/).filter(Boolean);
+  if (parts.length === 0) return 'Unknown';
+  return parts.map((part) => part[0]!.toUpperCase() + part.slice(1).toLowerCase()).join(' ');
+}
+
 export function scopeLabel(scope: NamespaceScope): string {
   if (scope.kind === 'allNamespaces') return 'All namespaces';
   if (scope.kind === 'clusterScoped') return 'Cluster-scoped';

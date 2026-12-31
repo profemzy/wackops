@@ -548,41 +548,43 @@ export function LogViewer({
       )}
 
       <div className="log-viewport-wrap">
-        <div
-          ref={boxRef}
-          className={`code-box log-viewport${wrap ? ' wrap' : ''}`}
-          style={{ fontSize: '12.5px', lineHeight: 1.5 }}
-          onScroll={handleViewportScroll}
-        >
-          {loading && parsedLines.length === 0
-            ? 'Loading container logs from Kubernetes API...'
-            : filteredLines.length === 0
-              ? 'No log lines match the current query.'
-              : filteredLines.map((l) => {
-                  const levelClass =
-                    l.level === 'error'
-                      ? 'log-lvl-err'
-                      : l.level === 'warn'
-                        ? 'log-lvl-warn'
-                        : l.level === 'info'
-                          ? 'log-lvl-info'
-                          : '';
-                  return (
-                    <div key={l.seq} className="log-line">
-                      {showLineNumbers && (
-                        <span className="log-lineno" aria-hidden="true">
-                          {l.seq}
+        <div className="log-viewport-frame">
+          <div
+            ref={boxRef}
+            className={`code-box log-viewport${wrap ? ' wrap' : ''}`}
+            style={{ fontSize: '12.5px', lineHeight: 1.5 }}
+            onScroll={handleViewportScroll}
+          >
+            {loading && parsedLines.length === 0
+              ? 'Loading container logs from Kubernetes API...'
+              : filteredLines.length === 0
+                ? 'No log lines match the current query.'
+                : filteredLines.map((l) => {
+                    const levelClass =
+                      l.level === 'error'
+                        ? 'log-lvl-err'
+                        : l.level === 'warn'
+                          ? 'log-lvl-warn'
+                          : l.level === 'info'
+                            ? 'log-lvl-info'
+                            : '';
+                    return (
+                      <div key={l.seq} className="log-line">
+                        {showLineNumbers && (
+                          <span className="log-lineno" aria-hidden="true">
+                            {l.seq}
+                          </span>
+                        )}
+                        {l.tsDisplay && (
+                          <span className="log-ts">{highlightMatches(l.tsDisplay, query)}</span>
+                        )}
+                        <span className={`log-text ${levelClass}`}>
+                          {highlightMatches(l.body, query)}
                         </span>
-                      )}
-                      {l.tsDisplay && (
-                        <span className="log-ts">{highlightMatches(l.tsDisplay, query)}</span>
-                      )}
-                      <span className={`log-text ${levelClass}`}>
-                        {highlightMatches(l.body, query)}
-                      </span>
-                    </div>
-                  );
-                })}
+                      </div>
+                    );
+                  })}
+          </div>
         </div>
         {!autoScrollLocked && hasOverflow && (
           <button

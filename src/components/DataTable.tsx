@@ -12,6 +12,11 @@ export interface ColumnDef<T> {
   render: (row: T) => ReactNode;
 }
 
+export interface DefaultSort {
+  colId: string;
+  dir: 'ascending' | 'descending';
+}
+
 interface DataTableProps<T> {
   caption: string;
   rows: T[];
@@ -20,6 +25,7 @@ interface DataTableProps<T> {
   selectedRowId: string | null;
   onSelectRow: (row: T) => void;
   onSortedRowsChange?: (sortedRows: T[]) => void;
+  defaultSort?: DefaultSort;
   rowHeight?: number;
   tableLayout?: 'auto' | 'fixed';
   emptyContent?: ReactNode;
@@ -35,14 +41,16 @@ export function DataTable<T>({
   selectedRowId,
   onSelectRow,
   onSortedRowsChange,
+  defaultSort,
   rowHeight = 40,
-  tableLayout = 'auto',
+  tableLayout = 'fixed',
   emptyContent,
 }: DataTableProps<T>) {
-  const scrollRef = useRef<HTMLDivElement>(null);
-  const [sortCol, setSortCol] = useState<string | null>(null);
-  const [sortDir, setSortDir] = useState<'ascending' | 'descending'>('ascending');
+  const scrollRef = useRef<HTMLTableSectionElement>(null);
+  const [sortCol, setSortCol] = useState<string | null>(defaultSort?.colId ?? null);
+  const [sortDir, setSortDir] = useState<'ascending' | 'descending'>(defaultSort?.dir ?? 'ascending');
   const [announcement, setAnnouncement] = useState('');
+  const [scrollbarWidth, setScrollbarWidth] = useState(0);
 
   const sortedRows = useMemo(() => {
     if (!sortCol) return rows;
@@ -53,7 +61,7 @@ export function DataTable<T>({
     copy.sort((a, b) => {
       const av = col.sortValue!(a);
       const bv = col.sortValue!(b);
-      if (col.type === 'number' && typeof av === 'number' && typeof bv === 'number') {
+      if (typeof av === 'number' && typeof bv === 'number') {
         return factor * (av - bv);
       }
       return factor * collator.compare(String(av), String(bv));
@@ -64,6 +72,28 @@ export function DataTable<T>({
   useEffect(() => {
     onSortedRowsChange?.(sortedRows);
   }, [sortedRows, onSortedRowsChange]);
+
+  // Keep header right-padding aligned with body vertical scrollbar width so the scrollbar starts
+  // strictly below the header bottom border without shifting column alignment.
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const measure = () => {
+      const w = Math.max(0, el.offsetWidth - el.clientWidth);
+      setScrollbarWidth((prev) => (prev === w ? prev : w));
+    };
+    measure();
+    const raf = window.requestAnimationFrame(measure);
+    if (typeof ResizeObserver === 'undefined') {
+      return () => window.cancelAnimationFrame(raf);
+    }
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => {
+      window.cancelAnimationFrame(raf);
+      ro.disconnect();
+    };
+  }, [rows.length, columns.length, rowHeight]);
 
   const virtualizer = useVirtualizer({
     count: sortedRows.length,
@@ -140,17 +170,19 @@ export function DataTable<T>({
       <div role="status" aria-live="polite" className="visually-hidden">
         {announcement}
       </div>
-      <div
-        ref={scrollRef}
-        className="table-scroll"
-        role="region"
-        aria-label={caption}
-        tabIndex={0}
-      >
-        <table className={`data-table${tableLayout === 'fixed' ? ' fixed-layout' : ''}`} aria-label={caption}>
+      <div className="table-viewport" role="region" aria-label={caption}>
+        <table
+          role="table"
+          className={`data-table data-table-split${tableLayout === 'fixed' ? ' fixed-layout' : ''}`}
+          aria-label={caption}
+        >
           <caption className="visually-hidden">{caption}</caption>
-          <thead>
-            <tr>
+          <thead
+            role="rowgroup"
+            className="data-table-head"
+            style={scrollbarWidth > 0 ? { paddingRight: `${scrollbarWidth}px` } : undefined}
+          >
+            <tr role="row" className="data-table-tr">
               {columns.map((col) => {
                 const isSorted = sortCol === col.id;
                 const cellClass =
@@ -162,6 +194,7 @@ export function DataTable<T>({
                 return (
                   <th
                     key={col.id}
+                    role="columnheader"
                     scope="col"
                     className={cellClass}
                     style={col.width ? { width: col.width } : undefined}
@@ -194,9 +227,9 @@ export function DataTable<T>({
               })}
             </tr>
           </thead>
-          <tbody>
+          <tbody ref={scrollRef} role="rowgroup" className="data-table-body">
             {topPad > 0 && (
-              <tr aria-hidden="true">
+              <tr aria-hidden="true" className="data-table-spacer">
                 <td colSpan={columns.length} style={{ height: `${topPad}px`, padding: 0, border: 0 }} />
               </tr>
             )}
@@ -212,7 +245,8 @@ export function DataTable<T>({
                     if (el) rowRefs.current.set(rowId, el);
                     else rowRefs.current.delete(rowId);
                   }}
-                  className={`data-row${isSelected ? ' selected' : ''}`}
+                  role="row"
+                  className={`data-row data-table-tr${isSelected ? ' selected' : ''}`}
                   data-selected={isSelected ? 'true' : undefined}
                   style={{ height: `${rowHeight}px` }}
                   tabIndex={0}
@@ -227,7 +261,12 @@ export function DataTable<T>({
                           ? 'col-actions'
                           : undefined;
                     return (
-                      <td key={col.id} className={cellClass}>
+                      <td
+                        key={col.id}
+                        role="cell"
+                        className={cellClass}
+                        style={col.width ? { width: col.width } : undefined}
+                      >
                         {col.render(row)}
                       </td>
                     );
@@ -236,7 +275,7 @@ export function DataTable<T>({
               );
             })}
             {bottomPad > 0 && (
-              <tr aria-hidden="true">
+              <tr aria-hidden="true" className="data-table-spacer">
                 <td colSpan={columns.length} style={{ height: `${bottomPad}px`, padding: 0, border: 0 }} />
               </tr>
             )}

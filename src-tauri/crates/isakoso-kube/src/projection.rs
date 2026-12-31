@@ -1164,11 +1164,7 @@ pub fn build_resource_detail(
 
     let yaml = serde_yaml_ng::to_string(&yaml_obj).unwrap_or_else(|_| "# YAML render error".into());
     let conditions = extract_conditions(&obj.data);
-    let metrics_note = if supports_runtime_metrics(&summary.resource_ref.kind) {
-        "Live CPU/Memory utilization is not queried (metrics-server API not enabled); inspect container spec requests/limits below.".to_string()
-    } else {
-        String::new()
-    };
+    let metrics_note = metrics_note_for_kind(&summary.resource_ref.kind).to_string();
 
     ResourceDetail {
         summary,
@@ -1181,11 +1177,19 @@ pub fn build_resource_detail(
     }
 }
 
-fn supports_runtime_metrics(kind: &str) -> bool {
-    matches!(
-        kind,
-        "Node" | "Pod" | "Deployment" | "StatefulSet" | "DaemonSet" | "ReplicaSet"
-    )
+fn metrics_note_for_kind(kind: &str) -> &'static str {
+    match kind {
+        "Node" => {
+            "Live CPU/Memory utilization is not queried (metrics-server API not enabled); inspect node capacity and allocatable specs above and Conditions below."
+        }
+        "Pod" => {
+            "Live CPU/Memory utilization is not queried (metrics-server API not enabled); inspect container spec requests/limits below."
+        }
+        "Deployment" | "StatefulSet" | "DaemonSet" | "ReplicaSet" => {
+            "Live CPU/Memory utilization is not queried (metrics-server API not enabled); inspect pod templates in YAML or individual Pods."
+        }
+        _ => "",
+    }
 }
 
 fn is_failure_container_reason(reason: &str) -> bool {
@@ -1770,5 +1774,36 @@ mod tests {
             summary.summary_fields.get("Checksum").map(String::as_str),
             Some("abc123def456")
         );
+    }
+
+    #[test]
+    fn metrics_note_is_kind_appropriate_for_node_pod_and_workload() {
+        let node = dyn_obj_without_types(json!({
+            "metadata": { "name": "node-1", "uid": "u-node-1" },
+            "status": { "conditions": [{ "type": "Ready", "status": "True" }] }
+        }));
+        let node_detail = build_resource_detail(&ContextId::new("live"), "v1", "Node", "nodes", &node, vec![]);
+        assert!(node_detail.metrics_note.contains("node capacity"));
+        assert!(!node_detail.metrics_note.to_lowercase().contains("container"));
+
+        let pod = dyn_obj_without_types(json!({
+            "metadata": { "name": "api-0", "namespace": "default", "uid": "u-pod-1" },
+            "status": { "phase": "Running" }
+        }));
+        let pod_detail = build_resource_detail(&ContextId::new("live"), "v1", "Pod", "pods", &pod, vec![]);
+        assert!(pod_detail.metrics_note.contains("container spec requests/limits"));
+
+        let dep = dyn_obj_without_types(json!({
+            "metadata": { "name": "web", "namespace": "default", "uid": "u-dep-1" }
+        }));
+        let dep_detail = build_resource_detail(
+            &ContextId::new("live"),
+            "apps/v1",
+            "Deployment",
+            "deployments",
+            &dep,
+            vec![],
+        );
+        assert!(dep_detail.metrics_note.contains("pod templates"));
     }
 }

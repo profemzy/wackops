@@ -22,7 +22,7 @@ import type {
   NamespaceScope,
   ResourceRef,
 } from '@/types/ipc';
-import { allowsNumericCount, formatUtcTimestamp, scopeLabel } from '@/types/ipc';
+import { allowsNumericCount, formatOutcomeLabel, formatUtcTimestamp, scopeLabel } from '@/types/ipc';
 
 interface HomeViewProps {
   context: ContextInfo | null;
@@ -709,7 +709,7 @@ export function HomeView({
                     </div>
                     <HealthBadge
                       health={act.outcome === 'succeeded' ? 'healthy' : act.outcome === 'blocked' ? 'warning' : 'danger'}
-                      label={act.outcome}
+                      label={formatOutcomeLabel(act.outcome)}
                     />
                   </div>
                 ))}

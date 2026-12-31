@@ -49,12 +49,14 @@ const COLUMN_GROUPS: Array<{ id: string; title: string; kinds: string[] }> = [
 
 const CARD_W = 212;
 const CARD_H = 54;
-const SUBCOL_GAP = 22;
-const COL_GAP = 76;
-const ROW_GAP = 14;
+const SUBCOL_GAP = 30;
+const COL_GAP = 84;
+const ROW_GAP = 22;
 const HEADER_Y = 26;
-const PAD_X = 28;
-const PAD_BOTTOM = 64;
+const TOP_BUS_OFFSET = 40;
+const CARDS_TOP_Y = 82;
+const PAD_X = 32;
+const PAD_BOTTOM = 78;
 const OVERVIEW_NODE_LIMIT = 64;
 
 function kindGroupIndex(kind: string): number {
@@ -100,8 +102,71 @@ function compactCardName(name: string, maxLen = 25): string {
 interface PositionedNode {
   node: GraphNode;
   groupIdx: number;
+  subCol: number;
+  subColCount: number;
+  row: number;
   x: number;
   y: number;
+}
+
+/** Build an SVG orthogonal path with clean rounded corners from a sequence of (x, y) waypoints. */
+function buildRoundedOrthogonalPath(pts: Array<[number, number]>, radius = 7): string {
+  if (pts.length < 2) return '';
+  // Collapse consecutive duplicates and collinear midpoints
+  const clean: Array<[number, number]> = [pts[0]!];
+  for (let i = 1; i < pts.length; i += 1) {
+    const prev = clean[clean.length - 1]!;
+    const cur = pts[i]!;
+    if (Math.abs(cur[0] - prev[0]) < 0.5 && Math.abs(cur[1] - prev[1]) < 0.5) continue;
+    clean.push(cur);
+  }
+  const simplified: Array<[number, number]> = [clean[0]!];
+  for (let i = 1; i < clean.length - 1; i += 1) {
+    const a = simplified[simplified.length - 1]!;
+    const b = clean[i]!;
+    const c = clean[i + 1]!;
+    const sameX = Math.abs(a[0] - b[0]) < 0.5 && Math.abs(b[0] - c[0]) < 0.5;
+    const sameY = Math.abs(a[1] - b[1]) < 0.5 && Math.abs(b[1] - c[1]) < 0.5;
+    if (!sameX && !sameY) simplified.push(b);
+  }
+  if (clean.length > 1) {
+    const lastClean = clean[clean.length - 1]!;
+    const prevSimp = simplified[simplified.length - 1]!;
+    if (Math.hypot(lastClean[0] - prevSimp[0], lastClean[1] - prevSimp[1]) >= 0.5) {
+      simplified.push(lastClean);
+    }
+  }
+  if (simplified.length < 2) return '';
+  if (simplified.length === 2) {
+    const [p0, p1] = simplified;
+    return `M ${p0![0].toFixed(1)} ${p0![1].toFixed(1)} L ${p1![0].toFixed(1)} ${p1![1].toFixed(1)}`;
+  }
+
+  let d = `M ${simplified[0]![0].toFixed(1)} ${simplified[0]![1].toFixed(1)}`;
+  for (let i = 1; i < simplified.length - 1; i += 1) {
+    const prev = simplified[i - 1]!;
+    const curr = simplified[i]!;
+    const next = simplified[i + 1]!;
+    const dx1 = curr[0] - prev[0];
+    const dy1 = curr[1] - prev[1];
+    const len1 = Math.hypot(dx1, dy1);
+    const dx2 = next[0] - curr[0];
+    const dy2 = next[1] - curr[1];
+    const len2 = Math.hypot(dx2, dy2);
+    if (len1 < 0.5 || len2 < 0.5) {
+      d += ` L ${curr[0].toFixed(1)} ${curr[1].toFixed(1)}`;
+      continue;
+    }
+    const r = Math.min(radius, len1 / 2, len2 / 2);
+    const pInX = curr[0] - (dx1 / len1) * r;
+    const pInY = curr[1] - (dy1 / len1) * r;
+    const pOutX = curr[0] + (dx2 / len2) * r;
+    const pOutY = curr[1] + (dy2 / len2) * r;
+    d += ` L ${pInX.toFixed(1)} ${pInY.toFixed(1)} Q ${curr[0].toFixed(1)} ${curr[1].toFixed(1)} ${pOutX.toFixed(1)} ${pOutY.toFixed(1)}`;
+  }
+  const last = simplified[simplified.length - 1]!;
+  d += ` L ${last[0].toFixed(1)} ${last[1].toFixed(1)}`;
+  return d;
 }
 
 export function DependencyMapView({
@@ -354,8 +419,8 @@ export function DependencyMapView({
         const sc = Math.floor(idx / maxRowsPerSubCol);
         const row = idx % maxRowsPerSubCol;
         const x = curX + sc * (CARD_W + SUBCOL_GAP);
-        const y = HEADER_Y + 20 + row * (CARD_H + ROW_GAP);
-        positioned.set(node.uid, { node, groupIdx: gi, x, y });
+        const y = CARDS_TOP_Y + row * (CARD_H + ROW_GAP);
+        positioned.set(node.uid, { node, groupIdx: gi, subCol: sc, subColCount: subCols, row, x, y });
         maxRight = Math.max(maxRight, x + CARD_W);
         maxBottom = Math.max(maxBottom, y + CARD_H);
       });
@@ -369,6 +434,7 @@ export function DependencyMapView({
       positioned,
       headers,
       columnBounds,
+      maxBottom,
       width: maxRight + PAD_X,
       height: maxBottom + PAD_BOTTOM,
     };
@@ -728,7 +794,7 @@ export function DependencyMapView({
                       </text>
                     ))}
 
-                    {visibleEdges.map((edge) => {
+                    {visibleEdges.map((edge, edgeIdx) => {
                       const s = layout.positioned.get(edge.sourceUid);
                       const t = layout.positioned.get(edge.targetUid);
                       if (!s || !t) return null;
@@ -741,34 +807,87 @@ export function DependencyMapView({
                       const tx = goingRight ? t.x : t.x + CARD_W;
                       const ty = t.y + CARD_H / 2;
 
-                      // Route through the inter-column gutter cleanly; lift edges that skip columns or
-                      // leave an inner sub-column so paths arc clear of neighboring sibling cards.
                       const sBounds = layout.columnBounds.get(s.groupIdx);
                       const tBounds = layout.columnBounds.get(t.groupIdx);
-                      let d: string;
-                      if (sBounds && tBounds && s.groupIdx !== t.groupIdx) {
-                        const gutterX = goingRight
-                          ? (sBounds.right + tBounds.left) / 2
-                          : (tBounds.right + sBounds.left) / 2;
-                        const skipsColumns = Math.abs(t.groupIdx - s.groupIdx) > 1;
-                        const crossesSubCol = goingRight
-                          ? s.x + CARD_W < sBounds.right - 4 || t.x > tBounds.left + 4
-                          : s.x > sBounds.left + 4 || t.x + CARD_W < tBounds.right - 4;
-                        if (skipsColumns || crossesSubCol) {
-                          const lift = (sy <= ty ? -1 : 1) * (skipsColumns ? 26 : 18);
-                          const cp1x = goingRight ? sx + Math.min(48, (gutterX - sx) * 0.5) : sx - Math.min(48, (sx - gutterX) * 0.5);
-                          const cp2x = goingRight ? tx - Math.min(48, (tx - gutterX) * 0.5) : tx + Math.min(48, (gutterX - tx) * 0.5);
-                          d = `M ${sx} ${sy} C ${cp1x} ${sy + lift}, ${cp2x} ${ty + lift}, ${tx} ${ty}`;
-                        } else {
-                          const cp1x = goingRight ? Math.max(sx + 18, gutterX) : Math.min(sx - 18, gutterX);
-                          const cp2x = goingRight ? Math.min(tx - 18, gutterX) : Math.max(tx + 18, gutterX);
-                          d = `M ${sx} ${sy} C ${cp1x} ${sy}, ${cp2x} ${ty}, ${tx} ${ty}`;
+
+                      // Detect whether any other column tier sits between s.groupIdx and t.groupIdx
+                      const minG = Math.min(s.groupIdx, t.groupIdx);
+                      const maxG = Math.max(s.groupIdx, t.groupIdx);
+                      let hasInterveningTier = false;
+                      for (const gKey of layout.columnBounds.keys()) {
+                        if (gKey > minG && gKey < maxG) {
+                          hasInterveningTier = true;
+                          break;
                         }
-                      } else {
-                        const mx = (sx + tx) / 2;
-                        d = `M ${sx} ${sy} C ${mx} ${sy}, ${mx} ${ty}, ${tx} ${ty}`;
                       }
 
+                      const leavesInnerSubCol = goingRight
+                        ? s.subCol < s.subColCount - 1
+                        : s.subCol > 0;
+                      const entersInnerSubCol = goingRight
+                        ? t.subCol > 0
+                        : t.subCol < t.subColCount - 1;
+                      const sameTier = s.groupIdx === t.groupIdx;
+
+                      let d: string;
+                      if (sameTier && Math.abs(t.subCol - s.subCol) === 1) {
+                        // Adjacent sub-columns in the same tier: cross the empty 30px gutter directly
+                        const gx = (sx + tx) / 2;
+                        d = `M ${sx} ${sy} C ${gx} ${sy}, ${gx} ${ty}, ${tx} ${ty}`;
+                      } else if (!sameTier && !hasInterveningTier && !leavesInnerSubCol && !entersInnerSubCol && sBounds && tBounds) {
+                        // Direct outer-to-outer connection across an empty inter-tier gutter: smooth S-curve
+                        const gutterCenter = goingRight
+                          ? (sBounds.right + tBounds.left) / 2
+                          : (tBounds.right + sBounds.left) / 2;
+                        const laneJitter = ((edgeIdx % 7) - 3) * 4;
+                        const gx = gutterCenter + laneJitter;
+                        d = `M ${sx} ${sy} C ${gx} ${sy}, ${gx} ${ty}, ${tx} ${ty}`;
+                      } else {
+                        // Orthogonal gutter-routed path: exits into the empty vertical sub-column/tier
+                        // gutter, travels horizontally along an unobstructed row-gap or top/bottom
+                        // highway corridor, then enters the target's adjacent vertical gutter.
+                        // Guarantees zero edges pass behind unrelated card bodies.
+                        const vOffsetS = 11 + (edgeIdx % 4) * 3;
+                        const vOffsetT = 11 + ((edgeIdx + 2) % 4) * 3;
+                        const x1 = goingRight ? sx + vOffsetS : sx - vOffsetS;
+                        const x2 = goingRight ? tx - vOffsetT : tx + vOffsetT;
+
+                        let busY: number;
+                        if (hasInterveningTier) {
+                          // Tier-skipping edges route through dedicated top/bottom open highways
+                          const laneSlot = edgeIdx % 5;
+                          if (edge.edgeKind === 'scheduledOn') {
+                            busY = layout.maxBottom + 16 + laneSlot * 7;
+                          } else if (edge.edgeKind === 'serviceSelector' || edge.edgeKind === 'ingressBackend') {
+                            busY = TOP_BUS_OFFSET + laneSlot * 4;
+                          } else {
+                            // Row-gap highway directly above the target row (100% clear across all columns)
+                            busY = t.y - ROW_GAP / 2 + ((edgeIdx % 3) - 1) * 4;
+                          }
+                        } else {
+                          // Inner sub-column or same-tier connection: route via the empty horizontal
+                          // row-gap channel directly above (or below) the target card.
+                          const gapLane = ((edgeIdx % 3) - 1) * 4;
+                          busY =
+                            sy <= ty
+                              ? t.y - ROW_GAP / 2 + gapLane
+                              : t.y + CARD_H + ROW_GAP / 2 + gapLane;
+                        }
+
+                        d = buildRoundedOrthogonalPath(
+                          [
+                            [sx, sy],
+                            [x1, sy],
+                            [x1, busY],
+                            [x2, busY],
+                            [x2, ty],
+                            [tx, ty],
+                          ],
+                          7,
+                        );
+                      }
+
+                      const cleanTitle = `${edge.provenanceDetail} (${edge.provenanceField})`.replace(/->/g, '→');
                       return (
                         <path
                           key={edge.id}
@@ -776,9 +895,9 @@ export function DependencyMapView({
                           fill="none"
                           stroke={meta.color}
                           strokeWidth={highlighted ? 2.6 : 1.5}
-                          strokeOpacity={selectedNode ? (highlighted ? 0.96 : 0.16) : 0.78}
+                          strokeOpacity={selectedNode ? (highlighted ? 0.96 : 0.16) : 0.8}
                         >
-                          <title>{`${edge.provenanceDetail} (${edge.provenanceField})`}</title>
+                          <title>{cleanTitle}</title>
                         </path>
                       );
                     })}
@@ -906,7 +1025,7 @@ export function DependencyMapView({
                     {selectedEdges.hostedOrDependents.map((e) => (
                       <li key={e.id} style={{ marginBottom: 4 }}>
                         <span className="mono">{e.sourceLabel}</span> - {e.provenanceDetail} (
-                        <code>{e.provenanceField}</code>)
+                        <code>{e.provenanceField.replace(/->/g, '→')}</code>)
                       </li>
                     ))}
                   </ul>
@@ -924,7 +1043,7 @@ export function DependencyMapView({
                     {selectedEdges.outgoing.map((e) => (
                       <li key={e.id} style={{ marginBottom: 4 }}>
                         <span className="mono">{e.targetLabel}</span> - {e.provenanceDetail} (
-                        <code>{e.provenanceField}</code>)
+                        <code>{e.provenanceField.replace(/->/g, '→')}</code>)
                       </li>
                     ))}
                   </ul>

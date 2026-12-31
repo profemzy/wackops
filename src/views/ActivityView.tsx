@@ -4,7 +4,7 @@ import { getApi } from '@/api/client';
 import { DataTable, type ColumnDef } from '@/components/DataTable';
 import { HealthBadge } from '@/components/StatusBadge';
 import type { ActivityEntry, ContextInfo } from '@/types/ipc';
-import { formatUtcTimestamp } from '@/types/ipc';
+import { formatOutcomeLabel, formatUtcTimestamp } from '@/types/ipc';
 
 interface ActivityViewProps {
   activeContext: ContextInfo | null;
@@ -41,8 +41,8 @@ export function ActivityView({ activeContext, density = 'comfortable' }: Activit
       id: 'timestamp',
       header: 'Timestamp (UTC)',
       sortable: true,
-      width: '152px',
-      sortValue: (e) => e.timestamp,
+      width: '16%',
+      sortValue: (e) => Date.parse(e.timestamp) || 0,
       render: (e) => (
         <span className="tabular cell-secondary" title={e.timestamp}>
           {formatUtcTimestamp(e.timestamp)}
@@ -53,7 +53,7 @@ export function ActivityView({ activeContext, density = 'comfortable' }: Activit
       id: 'context',
       header: 'Context',
       sortable: true,
-      width: '148px',
+      width: '18%',
       sortValue: (e) => e.contextId,
       render: (e) => {
         const isDemo = e.contextId.toLowerCase().startsWith('demo');
@@ -75,7 +75,7 @@ export function ActivityView({ activeContext, density = 'comfortable' }: Activit
       id: 'target',
       header: 'Resource',
       sortable: true,
-      width: '190px',
+      width: '20%',
       sortValue: (e) => `${e.kind}/${e.name}`,
       render: (e) => (
         <span className="mono" title={`${e.kind}/${e.name}${e.namespace ? ` (${e.namespace})` : ''}`}>
@@ -87,7 +87,7 @@ export function ActivityView({ activeContext, density = 'comfortable' }: Activit
       id: 'action',
       header: 'Action',
       sortable: true,
-      width: '96px',
+      width: '9%',
       sortValue: (e) => e.action,
       render: (e) => <strong>{e.action}</strong>,
     },
@@ -95,18 +95,19 @@ export function ActivityView({ activeContext, density = 'comfortable' }: Activit
       id: 'outcome',
       header: 'Outcome',
       sortable: true,
-      width: '126px',
+      width: '12%',
       sortValue: (e) => e.outcome,
       render: (e) => (
         <HealthBadge
           health={e.outcome === 'succeeded' ? 'healthy' : e.outcome === 'blocked' ? 'warning' : 'danger'}
-          label={e.outcome}
+          label={formatOutcomeLabel(e.outcome)}
         />
       ),
     },
     {
       id: 'summary',
       header: 'Summary (Redacted)',
+      width: '17%',
       render: (e) => (
         <span title={e.errorMessage ? `${e.summary} - ${e.errorMessage}` : e.summary}>
           {e.summary}
@@ -117,7 +118,7 @@ export function ActivityView({ activeContext, density = 'comfortable' }: Activit
     {
       id: 'correlation',
       header: 'Ref',
-      width: '84px',
+      width: '8%',
       render: (e) => (
         <span className="mono cell-secondary" style={{ fontSize: '0.74rem' }} title={e.correlationId}>
           {e.correlationId ? e.correlationId.slice(0, 8) : '-'}
@@ -158,6 +159,7 @@ export function ActivityView({ activeContext, density = 'comfortable' }: Activit
         getRowId={(e) => e.id}
         selectedRowId={selectedId}
         onSelectRow={(e) => setSelectedId(e.id)}
+        defaultSort={{ colId: 'timestamp', dir: 'descending' }}
         rowHeight={density === 'compact' ? 34 : 40}
         tableLayout="fixed"
         emptyContent={

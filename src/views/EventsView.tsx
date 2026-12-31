@@ -135,7 +135,7 @@ export function EventsView({
       id: 'type',
       header: 'Type',
       sortable: true,
-      width: '104px',
+      width: '11%',
       sortValue: (e) => e.eventType,
       render: (e) => (
         <HealthBadge health={e.eventType === 'Warning' ? 'warning' : 'info'} label={e.eventType} />
@@ -145,7 +145,7 @@ export function EventsView({
       id: 'reason',
       header: 'Reason',
       sortable: true,
-      width: '148px',
+      width: '13%',
       sortValue: (e) => e.reason,
       render: (e) => (
         <strong className="mono" title={e.reason}>
@@ -157,7 +157,7 @@ export function EventsView({
       id: 'object',
       header: 'Object',
       sortable: true,
-      width: '210px',
+      width: '19%',
       sortValue: (e) => `${e.involvedKind}/${e.involvedName}`,
       render: (e) => (
         <span className="mono" title={`${e.involvedKind}/${e.involvedName}`}>
@@ -169,7 +169,7 @@ export function EventsView({
       id: 'namespace',
       header: 'Namespace',
       sortable: true,
-      width: '126px',
+      width: '12%',
       sortValue: (e) => e.involvedNamespace ?? '',
       render: (e) => <span className="mono cell-secondary">{e.involvedNamespace ?? '-'}</span>,
     },
@@ -178,7 +178,7 @@ export function EventsView({
       header: 'Count',
       sortable: true,
       type: 'number',
-      width: '80px',
+      width: '8%',
       sortValue: (e) => e.count,
       render: (e) => <span className="tabular">{e.count}</span>,
     },
@@ -187,7 +187,7 @@ export function EventsView({
       header: 'Last Seen',
       sortable: true,
       type: 'number',
-      width: '96px',
+      width: '11%',
       sortValue: (e) => {
         const ts = e.lastSeen ?? e.firstSeen;
         return ts ? Date.parse(ts) || 0 : 0;
@@ -204,6 +204,7 @@ export function EventsView({
     {
       id: 'message',
       header: 'Message',
+      width: '26%',
       render: (e) => <span title={e.message}>{e.message}</span>,
     },
   ];
@@ -283,6 +284,7 @@ export function EventsView({
           getRowId={(e) => e.uid}
           selectedRowId={selectedId}
           onSelectRow={(e) => setSelectedId((prev) => (prev === e.uid ? null : e.uid))}
+          defaultSort={{ colId: 'lastSeen', dir: 'descending' }}
           rowHeight={density === 'compact' ? 34 : 40}
           tableLayout="fixed"
           emptyContent={

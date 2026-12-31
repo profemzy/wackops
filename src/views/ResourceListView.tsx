@@ -1180,14 +1180,18 @@ export function ResourceListView({
                 type="button"
                 role="tab"
                 aria-selected={idx === tabIdx}
+                aria-label={typeof tabCount === 'number' ? `${t.label} (${tabCount})` : t.label}
                 className="tab-btn"
                 onClick={() => setTabIdx(idx)}
               >
                 {t.label}
                 {typeof tabCount === 'number' && (
-                  <span className="tabular" style={{ marginLeft: 5, color: 'var(--isakoso-ink-muted)', fontWeight: 500 }}>
-                    ({tabCount})
-                  </span>
+                  <>
+                    {' '}
+                    <span className="tabular" style={{ marginLeft: 3, color: 'var(--isakoso-ink-muted)', fontWeight: 500 }}>
+                      ({tabCount})
+                    </span>
+                  </>
                 )}
               </button>
             );
@@ -1413,6 +1417,7 @@ export function ResourceListView({
           selectedRowId={selectedUid}
           onSelectRow={(r) => onSelectResource(r.resourceRef)}
           onSortedRowsChange={handleSortedRowsChange}
+          defaultSort={{ colId: 'name', dir: 'ascending' }}
           rowHeight={density === 'compact' ? 34 : 40}
           tableLayout="fixed"
           emptyContent={

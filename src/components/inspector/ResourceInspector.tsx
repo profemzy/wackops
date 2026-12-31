@@ -683,7 +683,12 @@ export function ResourceInspector({
                       color: 'var(--isakoso-ink-muted)',
                     }}
                   >
-                    {detail.metricsNote}
+                    {effectiveKind === 'Node' && /container/i.test(detail.metricsNote)
+                      ? 'Live CPU/Memory utilization is not queried (metrics-server API not enabled); inspect node capacity and allocatable specs above and Conditions below.'
+                      : ['Deployment', 'StatefulSet', 'DaemonSet', 'ReplicaSet'].includes(effectiveKind) &&
+                          /container/i.test(detail.metricsNote)
+                        ? 'Live CPU/Memory utilization is not queried (metrics-server API not enabled); inspect pod templates in YAML or individual Pods.'
+                        : detail.metricsNote}
                   </div>
                 )}
               </div>

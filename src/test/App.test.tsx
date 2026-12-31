@@ -12,7 +12,7 @@ import type {
   UserPreferences,
   WriteModeState,
 } from '@/types/ipc';
-import { formatRelativeTime, formatUtcTimestamp } from '@/types/ipc';
+import { formatOutcomeLabel, formatRelativeTime, formatUtcTimestamp } from '@/types/ipc';
 
 function buildMockApi(options?: { offline?: boolean }): IsakosoApi {
   const offline = Boolean(options?.offline);
@@ -522,6 +522,34 @@ describe('Ìṣàkóso UI truthfulness and safety invariants', () => {
       ingressBackends: [],
     };
     const origList = base.listResources;
+    base.listActivity = async () => [
+      {
+        id: 'act-older',
+        timestamp: '2026-12-31T02:29:38.123456Z',
+        contextId: 'test-ctx-a',
+        namespace: 'payments',
+        kind: 'Pod',
+        name: 'checkout-api-0',
+        action: 'Exec',
+        summary: 'Exec id',
+        outcome: 'succeeded',
+        errorMessage: null,
+        correlationId: '99387f1c-0000',
+      },
+      {
+        id: 'act-newer',
+        timestamp: '2026-12-31T02:29:38.200Z',
+        contextId: 'test-ctx-a',
+        namespace: 'payments',
+        kind: 'Pod',
+        name: 'prom-0',
+        action: 'Delete',
+        summary: 'Delete pod',
+        outcome: 'blocked',
+        errorMessage: null,
+        correlationId: 'f2536127-0000',
+      },
+    ];
     base.listResources = async (id, g, plural, av, scope) => {
       const res = await origList(id, g, plural, av, scope);
       if (plural === 'pods' && res.data) {
@@ -961,6 +989,34 @@ describe('Ìṣàkóso UI truthfulness and safety invariants', () => {
       durationMs: 2,
     });
     const origList = base.listResources;
+    base.listActivity = async () => [
+      {
+        id: 'act-older',
+        timestamp: '2026-12-31T02:29:38.123456Z',
+        contextId: 'test-ctx-a',
+        namespace: 'payments',
+        kind: 'Pod',
+        name: 'checkout-api-0',
+        action: 'Exec',
+        summary: 'Exec id',
+        outcome: 'succeeded',
+        errorMessage: null,
+        correlationId: '99387f1c-0000',
+      },
+      {
+        id: 'act-newer',
+        timestamp: '2026-12-31T02:29:38.200Z',
+        contextId: 'test-ctx-a',
+        namespace: 'payments',
+        kind: 'Pod',
+        name: 'prom-0',
+        action: 'Delete',
+        summary: 'Delete pod',
+        outcome: 'blocked',
+        errorMessage: null,
+        correlationId: 'f2536127-0000',
+      },
+    ];
     base.listResources = async (id, g, plural, av, scope) => {
       if (plural === 'serviceaccounts') {
         return {
@@ -1058,8 +1114,34 @@ describe('Ìṣàkóso UI truthfulness and safety invariants', () => {
     expect(saRow?.textContent).toContain('2');
     expect(saRow?.textContent).toContain('3');
 
-    // Time formatting helpers
+    // Time & outcome formatting helpers
     expect(formatUtcTimestamp('2026-12-31T08:05:09Z')).toBe('2026-12-31 08:05:09 UTC');
     expect(formatRelativeTime(null)).toBe('-');
+    expect(formatOutcomeLabel('succeeded')).toBe('Succeeded');
+    expect(formatOutcomeLabel('blocked')).toBe('Blocked');
+    expect(formatOutcomeLabel('   ')).toBe('Unknown');
+    expect(formatOutcomeLabel('---')).toBe('Unknown');
+
+    // Default sort chevron & epoch sorting on Session Activity + Title Case outcome pills
+    fireEvent.click(screen.getByRole('button', { name: /^Session Activity$/i }));
+    await waitFor(() => {
+      expect(screen.getByRole('columnheader', { name: /Timestamp \(UTC\)/i })).toHaveAttribute(
+        'aria-sort',
+        'descending',
+      );
+    });
+    expect(screen.getByText('Succeeded')).toBeInTheDocument();
+    expect(screen.getByText('Blocked')).toBeInTheDocument();
+    // Fractional timestamp .200Z MUST sort newer (before) .123456Z
+    const activityRows = screen.getAllByRole('row');
+    const firstDataRow = activityRows[1];
+    expect(firstDataRow?.textContent).toContain('prom-0');
+
+    // Workloads sub-tab accessible name includes space before '(' and default ascending Name sort
+    const primaryNav = within(screen.getByRole('navigation', { name: 'Primary' }));
+    fireEvent.click(primaryNav.getByRole('button', { name: /^Workloads\b/i }));
+    await waitFor(() => {
+      expect(screen.getByRole('tab', { name: 'Deployments (1)' })).toBeInTheDocument();
+    });
   });
 });

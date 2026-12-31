@@ -195,7 +195,7 @@ pub fn build_dependency_graph(
                             source_kind: "Service".to_string(),
                             target_kind: "Pod".to_string(),
                             edge_kind: EdgeKind::ServiceSelector,
-                            provenance_field: "Service.spec.selector -> Pod.metadata.labels"
+                            provenance_field: "Service.spec.selector → Pod.metadata.labels"
                                 .to_string(),
                             provenance_detail: format!(
                                 "Service {} selects Pod {}",
