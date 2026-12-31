@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
-import { AlertTriangle, Info, RefreshCw, ShieldAlert } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { ArrowRight, ChevronDown, ChevronRight, Eye, RefreshCw, ShieldAlert, Sparkles } from 'lucide-react';
 import { getApi } from '@/api/client';
 import { HealthBadge } from '@/components/StatusBadge';
 import { RequestStateBanner } from '@/components/RequestStateBanner';
@@ -18,6 +18,7 @@ interface IncidentLensViewProps {
   context: ContextInfo | null;
   generation: Generation;
   scope: NamespaceScope;
+  selectedUid?: string | null;
   onSelectResource: (ref: ResourceRef) => void;
   onFreshness?: (
     contextId: string,
@@ -27,16 +28,64 @@ interface IncidentLensViewProps {
   ) => void;
 }
 
+function hygieneRuleKey(f: IncidentFinding): string {
+  if (f.id.includes(':no-mem-limit:') || /^Container .+ has no memory limit$/i.test(f.title)) {
+    return 'Container missing memory limit';
+  }
+  if (f.id.includes(':mutable-tag:') || /^Mutable image tag on .+$/i.test(f.title)) {
+    return 'Mutable container image tag';
+  }
+  if (f.id.includes(':no-cpu-req:') || /^Container .+ has no CPU request$/i.test(f.title)) {
+    return 'Container missing CPU request';
+  }
+  const idx = f.title.indexOf(':');
+  return idx > 0 ? f.title.slice(0, idx).trim() : f.title;
+}
+
+function hygieneItemTarget(f: IncidentFinding): string {
+  const memMatch = /^Container (.+) has no memory limit$/i.exec(f.title);
+  if (memMatch) return `${f.target.name}/${memMatch[1]}`;
+  const tagMatch = /^Mutable image tag on (.+)$/i.exec(f.title);
+  if (tagMatch) return `${f.target.name}/${tagMatch[1]}`;
+  const cpuMatch = /^Container (.+) has no CPU request$/i.exec(f.title);
+  if (cpuMatch) return `${f.target.name}/${cpuMatch[1]}`;
+  const idx = f.title.indexOf(':');
+  return idx > 0 ? f.title.slice(idx + 1).trim() : f.target.name;
+}
+
 export function IncidentLensView({
   context,
   generation,
   scope,
+  selectedUid = null,
   onSelectResource,
   onFreshness,
 }: IncidentLensViewProps) {
   const [state, setState] = useState<RequestState>('idle');
   const [findings, setFindings] = useState<IncidentFinding[]>([]);
   const [error, setError] = useState<ErrorDetail | null>(null);
+  const [search, setSearch] = useState('');
+  const [nsFilter, setNsFilter] = useState('all');
+  const [categoryFilter, setCategoryFilter] = useState<'all' | 'incident' | 'hygiene'>('all');
+  const [collapsedRules, setCollapsedRules] = useState<Record<string, boolean>>({});
+  const searchInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const inEditable =
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLTextAreaElement ||
+        e.target instanceof HTMLSelectElement;
+      if (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey && !inEditable) {
+        if (document.querySelector('dialog[open]')) return;
+        e.preventDefault();
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   const seqRef = useRef(0);
   const prevCtxRef = useRef<string | null>(null);
@@ -82,8 +131,51 @@ export function IncidentLensView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [context?.id, generation, scope.kind, scope.kind === 'single' ? scope.namespace : '']);
 
-  const incidents = findings.filter((f) => f.category === 'incident');
-  const hygiene = findings.filter((f) => f.category === 'hygiene');
+  const availableNamespaces = useMemo(() => {
+    const set = new Set<string>();
+    for (const f of findings) {
+      if (f.target.namespace) set.add(f.target.namespace);
+    }
+    return Array.from(set).sort();
+  }, [findings]);
+
+  const filteredFindings = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return findings.filter((f) => {
+      if (nsFilter !== 'all' && (f.target.namespace ?? '') !== nsFilter) return false;
+      if (!q) return true;
+      return `${f.title} ${f.summary} ${f.guidance} ${f.target.name} ${f.target.namespace ?? ''}`
+        .toLowerCase()
+        .includes(q);
+    });
+  }, [findings, nsFilter, search]);
+
+  const incidents = useMemo(
+    () => filteredFindings.filter((f) => f.category === 'incident'),
+    [filteredFindings],
+  );
+  const hygiene = useMemo(
+    () => filteredFindings.filter((f) => f.category === 'hygiene'),
+    [filteredFindings],
+  );
+
+  const groupedHygiene = useMemo(() => {
+    const map = new Map<string, { rule: string; guidance: string; items: IncidentFinding[] }>();
+    for (const f of hygiene) {
+      const rule = hygieneRuleKey(f);
+      const entry = map.get(rule) ?? { rule, guidance: f.guidance, items: [] };
+      entry.items.push(f);
+      map.set(rule, entry);
+    }
+    return Array.from(map.values()).sort((a, b) => b.items.length - a.items.length || a.rule.localeCompare(b.rule));
+  }, [hygiene]);
+
+  const totalIncidents = findings.filter((f) => f.category === 'incident').length;
+  const totalHygiene = findings.filter((f) => f.category === 'hygiene').length;
+
+  const toggleRule = (rule: string) => {
+    setCollapsedRules((prev) => ({ ...prev, [rule]: !prev[rule] }));
+  };
 
   return (
     <div className="main-scroll">
@@ -92,7 +184,7 @@ export function IncidentLensView({
           <h1 className="view-title">
             Incident Lens{' '}
             <span className="tabular" style={{ color: 'var(--isakoso-ink-muted)', fontWeight: 500 }}>
-              ({allowsNumericCount(state) ? `${incidents.length} active · ${hygiene.length} hygiene` : '--'})
+              ({allowsNumericCount(state) ? `${totalIncidents} active · ${totalHygiene} hygiene` : '--'})
             </span>
           </h1>
           <p className="view-scope-subtitle">
@@ -106,6 +198,57 @@ export function IncidentLensView({
         </button>
       </div>
 
+      <div className="toolbar-row">
+        <input
+          ref={searchInputRef}
+          type="search"
+          className="input"
+          style={{ minWidth: 240, flex: '0 1 320px' }}
+          aria-label="Filter incident and hygiene findings"
+          placeholder="Filter by pod, rule, or namespace (/ to filter)..."
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+        />
+        {availableNamespaces.length > 1 && (
+          <select
+            className="select mono"
+            aria-label="Filter findings by namespace"
+            value={nsFilter}
+            onChange={(e) => setNsFilter(e.target.value)}
+          >
+            <option value="all">All namespaces ({availableNamespaces.length})</option>
+            {availableNamespaces.map((ns) => (
+              <option key={ns} value={ns}>
+                {ns}
+              </option>
+            ))}
+          </select>
+        )}
+        <div className="segmented-group" role="group" aria-label="Finding category filter">
+          {(
+            [
+              ['all', 'All', incidents.length + hygiene.length],
+              ['incident', 'Active Incidents', incidents.length],
+              ['hygiene', 'Hygiene', hygiene.length],
+            ] as const
+          ).map(([key, label, count]) => (
+            <button
+              key={key}
+              type="button"
+              className="segmented-btn"
+              aria-pressed={categoryFilter === key}
+              aria-label={`${label}, ${count}`}
+              onClick={() => setCategoryFilter(key)}
+            >
+              <span>{label}</span>
+              <span className="seg-count" aria-hidden="true">
+                {count}
+              </span>
+            </button>
+          ))}
+        </div>
+      </div>
+
       <RequestStateBanner
         state={state}
         resourceLabel="Incident Lens"
@@ -116,86 +259,173 @@ export function IncidentLensView({
 
       {allowsNumericCount(state) && (
         <>
-          <section style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            <h2 style={{ margin: 0, fontSize: '0.98rem', display: 'flex', alignItems: 'center', gap: 6 }}>
-              <ShieldAlert size={16} aria-hidden="true" />
-              Active Incidents ({incidents.length})
-            </h2>
-            {incidents.length === 0 ? (
-              <div className="empty-state" style={{ padding: 18 }}>
-                <h3>No active runtime incidents detected</h3>
-                <p>Zero CrashLoopBackOff, OOMKilled, NotReady nodes, degraded replicas, or Warning events in this scope.</p>
-              </div>
-            ) : (
-              incidents.map((f) => (
-                <article key={f.id} className="card" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8, flexWrap: 'wrap' }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                      <HealthBadge
-                        health={f.severity === 'critical' ? 'danger' : 'warning'}
-                        label={f.severity.toUpperCase()}
-                      />
-                      <strong>{f.title}</strong>
-                      <span className="tabular" style={{ fontSize: '0.75rem', color: 'var(--isakoso-ink-muted)' }}>
-                        x{f.occurrenceCount}
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      className="btn"
-                      onClick={() => onSelectResource(f.target)}
+          {(categoryFilter === 'all' || categoryFilter === 'incident') && (
+            <section style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <h2 style={{ margin: 0, fontSize: '0.98rem', display: 'flex', alignItems: 'center', gap: 6 }}>
+                <ShieldAlert size={16} aria-hidden="true" />
+                Active Incidents ({incidents.length})
+              </h2>
+              {incidents.length === 0 ? (
+                <div className="empty-state" style={{ padding: 18 }}>
+                  <h3>No active runtime incidents detected</h3>
+                  <p>
+                    Zero CrashLoopBackOff, OOMKilled, NotReady nodes, degraded replicas, or Warning events
+                    match this scope.
+                  </p>
+                </div>
+              ) : (
+                incidents.map((f) => {
+                  const isActive = selectedUid === f.target.uid;
+                  return (
+                    <article
+                      key={f.id}
+                      className="card"
+                      style={{
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 8,
+                        borderColor: isActive ? 'var(--isakoso-brand-accent)' : undefined,
+                        background: isActive ? 'var(--isakoso-bg-selected)' : undefined,
+                      }}
                     >
-                      Inspect {f.target.kind}/{f.target.name}
-                    </button>
-                  </div>
-                  <p style={{ margin: 0, fontSize: '0.84rem' }}>{f.summary}</p>
-                  <div className="code-box wrap" style={{ fontSize: '0.75rem' }}>
-                    {f.evidence.map((e, i) => (
-                      <div key={i}>
-                        Evidence [{e.source} · {e.field}]: {e.message}
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8, flexWrap: 'wrap' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                          <HealthBadge
+                            health={f.severity === 'critical' ? 'danger' : 'warning'}
+                            label={f.severity === 'critical' ? 'Critical' : 'Warning'}
+                          />
+                          <strong>{f.title}</strong>
+                          {f.target.namespace && (
+                            <span className="status-pill stale mono">{f.target.namespace}</span>
+                          )}
+                          <span className="tabular" style={{ fontSize: '0.75rem', color: 'var(--isakoso-ink-muted)' }}>
+                            x{f.occurrenceCount}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          className="btn"
+                          aria-label={`Inspect ${f.target.kind} ${f.target.name}`}
+                          onClick={() => onSelectResource(f.target)}
+                        >
+                          <Eye size={13} aria-hidden="true" />
+                          Inspect {f.target.kind}/{f.target.name}
+                        </button>
                       </div>
-                    ))}
-                  </div>
-                  <div style={{ fontSize: '0.8rem', color: 'var(--isakoso-ink-muted)' }}>
-                    <strong>Next step:</strong> {f.guidance}
-                  </div>
-                </article>
-              ))
-            )}
-          </section>
+                      <p style={{ margin: 0, fontSize: '0.84rem' }}>{f.summary}</p>
+                      <div className="code-box wrap" style={{ fontSize: '0.75rem' }}>
+                        {f.evidence.map((e, i) => (
+                          <div key={i}>
+                            Evidence [{e.source} · {e.field}]: {e.message}
+                          </div>
+                        ))}
+                      </div>
+                      <div style={{ fontSize: '0.8rem', color: 'var(--isakoso-ink-muted)' }}>
+                        <strong>Next step:</strong> {f.guidance}
+                      </div>
+                    </article>
+                  );
+                })
+              )}
+            </section>
+          )}
 
-          <section style={{ display: 'flex', flexDirection: 'column', gap: 10, marginTop: 6 }}>
-            <h2 style={{ margin: 0, fontSize: '0.98rem', display: 'flex', alignItems: 'center', gap: 6 }}>
-              <Info size={16} aria-hidden="true" />
-              Advisory Hygiene ({hygiene.length})
-            </h2>
-            <p style={{ margin: 0, fontSize: '0.8rem', color: 'var(--isakoso-ink-muted)' }}>
-              Best-practice configuration checks. These never inflate active incident counts or Critical severity.
-            </p>
-            {hygiene.length === 0 ? (
-              <div className="card" style={{ fontSize: '0.83rem', color: 'var(--isakoso-ink-muted)' }}>
-                No advisory hygiene findings in this scope.
+          {(categoryFilter === 'all' || categoryFilter === 'hygiene') && (
+            <section style={{ display: 'flex', flexDirection: 'column', gap: 10, marginTop: 4 }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                <h2 style={{ margin: 0, fontSize: '0.98rem', display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <Sparkles size={16} aria-hidden="true" style={{ color: 'var(--isakoso-hygiene-icon)' }} />
+                  Advisory Hygiene ({hygiene.length})
+                </h2>
+                <span style={{ fontSize: '0.78rem', color: 'var(--isakoso-ink-muted)' }}>
+                  Grouped by rule · never inflates active incident counts
+                </span>
               </div>
-            ) : (
-              hygiene.map((f) => (
-                <article key={f.id} className="card" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-                  <div>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                      <HealthBadge health="info" label="Advisory" />
-                      <strong>{f.title}</strong>
+              {groupedHygiene.length === 0 ? (
+                <div className="card" style={{ fontSize: '0.83rem', color: 'var(--isakoso-ink-muted)' }}>
+                  No advisory hygiene findings match the active filter.
+                </div>
+              ) : (
+                groupedHygiene.map((group) => {
+                  const isCollapsed = Boolean(collapsedRules[group.rule]);
+                  return (
+                    <div key={group.rule} className="hygiene-group">
+                      <button
+                        type="button"
+                        className="hygiene-group-header"
+                        aria-expanded={!isCollapsed}
+                        onClick={() => toggleRule(group.rule)}
+                      >
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                            {isCollapsed ? (
+                              <ChevronRight size={15} aria-hidden="true" />
+                            ) : (
+                              <ChevronDown size={15} aria-hidden="true" />
+                            )}
+                            <HealthBadge health="hygiene" label="Hygiene" />
+                            <strong style={{ fontSize: '0.9rem' }}>{group.rule}</strong>
+                            <span className="status-pill stale tabular">
+                              {group.items.length} {group.items.length === 1 ? 'finding' : 'findings'}
+                            </span>
+                          </div>
+                          <span style={{ fontSize: '0.79rem', color: 'var(--isakoso-ink-muted)', paddingLeft: 23 }}>
+                            {group.guidance}
+                          </span>
+                        </div>
+                      </button>
+
+                      {!isCollapsed && (
+                        <div>
+                          {group.items.map((f) => {
+                            const targetLabel = hygieneItemTarget(f);
+                            const isActive = selectedUid === f.target.uid;
+                            return (
+                              <div
+                                key={f.id}
+                                className={`hygiene-item-row${isActive ? ' active' : ''}`}
+                              >
+                                <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flex: 1 }}>
+                                  <span
+                                    className="mono"
+                                    style={{
+                                      fontWeight: 600,
+                                      overflow: 'hidden',
+                                      textOverflow: 'ellipsis',
+                                      whiteSpace: 'nowrap',
+                                    }}
+                                    title={targetLabel}
+                                  >
+                                    {targetLabel}
+                                  </span>
+                                  {f.target.namespace && (
+                                    <span className="status-pill stale mono" style={{ flexShrink: 0, fontSize: '0.71rem' }}>
+                                      {f.target.namespace}
+                                    </span>
+                                  )}
+                                </div>
+                                <button
+                                  type="button"
+                                  className="btn btn-quiet"
+                                  style={{ flexShrink: 0, padding: '3px 9px' }}
+                                  aria-label={`Inspect ${f.target.kind} ${targetLabel}`}
+                                  onClick={() => onSelectResource(f.target)}
+                                >
+                                  <Eye size={13} aria-hidden="true" />
+                                  Inspect
+                                  <ArrowRight size={12} aria-hidden="true" />
+                                </button>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
                     </div>
-                    <div style={{ fontSize: '0.8rem', color: 'var(--isakoso-ink-muted)', marginTop: 4 }}>
-                      {f.summary} - {f.guidance}
-                    </div>
-                  </div>
-                  <button type="button" className="btn btn-quiet" onClick={() => onSelectResource(f.target)}>
-                    <AlertTriangle size={13} aria-hidden="true" />
-                    Inspect
-                  </button>
-                </article>
-              ))
-            )}
-          </section>
+                  );
+                })
+              )}
+            </section>
+          )}
         </>
       )}
     </div>

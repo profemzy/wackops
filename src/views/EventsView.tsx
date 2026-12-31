@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { RefreshCw } from 'lucide-react';
+import { RefreshCw, X } from 'lucide-react';
 import { getApi } from '@/api/client';
 import { DataTable, type ColumnDef } from '@/components/DataTable';
 import { HealthBadge } from '@/components/StatusBadge';
@@ -12,12 +12,13 @@ import type {
   NamespaceScope,
   RequestState,
 } from '@/types/ipc';
-import { allowsNumericCount, scopeLabel } from '@/types/ipc';
+import { allowsNumericCount, formatRelativeTime, formatUtcTimestamp, scopeLabel } from '@/types/ipc';
 
 interface EventsViewProps {
   context: ContextInfo | null;
   generation: Generation;
   scope: NamespaceScope;
+  density?: 'comfortable' | 'compact';
   onFreshness?: (
     contextId: string,
     state: RequestState,
@@ -26,13 +27,37 @@ interface EventsViewProps {
   ) => void;
 }
 
-export function EventsView({ context, generation, scope, onFreshness }: EventsViewProps) {
+export function EventsView({
+  context,
+  generation,
+  scope,
+  density = 'comfortable',
+  onFreshness,
+}: EventsViewProps) {
   const [state, setState] = useState<RequestState>('idle');
   const [events, setEvents] = useState<EventSummary[]>([]);
   const [error, setError] = useState<ErrorDetail | null>(null);
   const [typeFilter, setTypeFilter] = useState<'all' | 'Warning' | 'Normal'>('all');
   const [search, setSearch] = useState('');
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const inEditable =
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLTextAreaElement ||
+        e.target instanceof HTMLSelectElement;
+      if (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey && !inEditable) {
+        if (document.querySelector('dialog[open]')) return;
+        e.preventDefault();
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   const seqRef = useRef(0);
   const prevCtxRef = useRef<string | null>(null);
@@ -46,6 +71,7 @@ export function EventsView({ context, generation, scope, onFreshness }: EventsVi
     if (prevCtxRef.current !== targetCtxId) {
       prevCtxRef.current = targetCtxId;
       setEvents([]);
+      setSelectedId(null);
     }
     setState('loading');
     setError(null);
@@ -78,20 +104,38 @@ export function EventsView({ context, generation, scope, onFreshness }: EventsVi
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [context?.id, generation, scope.kind, scope.kind === 'single' ? scope.namespace : '']);
 
+  const typeCounts = useMemo(() => {
+    let warning = 0;
+    let normal = 0;
+    for (const e of events) {
+      if (e.eventType === 'Warning') warning += 1;
+      else normal += 1;
+    }
+    return { all: events.length, Warning: warning, Normal: normal };
+  }, [events]);
+
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return events.filter((e) => {
       if (typeFilter !== 'all' && e.eventType !== typeFilter) return false;
       if (!q) return true;
-      return `${e.reason} ${e.involvedKind} ${e.involvedName} ${e.message}`.toLowerCase().includes(q);
+      return `${e.reason} ${e.involvedKind} ${e.involvedName} ${e.involvedNamespace ?? ''} ${e.message}`
+        .toLowerCase()
+        .includes(q);
     });
   }, [events, typeFilter, search]);
+
+  const selectedEvent = useMemo(
+    () => filtered.find((e) => e.uid === selectedId) ?? null,
+    [filtered, selectedId],
+  );
 
   const columns: ColumnDef<EventSummary>[] = [
     {
       id: 'type',
       header: 'Type',
       sortable: true,
+      width: '104px',
       sortValue: (e) => e.eventType,
       render: (e) => (
         <HealthBadge health={e.eventType === 'Warning' ? 'warning' : 'info'} label={e.eventType} />
@@ -101,16 +145,22 @@ export function EventsView({ context, generation, scope, onFreshness }: EventsVi
       id: 'reason',
       header: 'Reason',
       sortable: true,
+      width: '148px',
       sortValue: (e) => e.reason,
-      render: (e) => <strong className="mono">{e.reason}</strong>,
+      render: (e) => (
+        <strong className="mono" title={e.reason}>
+          {e.reason}
+        </strong>
+      ),
     },
     {
       id: 'object',
       header: 'Object',
       sortable: true,
+      width: '210px',
       sortValue: (e) => `${e.involvedKind}/${e.involvedName}`,
       render: (e) => (
-        <span className="mono">
+        <span className="mono" title={`${e.involvedKind}/${e.involvedName}`}>
           {e.involvedKind}/{e.involvedName}
         </span>
       ),
@@ -119,16 +169,37 @@ export function EventsView({ context, generation, scope, onFreshness }: EventsVi
       id: 'namespace',
       header: 'Namespace',
       sortable: true,
+      width: '126px',
       sortValue: (e) => e.involvedNamespace ?? '',
-      render: (e) => <span className="mono">{e.involvedNamespace ?? '-'}</span>,
+      render: (e) => <span className="mono cell-secondary">{e.involvedNamespace ?? '-'}</span>,
     },
     {
       id: 'count',
       header: 'Count',
       sortable: true,
       type: 'number',
+      width: '80px',
       sortValue: (e) => e.count,
       render: (e) => <span className="tabular">{e.count}</span>,
+    },
+    {
+      id: 'lastSeen',
+      header: 'Last Seen',
+      sortable: true,
+      type: 'number',
+      width: '96px',
+      sortValue: (e) => {
+        const ts = e.lastSeen ?? e.firstSeen;
+        return ts ? Date.parse(ts) || 0 : 0;
+      },
+      render: (e) => {
+        const ts = e.lastSeen ?? e.firstSeen;
+        return (
+          <span className="tabular cell-secondary" title={ts ? formatUtcTimestamp(ts) : undefined}>
+            {formatRelativeTime(ts)}
+          </span>
+        );
+      },
     },
     {
       id: 'message',
@@ -159,25 +230,41 @@ export function EventsView({ context, generation, scope, onFreshness }: EventsVi
 
       <div className="toolbar-row">
         <input
+          ref={searchInputRef}
           type="search"
           className="input"
-          style={{ minWidth: 260 }}
+          style={{ minWidth: 260, flex: '0 1 360px' }}
           aria-label="Filter events"
-          placeholder="Filter by reason, object, or message..."
+          placeholder="Filter by reason, object, or message (/ to filter)..."
           value={search}
           onChange={(e) => setSearch(e.target.value)}
         />
-        {(['all', 'Warning', 'Normal'] as const).map((t) => (
-          <button
-            key={t}
-            type="button"
-            className={typeFilter === t ? 'btn btn-primary' : 'btn'}
-            aria-pressed={typeFilter === t}
-            onClick={() => setTypeFilter(t)}
-          >
-            {t === 'all' ? 'All' : t}
-          </button>
-        ))}
+        <div className="segmented-group" role="group" aria-label="Event type filter">
+          {(['all', 'Warning', 'Normal'] as const).map((t) => {
+            const label = t === 'all' ? 'All' : t;
+            const count = allowsNumericCount(state) ? typeCounts[t] : null;
+            return (
+              <button
+                key={t}
+                type="button"
+                className="segmented-btn"
+                aria-pressed={typeFilter === t}
+                aria-label={count !== null ? `${label}, ${count}` : label}
+                onClick={() => setTypeFilter(t)}
+              >
+                {t === 'Warning' && (count ?? 0) > 0 && typeFilter !== 'Warning' && (
+                  <span className="stat-dot warning" aria-hidden="true" />
+                )}
+                <span>{label}</span>
+                {count !== null && (
+                  <span className="seg-count" aria-hidden="true">
+                    {count}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
       </div>
 
       <RequestStateBanner
@@ -195,7 +282,9 @@ export function EventsView({ context, generation, scope, onFreshness }: EventsVi
           columns={columns}
           getRowId={(e) => e.uid}
           selectedRowId={selectedId}
-          onSelectRow={(e) => setSelectedId(e.uid)}
+          onSelectRow={(e) => setSelectedId((prev) => (prev === e.uid ? null : e.uid))}
+          rowHeight={density === 'compact' ? 34 : 40}
+          tableLayout="fixed"
           emptyContent={
             <div className="empty-state">
               <h2>No events in {scopeLabel(scope)}</h2>
@@ -203,6 +292,38 @@ export function EventsView({ context, generation, scope, onFreshness }: EventsVi
             </div>
           }
         />
+      )}
+
+      {selectedEvent && (
+        <section className="card" aria-label="Selected event details" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <HealthBadge
+                health={selectedEvent.eventType === 'Warning' ? 'warning' : 'info'}
+                label={selectedEvent.eventType}
+              />
+              <strong className="mono">{selectedEvent.reason}</strong>
+              <span className="mono cell-secondary" style={{ fontSize: '0.8rem' }}>
+                {selectedEvent.involvedKind}/{selectedEvent.involvedName}
+                {selectedEvent.involvedNamespace ? ` (${selectedEvent.involvedNamespace})` : ''}
+              </span>
+              <span className="tabular cell-secondary" style={{ fontSize: '0.78rem' }}>
+                x{selectedEvent.count} · {formatUtcTimestamp(selectedEvent.lastSeen ?? selectedEvent.firstSeen)}
+              </span>
+            </div>
+            <button
+              type="button"
+              className="dialog-close-btn"
+              aria-label="Close event details"
+              onClick={() => setSelectedId(null)}
+            >
+              <X size={15} aria-hidden="true" />
+            </button>
+          </div>
+          <pre className="code-box wrap" style={{ margin: 0, maxHeight: 140 }}>
+            {selectedEvent.message}
+          </pre>
+        </section>
       )}
     </>
   );

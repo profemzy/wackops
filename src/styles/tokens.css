@@ -21,6 +21,18 @@
   --isakoso-brand-accent: #e11d48;
   --isakoso-brand-subtle: #fff1f2;
 
+  /* Benign Primary Action CTA (distinct from destructive danger red) */
+  --isakoso-action-fill: #1d4ed8;
+  --isakoso-action-fill-hover: #1e40af;
+  --isakoso-action-on-fill: #ffffff;
+
+  /* Dependency Map Edges (>= 3:1 contrast in Light) */
+  --isakoso-map-edge-owner: #0284c7;
+  --isakoso-map-edge-node: #059669;
+  --isakoso-map-edge-svc: #d97706;
+  --isakoso-map-edge-ing: #be123c;
+  --isakoso-map-edge-cfg: #7c3aed;
+
   --isakoso-border-subtle: #e2e8f0;
   --isakoso-border-control: #64748b;
   --isakoso-focus-ring: #e11d48;
@@ -94,7 +106,7 @@
   --isakoso-writemode-bg: #f59e0b;
   --isakoso-writemode-border: #d97706;
 
-  --isakoso-font-sans: 'Segoe UI Variable', 'Segoe UI', 'IBM Plex Sans', 'Noto Sans', system-ui, sans-serif;
+  --isakoso-font-sans: 'Segoe UI Variable', 'Segoe UI', 'Noto Sans', 'IBM Plex Sans', system-ui, sans-serif;
   --isakoso-font-mono: 'Cascadia Mono', 'Cascadia Code', 'Consolas', 'JetBrains Mono', monospace;
 
   --isakoso-radius-sm: 5px;
@@ -131,6 +143,18 @@
   --isakoso-brand-on-fill: #ffffff;
   --isakoso-brand-accent: #ea3654;
   --isakoso-brand-subtle: #351420;
+
+  /* Benign Primary Action CTA (distinct from destructive danger red) */
+  --isakoso-action-fill: #2563eb;
+  --isakoso-action-fill-hover: #1d4ed8;
+  --isakoso-action-on-fill: #ffffff;
+
+  /* Dependency Map Edges (>= 4.5:1 contrast on #0d1119 in Dark) */
+  --isakoso-map-edge-owner: #38bdf8;
+  --isakoso-map-edge-node: #34d399;
+  --isakoso-map-edge-svc: #fbbf24;
+  --isakoso-map-edge-ing: #fb7185;
+  --isakoso-map-edge-cfg: #c084fc;
 
   --isakoso-border-subtle: #21293a;
   --isakoso-border-control: #64748b;

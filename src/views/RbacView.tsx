@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { ShieldCheck } from 'lucide-react';
+import { ChevronDown, ChevronRight, ShieldCheck } from 'lucide-react';
 import { getApi } from '@/api/client';
 import { HealthBadge } from '@/components/StatusBadge';
 import { ResourceListView } from './ResourceListView';
@@ -21,6 +21,7 @@ interface RbacViewProps {
   scope: NamespaceScope;
   writeModeActive: boolean;
   selectedUid: string | null;
+  inspectorOpen?: boolean;
   density: 'comfortable' | 'compact';
   onSelectResource: (ref: ResourceRef, initialTab?: InspectorTab) => void;
   onVisibleResourcesChange?: (refs: ResourceRef[]) => void;
@@ -40,6 +41,7 @@ export function RbacView({
   scope,
   writeModeActive,
   selectedUid,
+  inspectorOpen = false,
   density,
   onSelectResource,
   onVisibleResourcesChange,
@@ -50,15 +52,14 @@ export function RbacView({
   const [verb, setVerb] = useState('delete');
   const [resource, setResource] = useState('pods');
   const [group, setGroup] = useState('');
-  const [ns, setNs] = useState(scope.kind === 'single' ? scope.namespace : 'default');
+  const [ns, setNs] = useState(scope.kind === 'single' ? scope.namespace : '');
   const [checking, setChecking] = useState(false);
   const [result, setResult] = useState<RbacCheckResult | null>(null);
+  const [checkerExpanded, setCheckerExpanded] = useState(true);
 
   useEffect(() => {
     setResult(null);
-    if (scope.kind === 'single') {
-      setNs(scope.namespace);
-    }
+    setNs(scope.kind === 'single' ? scope.namespace : '');
   }, [context?.id, scope]);
 
   const runCheck = async () => {
@@ -81,84 +82,103 @@ export function RbacView({
   };
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 12, flex: 1, minHeight: 0 }}>
-      <section className="card">
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 }}>
-          <ShieldCheck size={16} aria-hidden="true" />
-          <h1 style={{ margin: 0, fontSize: '1rem' }}>
-            Access / RBAC - Live SelfSubjectAccessReview
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 10, flex: 1, minHeight: 0 }}>
+      <section className="card" style={{ padding: '10px 14px' }}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+          <h1 style={{ margin: 0, fontSize: '0.95rem', fontWeight: 700, display: 'inline-flex', alignItems: 'center' }}>
+            <button
+              type="button"
+              className="btn btn-quiet"
+              style={{ padding: '2px 6px', fontWeight: 700, fontSize: 'inherit' }}
+              aria-expanded={checkerExpanded}
+              onClick={() => setCheckerExpanded((v) => !v)}
+            >
+              {checkerExpanded ? <ChevronDown size={15} aria-hidden="true" /> : <ChevronRight size={15} aria-hidden="true" />}
+              <ShieldCheck size={15} aria-hidden="true" />
+              <span>Access / RBAC - SelfSubjectAccessReview</span>
+            </button>
           </h1>
-        </div>
-        <p style={{ margin: '0 0 10px', fontSize: '0.82rem', color: 'var(--isakoso-ink-muted)' }}>
-          Queries the Kubernetes API server directly. Local Read-Only mode is enforced separately from cluster RBAC.
-        </p>
-        <div className="toolbar-row">
-          <label style={{ fontSize: '0.8rem' }}>
-            Verb
-            <select className="select" style={{ marginLeft: 6 }} value={verb} onChange={(e) => setVerb(e.target.value)}>
-              {['get', 'list', 'watch', 'create', 'update', 'patch', 'delete'].map((v) => (
-                <option key={v} value={v}>
-                  {v}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label style={{ fontSize: '0.8rem' }}>
-            Resource
-            <input
-              type="text"
-              className="input mono"
-              style={{ width: 150, marginLeft: 6 }}
-              value={resource}
-              onChange={(e) => setResource(e.target.value)}
-            />
-          </label>
-          <label style={{ fontSize: '0.8rem' }}>
-            API Group
-            <input
-              type="text"
-              className="input mono"
-              style={{ width: 120, marginLeft: 6 }}
-              value={group}
-              onChange={(e) => setGroup(e.target.value)}
-              placeholder="(core)"
-            />
-          </label>
-          <label style={{ fontSize: '0.8rem' }}>
-            Namespace
-            <input
-              type="text"
-              className="input mono"
-              style={{ width: 140, marginLeft: 6 }}
-              value={ns}
-              onChange={(e) => setNs(e.target.value)}
-              placeholder="(cluster)"
-            />
-          </label>
-          <button type="button" className="btn btn-primary" disabled={!context || checking} onClick={() => void runCheck()}>
-            {checking ? 'Checking...' : 'Can I?'}
-          </button>
+          <span style={{ fontSize: '0.76rem', color: 'var(--isakoso-ink-muted)' }}>
+            Live API server check · separate from local Read&#8209;Only mode
+          </span>
         </div>
 
-        {result && (
-          <div style={{ marginTop: 10, display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-            <HealthBadge
-              health={
-                result.verdict.status === 'allowed'
-                  ? 'healthy'
-                  : result.verdict.status === 'denied'
-                    ? 'danger'
-                    : 'warning'
-              }
-              label={`Server verdict: ${result.verdict.status.toUpperCase()}`}
-            />
-            <span style={{ fontSize: '0.82rem' }}>
-              {result.verdict.status === 'allowed'
-                ? `Allowed to '${result.request.verb}' ${result.request.resource} in ${result.request.namespace ?? 'cluster scope'}.`
-                : result.verdict.status === 'denied'
-                  ? result.verdict.reason
-                  : result.verdict.error}
-            </span>
+        {checkerExpanded && (
+          <div style={{ marginTop: 8, display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <div className="toolbar-row">
+              <label style={{ fontSize: '0.79rem', display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                Verb
+                <select className="select" value={verb} onChange={(e) => setVerb(e.target.value)}>
+                  {['get', 'list', 'watch', 'create', 'update', 'patch', 'delete'].map((v) => (
+                    <option key={v} value={v}>
+                      {v}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label style={{ fontSize: '0.79rem', display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                Resource
+                <input
+                  type="text"
+                  className="input mono"
+                  style={{ width: 136 }}
+                  value={resource}
+                  onChange={(e) => setResource(e.target.value)}
+                />
+              </label>
+              <label style={{ fontSize: '0.79rem', display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                API Group
+                <input
+                  type="text"
+                  className="input mono"
+                  style={{ width: 112 }}
+                  value={group}
+                  onChange={(e) => setGroup(e.target.value)}
+                  placeholder="(core)"
+                />
+              </label>
+              <label style={{ fontSize: '0.79rem', display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                Namespace
+                <input
+                  type="text"
+                  className="input mono"
+                  style={{ width: 136 }}
+                  value={ns}
+                  onChange={(e) => setNs(e.target.value)}
+                  placeholder="(all / cluster)"
+                />
+              </label>
+              <button
+                type="button"
+                className="btn btn-action"
+                disabled={!context || checking}
+                onClick={() => void runCheck()}
+              >
+                {checking ? 'Checking...' : 'Can I?'}
+              </button>
+            </div>
+
+            {result && (
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                <HealthBadge
+                  health={
+                    result.verdict.status === 'allowed'
+                      ? 'healthy'
+                      : result.verdict.status === 'denied'
+                        ? 'danger'
+                        : 'warning'
+                  }
+                  label={`Server verdict: ${result.verdict.status.toUpperCase()}`}
+                />
+                <span style={{ fontSize: '0.82rem' }}>
+                  {result.verdict.status === 'allowed'
+                    ? `Allowed to '${result.request.verb}' ${result.request.resource} in ${result.request.namespace ?? 'cluster scope'}.`
+                    : result.verdict.status === 'denied'
+                      ? result.verdict.reason
+                      : result.verdict.error}
+                </span>
+              </div>
+            )}
           </div>
         )}
       </section>
@@ -172,6 +192,7 @@ export function RbacView({
           scope={scope}
           writeModeActive={writeModeActive}
           selectedUid={selectedUid}
+          inspectorOpen={inspectorOpen}
           density={density}
           onSelectResource={onSelectResource}
           onVisibleResourcesChange={onVisibleResourcesChange}

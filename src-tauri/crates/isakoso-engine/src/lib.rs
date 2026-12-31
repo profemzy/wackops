@@ -2482,7 +2482,16 @@ impl IsakosoEngine {
         generation: Generation,
         scope: &NamespaceScope,
     ) -> HomeOverview {
-        let (nodes_res, pods_res, deps_res, events_res) = tokio::join!(
+        let (
+            nodes_res,
+            pods_res,
+            deps_res,
+            sts_res,
+            ds_res,
+            cj_res,
+            jobs_res,
+            events_res,
+        ) = tokio::join!(
             self.list_resources(
                 context_id,
                 generation,
@@ -2498,6 +2507,22 @@ impl IsakosoEngine {
                 Some("apps/v1"),
                 scope,
             ),
+            self.list_resources(
+                context_id,
+                generation,
+                "statefulsets",
+                Some("apps/v1"),
+                scope,
+            ),
+            self.list_resources(
+                context_id,
+                generation,
+                "daemonsets",
+                Some("apps/v1"),
+                scope,
+            ),
+            self.list_resources(context_id, generation, "cronjobs", Some("batch/v1"), scope),
+            self.list_resources(context_id, generation, "jobs", Some("batch/v1"), scope),
             self.list_events_scoped(context_id, generation, scope),
         );
 
@@ -2587,39 +2612,94 @@ impl IsakosoEngine {
             (None, None)
         };
 
+        let statefulsets_total = sts_res
+            .state
+            .allows_numeric_count()
+            .then(|| sts_res.data.as_deref().map_or(0, |v| v.len()));
+        let daemonsets_total = ds_res
+            .state
+            .allows_numeric_count()
+            .then(|| ds_res.data.as_deref().map_or(0, |v| v.len()));
+        let cronjobs_total = cj_res
+            .state
+            .allows_numeric_count()
+            .then(|| cj_res.data.as_deref().map_or(0, |v| v.len()));
+        let primary_workloads_total = workloads_total.map(|d| {
+            d + statefulsets_total.unwrap_or(0)
+                + daemonsets_total.unwrap_or(0)
+                + cronjobs_total.unwrap_or(0)
+        });
+
         let all_events = events_res.data.unwrap_or_default();
         let all_warning_events: Vec<EventSummary> = all_events
             .into_iter()
             .filter(|e| e.event_type == "Warning")
             .collect();
 
-        let (incident_count, hygiene_count, top_incidents) = if pods_res.state.allows_numeric_count()
-        {
-            let mut combined = Vec::new();
-            if let Some(n) = nodes_res.data {
-                combined.extend(n);
-            }
-            if let Some(p) = pods_res.data {
-                combined.extend(p);
-            }
-            if let Some(d) = deps_res.data {
-                combined.extend(d);
-            }
-            let findings = analyze_incidents(&combined, &all_warning_events);
-            let active: Vec<IncidentFinding> = findings
-                .iter()
-                .filter(|f| f.category == FindingCategory::Incident)
-                .cloned()
-                .collect();
-            let inc = active.len();
-            let hyg = findings
-                .iter()
-                .filter(|f| f.category == FindingCategory::Hygiene)
-                .count();
-            (Some(inc), Some(hyg), active.into_iter().take(6).collect())
-        } else {
-            (None, None, Vec::new())
-        };
+        let (incident_count, hygiene_count, top_incidents, top_hygiene_rules) =
+            if pods_res.state.allows_numeric_count() {
+                let mut combined = Vec::new();
+                if let Some(n) = nodes_res.data {
+                    combined.extend(n);
+                }
+                if let Some(p) = pods_res.data {
+                    combined.extend(p);
+                }
+                if let Some(d) = deps_res.data {
+                    combined.extend(d);
+                }
+                if let Some(j) = jobs_res.data {
+                    combined.extend(j);
+                }
+                let findings = analyze_incidents(&combined, &all_warning_events);
+                let active: Vec<IncidentFinding> = findings
+                    .iter()
+                    .filter(|f| f.category == FindingCategory::Incident)
+                    .cloned()
+                    .collect();
+                let inc = active.len();
+                let mut rule_counts: std::collections::BTreeMap<(String, String), usize> =
+                    std::collections::BTreeMap::new();
+                let mut hyg = 0usize;
+                for f in findings
+                    .iter()
+                    .filter(|f| f.category == FindingCategory::Hygiene)
+                {
+                    hyg += 1;
+                    let (rule_key, rule_title) = if f.id.contains(":no-mem-limit:") {
+                        (
+                            "no-mem-limit".to_string(),
+                            "Container missing memory limit".to_string(),
+                        )
+                    } else if f.id.contains(":mutable-tag:") {
+                        (
+                            "mutable-tag".to_string(),
+                            "Mutable container image tag".to_string(),
+                        )
+                    } else {
+                        (f.title.clone(), f.title.clone())
+                    };
+                    *rule_counts.entry((rule_key, rule_title)).or_insert(0) += 1;
+                }
+                let mut top_rules: Vec<isakoso_domain::HygieneRuleSummary> = rule_counts
+                    .into_iter()
+                    .map(|((rule_key, title), count)| isakoso_domain::HygieneRuleSummary {
+                        rule_key,
+                        title,
+                        count,
+                    })
+                    .collect();
+                top_rules.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.title.cmp(&b.title)));
+                top_rules.truncate(5);
+                (
+                    Some(inc),
+                    Some(hyg),
+                    active.into_iter().take(6).collect(),
+                    top_rules,
+                )
+            } else {
+                (None, None, Vec::new(), Vec::new())
+            };
 
         let warning_events: Vec<EventSummary> = all_warning_events.into_iter().take(8).collect();
 
@@ -2688,9 +2768,14 @@ impl IsakosoEngine {
             workloads_state: deps_res.state,
             workloads_total,
             workloads_degraded,
+            primary_workloads_total,
+            statefulsets_total,
+            daemonsets_total,
+            cronjobs_total,
             warning_events,
             recent_activity,
             top_incidents,
+            top_hygiene_rules,
             incident_count,
             hygiene_count,
         }
@@ -2814,7 +2899,7 @@ impl IsakosoEngine {
         scope: &NamespaceScope,
     ) -> ScopedResponse<Vec<IncidentFinding>> {
         let start = Instant::now();
-        let (nodes, pods, deps, events) = tokio::join!(
+        let (nodes, pods, deps, jobs, events) = tokio::join!(
             self.list_resources(
                 context_id,
                 generation,
@@ -2830,6 +2915,7 @@ impl IsakosoEngine {
                 Some("apps/v1"),
                 scope,
             ),
+            self.list_resources(context_id, generation, "jobs", Some("batch/v1"), scope),
             self.list_events_scoped(context_id, generation, scope),
         );
 
@@ -2870,6 +2956,9 @@ impl IsakosoEngine {
         }
         if let Some(d) = deps.data {
             all.extend(d);
+        }
+        if let Some(j) = jobs.data {
+            all.extend(j);
         }
         let findings = analyze_incidents(&all, &events.data.unwrap_or_default());
         ScopedResponse::live(

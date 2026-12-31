@@ -1,20 +1,30 @@
-import { useEffect, useState } from 'react';
-import { FolderKanban, Plus, Trash2 } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Check, ChevronDown, FolderKanban, Plus, Trash2, X } from 'lucide-react';
 import { getApi } from '@/api/client';
 import type { ContextInfo, ProjectDefinition } from '@/types/ipc';
 
 interface ProjectsViewProps {
   contexts: ContextInfo[];
   activeContext: ContextInfo | null;
+  availableNamespaces?: string[];
   onApplyProjectScope: (contextId: string, namespace: string | null) => void;
 }
 
-export function ProjectsView({ contexts, activeContext, onApplyProjectScope }: ProjectsViewProps) {
+export function ProjectsView({
+  contexts,
+  activeContext,
+  availableNamespaces = [],
+  onApplyProjectScope,
+}: ProjectsViewProps) {
   const [projects, setProjects] = useState<ProjectDefinition[]>([]);
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
-  const [namespacesText, setNamespacesText] = useState('payments, monitoring');
+  const [selectedNamespaces, setSelectedNamespaces] = useState<string[]>([]);
+  const [nsPickerOpen, setNsPickerOpen] = useState(false);
+  const [nsQuery, setNsQuery] = useState('');
   const [selectedContextId, setSelectedContextId] = useState(activeContext?.id ?? '');
+  const nsPickerRef = useRef<HTMLDivElement>(null);
+  const nsTriggerRef = useRef<HTMLButtonElement>(null);
 
   const load = async () => {
     const list = await getApi().listProjects();
@@ -31,24 +41,65 @@ export function ProjectsView({ contexts, activeContext, onApplyProjectScope }: P
     }
   }, [activeContext, selectedContextId]);
 
+  useEffect(() => {
+    if (!nsPickerOpen) return undefined;
+    const onMouseDown = (e: MouseEvent) => {
+      if (nsPickerRef.current && e.target instanceof Node && !nsPickerRef.current.contains(e.target)) {
+        setNsPickerOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setNsPickerOpen(false);
+        nsTriggerRef.current?.focus();
+      }
+    };
+    window.addEventListener('mousedown', onMouseDown);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      window.removeEventListener('mousedown', onMouseDown);
+      window.removeEventListener('keydown', onKeyDown, true);
+    };
+  }, [nsPickerOpen]);
+
+  const filteredNamespaces = useMemo(() => {
+    const q = nsQuery.trim().toLowerCase();
+    return availableNamespaces.filter((ns) => !q || ns.toLowerCase().includes(q));
+  }, [availableNamespaces, nsQuery]);
+
+  const toggleNamespace = (ns: string) => {
+    setSelectedNamespaces((prev) =>
+      prev.includes(ns) ? prev.filter((item) => item !== ns) : [...prev, ns],
+    );
+  };
+
+  const addCustomNamespace = () => {
+    const trimmed = nsQuery.trim();
+    if (!trimmed) return;
+    if (!selectedNamespaces.includes(trimmed)) {
+      setSelectedNamespaces((prev) => [...prev, trimmed]);
+    }
+    setNsQuery('');
+  };
+
   const handleCreate = async () => {
     if (!name.trim()) return;
-    const namespaces = namespacesText
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean);
     const project: ProjectDefinition = {
       id: `proj-${Date.now()}`,
       name: name.trim(),
       description: description.trim() || 'Application grouping saved locally in SQLite.',
       contextIds: selectedContextId ? [selectedContextId] : [],
-      namespaces,
+      namespaces: selectedNamespaces,
       labelSelector: null,
       createdAt: new Date().toISOString(),
     };
     await getApi().saveProject(project);
     setName('');
     setDescription('');
+    setSelectedNamespaces([]);
+    setNsQuery('');
     await load();
   };
 
@@ -68,50 +119,163 @@ export function ProjectsView({ contexts, activeContext, onApplyProjectScope }: P
         </div>
       </div>
 
-      <section className="card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+      <section className="card" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
         <h2 style={{ margin: 0, fontSize: '0.94rem' }}>Create application project</h2>
-        <div className="toolbar-row">
-          <input
-            type="text"
-            className="input"
-            aria-label="Project name"
-            placeholder="Project name (e.g. Payments Platform)"
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            style={{ minWidth: 220 }}
-          />
-          <select
-            className="select"
-            aria-label="Project context"
-            value={selectedContextId}
-            onChange={(e) => setSelectedContextId(e.target.value)}
-          >
-            <option value="">Select context...</option>
-            {contexts.map((c) => (
-              <option key={c.id} value={c.id}>
-                {c.name}
-              </option>
+        <div
+          style={{
+            display: 'grid',
+            gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
+            gap: 12,
+            alignItems: 'end',
+          }}
+        >
+          <div className="form-field">
+            <label htmlFor="proj-name-input" className="form-label">
+              Project name
+            </label>
+            <input
+              id="proj-name-input"
+              type="text"
+              className="input"
+              placeholder="e.g. Core Platform"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+            />
+          </div>
+
+          <div className="form-field">
+            <label htmlFor="proj-ctx-select" className="form-label">
+              Cluster context
+            </label>
+            <select
+              id="proj-ctx-select"
+              className="select"
+              value={selectedContextId}
+              onChange={(e) => setSelectedContextId(e.target.value)}
+            >
+              <option value="">Select context...</option>
+              {contexts.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="form-field" ref={nsPickerRef} style={{ position: 'relative' }}>
+            <label htmlFor="proj-ns-trigger" className="form-label">
+              Namespaces ({selectedNamespaces.length} selected)
+            </label>
+            <button
+              ref={nsTriggerRef}
+              id="proj-ns-trigger"
+              type="button"
+              className="bar-chip"
+              style={{ justifyContent: 'space-between', width: '100%' }}
+              aria-haspopup="dialog"
+              aria-expanded={nsPickerOpen}
+              onClick={() => setNsPickerOpen((o) => !o)}
+            >
+              <span className="mono" style={{ overflow: 'hidden', textOverflow: 'ellipsis', color: selectedNamespaces.length === 0 ? 'var(--isakoso-ink-muted)' : undefined }}>
+                {selectedNamespaces.length > 0
+                  ? selectedNamespaces.join(', ')
+                  : 'Select cluster namespaces...'}
+              </span>
+              <ChevronDown size={13} aria-hidden="true" style={{ flexShrink: 0 }} />
+            </button>
+
+            {nsPickerOpen && (
+              <div className="dropdown-panel" style={{ width: '100%', minWidth: 260 }} role="dialog" aria-label="Select project namespaces">
+                <div style={{ display: 'flex', gap: 4 }}>
+                  <input
+                    type="search"
+                    className="input dropdown-search"
+                    style={{ flex: 1 }}
+                    aria-label="Filter cluster namespaces"
+                    placeholder="Search or enter namespace..."
+                    value={nsQuery}
+                    autoFocus
+                    onChange={(e) => setNsQuery(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        addCustomNamespace();
+                      }
+                    }}
+                  />
+                  {nsQuery.trim() && !availableNamespaces.includes(nsQuery.trim()) && (
+                    <button type="button" className="btn" onClick={addCustomNamespace}>
+                      Add
+                    </button>
+                  )}
+                </div>
+                <div className="dropdown-list" role="listbox" aria-multiselectable="true" aria-label="Available cluster namespaces">
+                  {filteredNamespaces.length === 0 ? (
+                    <div style={{ padding: 8, fontSize: '0.78rem', color: 'var(--isakoso-ink-muted)' }}>
+                      {availableNamespaces.length === 0
+                        ? 'Sync a cluster to pick live namespaces, or type a name and click Add.'
+                        : 'No matching cluster namespaces.'}
+                    </div>
+                  ) : (
+                    filteredNamespaces.map((ns) => {
+                      const picked = selectedNamespaces.includes(ns);
+                      return (
+                        <button
+                          key={ns}
+                          type="button"
+                          role="option"
+                          aria-selected={picked}
+                          className="dropdown-item mono"
+                          onClick={() => toggleNamespace(ns)}
+                        >
+                          <span>{ns}</span>
+                          {picked && <Check size={14} aria-hidden="true" style={{ color: 'var(--isakoso-brand-accent)' }} />}
+                        </button>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className="form-field">
+            <label htmlFor="proj-desc-input" className="form-label">
+              Description
+            </label>
+            <input
+              id="proj-desc-input"
+              type="text"
+              className="input"
+              placeholder="Optional description"
+              value={description}
+              onChange={(e) => setDescription(e.target.value)}
+            />
+          </div>
+        </div>
+
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+          <div className="chip-list">
+            {selectedNamespaces.map((ns) => (
+              <span key={ns} className="chip-tag mono">
+                {ns}
+                <button
+                  type="button"
+                  className="chip-remove"
+                  aria-label={`Remove namespace ${ns}`}
+                  onClick={() => toggleNamespace(ns)}
+                >
+                  <X size={11} aria-hidden="true" />
+                </button>
+              </span>
             ))}
-          </select>
-          <input
-            type="text"
-            className="input mono"
-            aria-label="Project namespaces (comma-separated)"
-            placeholder="Namespaces (comma-separated)"
-            value={namespacesText}
-            onChange={(e) => setNamespacesText(e.target.value)}
-            style={{ minWidth: 220 }}
-          />
-          <input
-            type="text"
-            className="input"
-            aria-label="Project description"
-            placeholder="Description"
-            value={description}
-            onChange={(e) => setDescription(e.target.value)}
-            style={{ flex: 1, minWidth: 200 }}
-          />
-          <button type="button" className="btn btn-primary" disabled={!name.trim()} onClick={() => void handleCreate()}>
+          </div>
+          <button
+            type="button"
+            className="btn btn-action"
+            disabled={!name.trim()}
+            onClick={() => void handleCreate()}
+          >
             <Plus size={14} aria-hidden="true" />
             Save project
           </button>
@@ -146,16 +310,26 @@ export function ProjectsView({ contexts, activeContext, onApplyProjectScope }: P
                 <strong>Contexts:</strong> <span className="mono">{p.contextIds.join(', ') || 'Any'}</span>
               </div>
               <div className="toolbar-row">
-                {p.namespaces.map((ns) => (
+                {p.namespaces.length === 0 ? (
                   <button
-                    key={ns}
                     type="button"
                     className="btn"
-                    onClick={() => onApplyProjectScope(p.contextIds[0] ?? activeContext?.id ?? '', ns)}
+                    onClick={() => onApplyProjectScope(p.contextIds[0] ?? activeContext?.id ?? '', null)}
                   >
-                    Open ns: {ns}
+                    Open all namespaces
                   </button>
-                ))}
+                ) : (
+                  p.namespaces.map((ns) => (
+                    <button
+                      key={ns}
+                      type="button"
+                      className="btn"
+                      onClick={() => onApplyProjectScope(p.contextIds[0] ?? activeContext?.id ?? '', ns)}
+                    >
+                      Open ns: {ns}
+                    </button>
+                  ))
+                )}
               </div>
             </article>
           ))}

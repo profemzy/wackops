@@ -104,7 +104,6 @@ export function LogViewer({
   const [previous, setPrevious] = useState(false);
   const [timestamps, setTimestamps] = useState(true);
   const [showLineNumbers, setShowLineNumbers] = useState(true);
-  const [fontSizePx, setFontSizePx] = useState(12.5);
   const [tailLines, setTailLines] = useState(200);
   const [following, setFollowing] = useState(false);
   const [wrap, setWrap] = useState(true);
@@ -315,7 +314,7 @@ export function LogViewer({
     } else {
       setHasOverflow(el.scrollHeight > el.clientHeight + 8);
     }
-  }, [filteredLines, autoScrollLocked, wrap, fontSizePx]);
+  }, [filteredLines, autoScrollLocked, wrap]);
 
   const handleViewportScroll = () => {
     if (programmaticScrollRef.current) return;
@@ -351,12 +350,13 @@ export function LogViewer({
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 8, height: '100%', minHeight: 240 }}>
-      <div className="log-toolbar">
+      {/* Row 1: Stream & Display Controls (strictly single-row) */}
+      <div className="log-toolbar-row">
         {containers.length > 0 && (
           <select
             className="select"
             aria-label="Container"
-            style={{ flex: '1 1 120px', minWidth: 100 }}
+            style={{ flex: '1 1 110px', minWidth: 92 }}
             value={container}
             onChange={(e) => setContainer(e.target.value)}
           >
@@ -370,6 +370,7 @@ export function LogViewer({
         <select
           className="select"
           aria-label="Tail lines"
+          style={{ width: 80, flexShrink: 0, padding: '4px 6px' }}
           value={tailLines}
           onChange={(e) => setTailLines(Number(e.target.value))}
         >
@@ -378,7 +379,12 @@ export function LogViewer({
           <option value={500}>Tail 500</option>
           <option value={1000}>Tail 1000</option>
         </select>
-        <button type="button" className={following ? 'btn btn-primary' : 'btn'} onClick={() => void toggleFollow()}>
+        <button
+          type="button"
+          className={following ? 'btn btn-primary' : 'btn'}
+          style={{ padding: '4px 8px', flexShrink: 0 }}
+          onClick={() => void toggleFollow()}
+        >
           {following ? (
             <>
               <span className="live-pulse-dot" aria-hidden="true" />
@@ -394,7 +400,7 @@ export function LogViewer({
         </button>
         <button
           type="button"
-          className="btn"
+          className="btn log-toolbar-icon-btn"
           aria-label="Reload logs"
           title="Reload logs"
           onClick={() => void loadLogs()}
@@ -404,30 +410,27 @@ export function LogViewer({
         </button>
         <button
           type="button"
-          className={previous ? 'btn btn-toggle-active' : 'btn btn-quiet'}
-          style={{ padding: '4px 7px', fontSize: '0.76rem' }}
+          className={previous ? 'btn btn-toggle-active log-toolbar-icon-btn' : 'btn log-toolbar-icon-btn'}
           aria-pressed={previous}
+          aria-label="Previous container logs"
           title="Previous terminated container logs"
           onClick={() => setPrevious((p) => !p)}
         >
           <History size={13} aria-hidden="true" />
-          Prev
         </button>
         <button
           type="button"
-          className={timestamps ? 'btn btn-toggle-active' : 'btn btn-quiet'}
-          style={{ padding: '4px 7px', fontSize: '0.76rem' }}
+          className={timestamps ? 'btn btn-toggle-active log-toolbar-icon-btn' : 'btn log-toolbar-icon-btn'}
           aria-pressed={timestamps}
+          aria-label="Toggle log timestamps"
           title="Show timestamps"
           onClick={() => setTimestamps((t) => !t)}
         >
           <Clock size={13} aria-hidden="true" />
-          Time
         </button>
         <button
           type="button"
-          className={showLineNumbers ? 'btn btn-toggle-active' : 'btn btn-quiet'}
-          style={{ padding: '4px 7px', fontSize: '0.76rem' }}
+          className={showLineNumbers ? 'btn btn-toggle-active log-toolbar-icon-btn' : 'btn log-toolbar-icon-btn'}
           aria-pressed={showLineNumbers}
           aria-label="Toggle log line numbers"
           title="Toggle line numbers"
@@ -437,8 +440,7 @@ export function LogViewer({
         </button>
         <button
           type="button"
-          className={wrap ? 'btn btn-toggle-active' : 'btn btn-quiet'}
-          style={{ padding: '4px 7px', fontSize: '0.76rem' }}
+          className={wrap ? 'btn btn-toggle-active log-toolbar-icon-btn' : 'btn log-toolbar-icon-btn'}
           aria-pressed={wrap}
           aria-label={wrap ? 'Disable line wrapping' : 'Enable line wrapping'}
           title="Toggle line wrapping"
@@ -446,34 +448,9 @@ export function LogViewer({
         >
           <WrapText size={13} aria-hidden="true" />
         </button>
-        <div role="group" aria-label="Log font size" style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
-          <button
-            type="button"
-            className="btn btn-quiet"
-            style={{ padding: '4px 6px', fontSize: '0.74rem' }}
-            aria-label="Decrease log font size"
-            title="Smaller log text"
-            disabled={fontSizePx <= 11}
-            onClick={() => setFontSizePx((s) => Math.max(11, Number((s - 1).toFixed(1))))}
-          >
-            A-
-          </button>
-          <button
-            type="button"
-            className="btn btn-quiet"
-            style={{ padding: '4px 6px', fontSize: '0.74rem' }}
-            aria-label="Increase log font size"
-            title="Larger log text"
-            disabled={fontSizePx >= 16}
-            onClick={() => setFontSizePx((s) => Math.min(16, Number((s + 1).toFixed(1))))}
-          >
-            A+
-          </button>
-        </div>
         <button
           type="button"
-          className="btn btn-quiet"
-          style={{ padding: '4px 7px', fontSize: '0.76rem' }}
+          className="btn log-toolbar-icon-btn"
           onClick={copyLogs}
           aria-label="Copy logs"
           title="Copy visible logs"
@@ -482,8 +459,7 @@ export function LogViewer({
         </button>
         <button
           type="button"
-          className="btn btn-quiet"
-          style={{ padding: '4px 7px', fontSize: '0.76rem' }}
+          className="btn log-toolbar-icon-btn"
           onClick={downloadLogs}
           aria-label="Download logs"
           title="Save visible logs to file"
@@ -492,14 +468,15 @@ export function LogViewer({
         </button>
       </div>
 
-      <div className="toolbar-row">
+      {/* Row 2: Search + Severity Filter + Count */}
+      <div className="log-toolbar-row">
         <input
           ref={searchInputRef}
           type="search"
           className="input"
-          style={{ flex: '1 1 180px' }}
+          style={{ flex: '1 1 130px', minWidth: 110 }}
           aria-label="Filter log lines"
-          placeholder="Search log output (Ctrl+F)..."
+          placeholder="Search logs (Ctrl+F)..."
           value={search}
           onChange={(e) => setSearch(e.target.value)}
         />
@@ -508,6 +485,7 @@ export function LogViewer({
             type="button"
             className="segmented-btn"
             aria-pressed={levelFilter === 'all'}
+            aria-label={`All, ${parsedLines.length}`}
             onClick={() => setLevelFilter('all')}
           >
             <span>All</span>
@@ -519,6 +497,7 @@ export function LogViewer({
             type="button"
             className="segmented-btn"
             aria-pressed={levelFilter === 'error'}
+            aria-label={`Errors, ${levelCounts.errorCount}`}
             onClick={() => setLevelFilter('error')}
           >
             {levelCounts.errorCount > 0 && levelFilter !== 'error' && (
@@ -533,6 +512,7 @@ export function LogViewer({
             type="button"
             className="segmented-btn"
             aria-pressed={levelFilter === 'warn'}
+            aria-label={`Warn+, ${warnPlusCount}`}
             onClick={() => setLevelFilter('warn')}
           >
             {warnPlusCount > 0 && levelFilter !== 'warn' && (
@@ -570,8 +550,8 @@ export function LogViewer({
       <div className="log-viewport-wrap">
         <div
           ref={boxRef}
-          className={`code-box${wrap ? ' wrap' : ''}`}
-          style={{ flex: 1, fontSize: `${fontSizePx}px`, lineHeight: 1.5 }}
+          className={`code-box log-viewport${wrap ? ' wrap' : ''}`}
+          style={{ fontSize: '12.5px', lineHeight: 1.5 }}
           onScroll={handleViewportScroll}
         >
           {loading && parsedLines.length === 0

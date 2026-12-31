@@ -152,11 +152,6 @@ export function TitleBar({
             Demo Fixture
           </span>
         )}
-        {writeModeActive && (
-          <span className="titlebar-pill write" data-tauri-drag-region="">
-            Write Mode
-          </span>
-        )}
       </div>
 
       <div className="titlebar-spacer" data-tauri-drag-region="" />

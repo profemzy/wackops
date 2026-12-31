@@ -161,7 +161,7 @@ impl DiagnosticsStore {
         let safe_msg = redact_text(message);
         let line = format!(
             "{} [{}] [{}] {}",
-            Utc::now().to_rfc3339(),
+            Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
             level,
             component,
             safe_msg

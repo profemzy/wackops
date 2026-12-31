@@ -104,7 +104,17 @@ pub fn project_dynamic_object(
             }
 
             // Collect container specs & config refs
-            let mut spec_map: BTreeMap<String, (bool, bool, String, bool)> = BTreeMap::new();
+            struct ContainerSpecMeta {
+                has_mem_lim: bool,
+                has_cpu_req: bool,
+                cpu_req: Option<String>,
+                cpu_lim: Option<String>,
+                mem_req: Option<String>,
+                mem_lim: Option<String>,
+                image: String,
+                is_init: bool,
+            }
+            let mut spec_map: BTreeMap<String, ContainerSpecMeta> = BTreeMap::new();
             for (field_name, is_init) in [("containers", false), ("initContainers", true)] {
                 if let Some(arr) = data
                     .pointer(&format!("/spec/{field_name}"))
@@ -121,9 +131,37 @@ pub fn project_dynamic_object(
                             .and_then(Value::as_str)
                             .unwrap_or("")
                             .to_string();
-                        let has_mem_lim = c.pointer("/resources/limits/memory").is_some();
-                        let has_cpu_req = c.pointer("/resources/requests/cpu").is_some();
-                        spec_map.insert(cname.clone(), (has_mem_lim, has_cpu_req, image, is_init));
+                        let cpu_req = c
+                            .pointer("/resources/requests/cpu")
+                            .and_then(Value::as_str)
+                            .map(String::from);
+                        let cpu_lim = c
+                            .pointer("/resources/limits/cpu")
+                            .and_then(Value::as_str)
+                            .map(String::from);
+                        let mem_req = c
+                            .pointer("/resources/requests/memory")
+                            .and_then(Value::as_str)
+                            .map(String::from);
+                        let mem_lim = c
+                            .pointer("/resources/limits/memory")
+                            .and_then(Value::as_str)
+                            .map(String::from);
+                        let has_mem_lim = mem_lim.is_some();
+                        let has_cpu_req = cpu_req.is_some();
+                        spec_map.insert(
+                            cname.clone(),
+                            ContainerSpecMeta {
+                                has_mem_lim,
+                                has_cpu_req,
+                                cpu_req,
+                                cpu_lim,
+                                mem_req,
+                                mem_lim,
+                                image,
+                                is_init,
+                            },
+                        );
 
                         if let Some(env_from) = c.get("envFrom").and_then(Value::as_array) {
                             for ef in env_from {
@@ -245,7 +283,7 @@ pub fn project_dynamic_object(
                             .get("image")
                             .and_then(Value::as_str)
                             .map(String::from)
-                            .or_else(|| spec_map.get(&cname).map(|m| m.2.clone()))
+                            .or_else(|| spec_map.get(&cname).map(|m| m.image.clone()))
                             .unwrap_or_default();
                         let (state_str, reason) = extract_container_state(cs);
                         if !is_init {
@@ -267,10 +305,7 @@ pub fn project_dynamic_object(
                                 worst_reason = Some(labeled);
                             }
                         }
-                        let (has_mem_lim, has_cpu_req) = spec_map
-                            .get(&cname)
-                            .map(|m| (m.0, m.1))
-                            .unwrap_or((false, false));
+                        let meta = spec_map.get(&cname);
                         containers.push(ContainerSummary {
                             name: cname,
                             image,
@@ -279,28 +314,36 @@ pub fn project_dynamic_object(
                             reason,
                             restarts: rc,
                             is_init,
-                            has_memory_limit: has_mem_lim,
-                            has_cpu_request: has_cpu_req,
+                            has_memory_limit: meta.is_some_and(|m| m.has_mem_lim),
+                            has_cpu_request: meta.is_some_and(|m| m.has_cpu_req),
+                            cpu_request: meta.and_then(|m| m.cpu_req.clone()),
+                            cpu_limit: meta.and_then(|m| m.cpu_lim.clone()),
+                            memory_request: meta.and_then(|m| m.mem_req.clone()),
+                            memory_limit: meta.and_then(|m| m.mem_lim.clone()),
                         });
                     }
                 }
             }
 
             if containers.is_empty() {
-                for (cname, (has_mem_lim, has_cpu_req, image, is_init)) in &spec_map {
-                    if !*is_init {
+                for (cname, meta) in &spec_map {
+                    if !meta.is_init {
                         total_count += 1;
                     }
                     containers.push(ContainerSummary {
                         name: cname.clone(),
-                        image: image.clone(),
+                        image: meta.image.clone(),
                         ready: false,
                         state: phase.to_string(),
                         reason: None,
                         restarts: 0,
-                        is_init: *is_init,
-                        has_memory_limit: *has_mem_lim,
-                        has_cpu_request: *has_cpu_req,
+                        is_init: meta.is_init,
+                        has_memory_limit: meta.has_mem_lim,
+                        has_cpu_request: meta.has_cpu_req,
+                        cpu_request: meta.cpu_req.clone(),
+                        cpu_limit: meta.cpu_lim.clone(),
+                        memory_request: meta.mem_req.clone(),
+                        memory_limit: meta.mem_lim.clone(),
                     });
                 }
             }
@@ -393,7 +436,7 @@ pub fn project_dynamic_object(
                 if roles.is_empty() {
                     "worker".into()
                 } else {
-                    roles.join(",")
+                    roles.join(", ")
                 },
             );
             if let Some(ver) = str_at(data, &["status", "nodeInfo", "kubeletVersion"]) {
@@ -413,6 +456,11 @@ pub fn project_dynamic_object(
             }
             if let Some(mem_alloc) = str_at(data, &["status", "allocatable", "memory"]) {
                 summary_fields.insert("Memory Allocatable".into(), format_k8s_memory(mem_alloc));
+            }
+            if let Some(pods_alloc) = str_at(data, &["status", "allocatable", "pods"])
+                .or_else(|| str_at(data, &["status", "capacity", "pods"]))
+            {
+                summary_fields.insert("Pod Capacity".into(), pods_alloc.to_string());
             }
             if let Some(addrs) = data.pointer("/status/addresses").and_then(Value::as_array) {
                 for a in addrs {
@@ -767,7 +815,11 @@ pub fn project_dynamic_object(
                     .map(|m| m.len())
                     .unwrap_or(0);
             summary_fields.insert("Keys".into(), key_count.to_string());
-            status_label = format!("{key_count} keys");
+            status_label = if key_count == 1 {
+                "1 key".to_string()
+            } else {
+                format!("{key_count} keys")
+            };
             health = HealthStatus::Info;
         }
         "Secret" => {
@@ -869,7 +921,11 @@ pub fn project_dynamic_object(
                 .map(|a| a.len())
                 .unwrap_or(0);
             summary_fields.insert("Rules".into(), rule_count.to_string());
-            status_label = format!("{rule_count} rules");
+            status_label = if rule_count == 1 {
+                "1 rule".to_string()
+            } else {
+                format!("{rule_count} rules")
+            };
             health = HealthStatus::Info;
         }
         "RoleBinding" | "ClusterRoleBinding" => {
@@ -882,7 +938,11 @@ pub fn project_dynamic_object(
                 .unwrap_or(0);
             summary_fields.insert("Role".into(), format!("{role_kind}/{role_name}"));
             summary_fields.insert("Subjects".into(), subj_count.to_string());
-            status_label = format!("{subj_count} subjects");
+            status_label = if subj_count == 1 {
+                "1 subject".to_string()
+            } else {
+                format!("{subj_count} subjects")
+            };
             health = HealthStatus::Info;
         }
         "Namespace" => {
@@ -958,6 +1018,27 @@ pub fn project_dynamic_object(
                 "Progressing" | "Pending" | "OutOfSync" => HealthStatus::Warning,
                 _ => HealthStatus::Info,
             };
+
+            // Extract concise scalar fallback fields from status/spec when printer columns are absent
+            for (label, path) in [
+                ("Chart", &["spec", "chart"][..]),
+                ("Version", &["spec", "version"][..]),
+                ("Target Namespace", &["spec", "targetNamespace"][..]),
+                ("Source", &["spec", "source"][..]),
+                ("Sync", &["status", "sync", "status"][..]),
+                ("Health", &["status", "health", "status"][..]),
+                ("Job", &["status", "jobName"][..]),
+                ("Endpoint", &["spec", "endpoint"][..]),
+                ("Host", &["spec", "host"][..]),
+                ("Issuer", &["spec", "issuerRef", "name"][..]),
+            ] {
+                if summary_fields.len() >= 4 {
+                    break;
+                }
+                if let Some(val) = scalar_at(data, path) {
+                    summary_fields.insert(label.into(), val);
+                }
+            }
         }
     }
 
@@ -1084,7 +1165,7 @@ pub fn build_resource_detail(
     let yaml = serde_yaml_ng::to_string(&yaml_obj).unwrap_or_else(|_| "# YAML render error".into());
     let conditions = extract_conditions(&obj.data);
     let metrics_note = if supports_runtime_metrics(&summary.resource_ref.kind) {
-        "Metrics unavailable (metrics-server not queried)".to_string()
+        "Live CPU/Memory utilization is not queried (metrics-server API not enabled); inspect container spec requests/limits below.".to_string()
     } else {
         String::new()
     };
@@ -1135,6 +1216,111 @@ fn extract_primary_condition(data: &Value) -> Option<(String, bool)> {
         }
     }
     None
+}
+
+fn scalar_at(data: &Value, path: &[&str]) -> Option<String> {
+    let mut cur = data;
+    for seg in path {
+        cur = cur.get(*seg)?;
+    }
+    match cur {
+        Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(if *b { "true" } else { "false" }.to_string()),
+        _ => None,
+    }
+}
+
+/// Evaluates common Kubernetes CRD `additionalPrinterColumns` JSONPath expressions against a
+/// DynamicObject (e.g. `.spec.chart`, `.status.sync.status`, `.status.conditions[?(@.type=="Ready")].status`)
+/// and populates `summary.summary_fields`.
+pub fn apply_printer_columns(
+    summary: &mut ResourceSummary,
+    obj: &DynamicObject,
+    columns: &[isakoso_domain::PrinterColumnSpec],
+) {
+    if columns.is_empty() {
+        return;
+    }
+    let root = serde_json::to_value(obj).unwrap_or(Value::Null);
+    let mut populated = BTreeMap::new();
+    for col in columns.iter().filter(|c| c.priority == 0).take(6) {
+        if col.name.eq_ignore_ascii_case("age")
+            || col.json_path.trim() == ".metadata.creationTimestamp"
+        {
+            continue;
+        }
+        if let Some(val) = eval_simple_jsonpath(&root, &col.json_path) {
+            populated.insert(col.name.clone(), val);
+        }
+    }
+    if !populated.is_empty() {
+        summary.summary_fields = populated;
+    }
+}
+
+fn eval_simple_jsonpath(root: &Value, raw_path: &str) -> Option<String> {
+    let path = raw_path.trim().trim_start_matches('$').trim_start_matches('.');
+    if path.is_empty() {
+        return None;
+    }
+    let mut cur = root;
+    // Handle `.status.conditions[?(@.type=="Ready")].status` pattern cleanly
+    if let Some((prefix, rest)) = path.split_once("[?(@.") {
+        for seg in prefix.split('.').filter(|s| !s.is_empty()) {
+            cur = cur.get(seg)?;
+        }
+        let (cond_expr, tail) = rest.split_once(")]")?;
+        let (field_name, expected_raw) = cond_expr.split_once("==")?;
+        let expected = expected_raw
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'');
+        let arr = cur.as_array()?;
+        cur = arr.iter().find(|item| {
+            item.get(field_name.trim())
+                .and_then(Value::as_str)
+                .is_some_and(|v| v == expected)
+        })?;
+        for seg in tail.trim_start_matches('.').split('.').filter(|s| !s.is_empty()) {
+            cur = cur.get(seg)?;
+        }
+    } else {
+        for seg in path.split('.').filter(|s| !s.is_empty()) {
+            if let Some((key, idx_part)) = seg.split_once('[') {
+                if !key.is_empty() {
+                    cur = cur.get(key)?;
+                }
+                let idx_str = idx_part.trim_end_matches(']');
+                if let Ok(idx) = idx_str.parse::<usize>() {
+                    cur = cur.get(idx)?;
+                } else {
+                    return None;
+                }
+            } else {
+                cur = cur.get(seg)?;
+            }
+        }
+    }
+    match cur {
+        Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(if *b { "true" } else { "false" }.to_string()),
+        Value::Array(arr) => {
+            let items: Vec<String> = arr
+                .iter()
+                .filter_map(|v| match v {
+                    Value::String(s) => Some(s.clone()),
+                    Value::Number(n) => Some(n.to_string()),
+                    Value::Bool(b) => Some(b.to_string()),
+                    _ => None,
+                })
+                .take(4)
+                .collect();
+            (!items.is_empty()).then(|| items.join(", "))
+        }
+        _ => None,
+    }
 }
 
 pub fn format_k8s_cpu(raw: &str) -> String {
@@ -1338,7 +1524,7 @@ mod tests {
         assert_eq!(sum.health, HealthStatus::Healthy);
         assert_eq!(
             sum.summary_fields.get("Roles").map(String::as_str),
-            Some("control-plane,etcd")
+            Some("control-plane, etcd")
         );
         assert_eq!(
             sum.summary_fields.get("Version").map(String::as_str),
@@ -1526,5 +1712,63 @@ mod tests {
         );
         assert_eq!(cm_detail.summary.status_label, "2 keys");
         assert!(cm_detail.metrics_note.is_empty());
+    }
+
+    #[test]
+    fn evaluates_crd_additional_printer_columns_and_scalar_fallbacks() {
+        let crd_obj = dyn_obj_without_types(json!({
+            "metadata": { "name": "rke2-coredns", "namespace": "kube-system", "uid": "addon-1" },
+            "spec": {
+                "source": "/var/lib/rancher/rke2/server/manifests/rke2-coredns.yaml",
+                "checksum": "abc123def456"
+            },
+            "status": {
+                "ready": true,
+                "conditions": [
+                    { "type": "Ready", "status": "True", "message": "Synced" }
+                ]
+            }
+        }));
+
+        let mut summary = project_dynamic_object(
+            &ContextId::new("live"),
+            "k3s.cattle.io/v1",
+            "Addon",
+            "addons",
+            &crd_obj,
+        );
+        let cols = vec![
+            isakoso_domain::PrinterColumnSpec {
+                name: "Source".into(),
+                json_path: ".spec.source".into(),
+                col_type: "string".into(),
+                priority: 0,
+            },
+            isakoso_domain::PrinterColumnSpec {
+                name: "Ready".into(),
+                json_path: ".status.conditions[?(@.type==\"Ready\")].status".into(),
+                col_type: "string".into(),
+                priority: 0,
+            },
+            isakoso_domain::PrinterColumnSpec {
+                name: "Checksum".into(),
+                json_path: ".spec.checksum".into(),
+                col_type: "string".into(),
+                priority: 0,
+            },
+        ];
+        apply_printer_columns(&mut summary, &crd_obj, &cols);
+        assert_eq!(
+            summary.summary_fields.get("Source").map(String::as_str),
+            Some("/var/lib/rancher/rke2/server/manifests/rke2-coredns.yaml")
+        );
+        assert_eq!(
+            summary.summary_fields.get("Ready").map(String::as_str),
+            Some("True")
+        );
+        assert_eq!(
+            summary.summary_fields.get("Checksum").map(String::as_str),
+            Some("abc123def456")
+        );
     }
 }

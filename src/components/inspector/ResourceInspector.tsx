@@ -111,6 +111,8 @@ export function ResourceInspector({
   const lastDragSizeRef = useRef<number | null>(null);
   const loadSeqRef = useRef(0);
   const prevTargetKeyRef = useRef<string | null>(null);
+  const prevTargetIdentityRef = useRef<string | null>(null);
+  const handledTabReqSeqRef = useRef(0);
 
   // Clear drag state if dock or maximized state flips mid-drag
   useEffect(() => {
@@ -166,35 +168,53 @@ export function ResourceInspector({
     }
   };
 
+  const targetIdentity = target
+    ? `${target.contextId}|${target.kind}|${target.namespace ?? ''}|${target.name}|${target.uid}`
+    : null;
+
   useEffect(() => {
-    if (!target) {
+    if (!target || !targetIdentity) {
       loadSeqRef.current += 1;
       prevTargetKeyRef.current = null;
+      prevTargetIdentityRef.current = null;
       setDetail(null);
       setError(null);
       setState('idle');
+      setTab('overview');
       return;
     }
-    if (target.kind !== 'Pod' && (tab === 'logs' || tab === 'debug')) {
-      setTab('overview');
+
+    const identityChanged = prevTargetIdentityRef.current !== targetIdentity;
+    if (identityChanged) {
+      prevTargetIdentityRef.current = targetIdentity;
+      // P0-2: Never carry Actions or Exec & Ports across resource transitions; reset to Overview
+      // unless this exact selection came with a fresh explicit tab jump (handled right below).
+      const hasFreshTabRequest =
+        tabRequestSeq > handledTabReqSeqRef.current && requestedTab !== null;
+      if (!hasFreshTabRequest) {
+        setTab('overview');
+      }
     }
+
     void loadDetail();
     return () => {
       loadSeqRef.current += 1;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [target?.uid, target?.contextId, generation]);
+  }, [targetIdentity, generation]);
 
-  // Honor explicit quick-action tab jump (e.g. clicking "Logs" or "YAML" on a table row)
+  // Apply explicit quick-action tab jump without triggering a redundant detail re-fetch
   useEffect(() => {
-    if (!target || !requestedTab || tabRequestSeq === 0) return;
-    if ((requestedTab === 'logs' || requestedTab === 'debug') && target.kind !== 'Pod') {
-      setTab('overview');
-    } else {
-      setTab(requestedTab);
+    if (!target || !targetIdentity) return;
+    if (tabRequestSeq > handledTabReqSeqRef.current && requestedTab !== null) {
+      handledTabReqSeqRef.current = tabRequestSeq;
+      if ((requestedTab === 'logs' || requestedTab === 'debug') && target.kind !== 'Pod') {
+        setTab('overview');
+      } else {
+        setTab(requestedTab);
+      }
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tabRequestSeq]);
+  }, [target, targetIdentity, requestedTab, tabRequestSeq]);
 
   if (!target) return null;
 
@@ -419,134 +439,150 @@ export function ResourceInspector({
         aria-label="Resource inspector"
       >
         <div
-          className="inspector-header"
+          className="inspector-header inspector-header-stacked"
           onDoubleClick={(e) => {
             if ((e.target as HTMLElement).closest('button')) return;
             onToggleMaximize();
           }}
         >
-          <div style={{ minWidth: 0, flex: 1 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+          {/* Row 1: Kind/status pills on left + utility icon strip on right */}
+          <div className="inspector-header-top">
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', minWidth: 0 }}>
               <span className="status-pill info">{effectiveKind}</span>
               {detail && <HealthBadge health={detail.summary.health} label={detail.summary.statusLabel} />}
               {maximized && <span className="status-pill stale">Focus Mode</span>}
             </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 4, margin: '6px 0 2px' }}>
-              <h2
-                className="mono"
-                style={{
-                  margin: 0,
-                  fontSize: '0.96rem',
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
-                  whiteSpace: 'nowrap',
-                }}
-                title={target.name}
-              >
-                {target.name}
-              </h2>
+
+            <div className="inspector-header-actions">
+              {hasStepper && onSelectSibling && (
+                <div
+                  className="inspector-stepper"
+                  role="group"
+                  aria-label={`Resource ${siblingIndex + 1} of ${siblingRefs.length}`}
+                >
+                  <button
+                    type="button"
+                    className="btn btn-quiet"
+                    style={{ padding: '2px 4px', minHeight: 24, minWidth: 24 }}
+                    aria-label="Previous resource"
+                    title="Previous resource in table"
+                    disabled={siblingIndex <= 0}
+                    onClick={() => {
+                      const prev = siblingRefs[siblingIndex - 1];
+                      if (prev) onSelectSibling(prev);
+                    }}
+                  >
+                    <ChevronUp size={13} aria-hidden="true" />
+                  </button>
+                  <span className="inspector-stepper-count" aria-hidden="true">
+                    {siblingIndex + 1}/{siblingRefs.length}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-quiet"
+                    style={{ padding: '2px 4px', minHeight: 24, minWidth: 24 }}
+                    aria-label="Next resource"
+                    title="Next resource in table"
+                    disabled={siblingIndex >= siblingRefs.length - 1}
+                    onClick={() => {
+                      const next = siblingRefs[siblingIndex + 1];
+                      if (next) onSelectSibling(next);
+                    }}
+                  >
+                    <ChevronDown size={13} aria-hidden="true" />
+                  </button>
+                </div>
+              )}
               <button
                 type="button"
                 className="btn btn-quiet"
-                style={{ padding: '2px 5px', minHeight: 24, minWidth: 24, flexShrink: 0 }}
-                aria-label="Copy resource name"
-                title={copiedName ? 'Copied!' : 'Copy resource name'}
-                onClick={handleCopyName}
+                aria-label={dock === 'right' ? 'Dock inspector to bottom (Ctrl+J)' : 'Dock inspector to right (Ctrl+J)'}
+                title={dock === 'right' ? 'Dock bottom for wide logs (Ctrl+J)' : 'Dock right split (Ctrl+J)'}
+                onClick={onToggleDock}
               >
-                {copiedName ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
+                {dock === 'right' ? <PanelBottom size={14} aria-hidden="true" /> : <PanelRight size={14} aria-hidden="true" />}
               </button>
-            </div>
-            <div style={{ fontSize: '0.75rem', color: 'var(--isakoso-ink-muted)' }}>
-              {target.contextId} · {target.namespace ? `ns: ${target.namespace}` : 'cluster-scoped'}
+              <button
+                type="button"
+                className="btn btn-quiet"
+                aria-label={maximized ? 'Restore inspector split (Ctrl+Shift+M)' : 'Maximize inspector to focus mode (Ctrl+Shift+M)'}
+                title={maximized ? 'Restore split view (Ctrl+Shift+M)' : 'Full-workspace Focus Mode (Ctrl+Shift+M)'}
+                onClick={onToggleMaximize}
+              >
+                {maximized ? <Minimize2 size={14} aria-hidden="true" /> : <Maximize2 size={14} aria-hidden="true" />}
+              </button>
+              <button
+                type="button"
+                className="btn btn-quiet"
+                aria-label={pinned ? 'Unpin inspector' : 'Pin inspector'}
+                aria-pressed={pinned}
+                onClick={onTogglePin}
+                title={pinned ? 'Pinned across navigation within scope' : 'Pin inspector'}
+              >
+                <Pin size={14} aria-hidden="true" style={pinned ? { color: 'var(--isakoso-brand-text)' } : undefined} />
+              </button>
+              <button
+                type="button"
+                className="btn btn-quiet"
+                aria-label="Refresh resource"
+                title="Refresh resource"
+                onClick={() => void loadDetail()}
+              >
+                <RefreshCw size={14} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                className="btn btn-quiet"
+                aria-label="Close inspector"
+                title="Close inspector (Esc)"
+                onClick={onClose}
+              >
+                <X size={15} aria-hidden="true" />
+              </button>
             </div>
           </div>
 
-          <div className="inspector-header-actions">
-            {hasStepper && onSelectSibling && (
-              <div
-                className="inspector-stepper"
-                role="group"
-                aria-label={`Resource ${siblingIndex + 1} of ${siblingRefs.length}`}
-              >
-                <button
-                  type="button"
-                  className="btn btn-quiet"
-                  style={{ padding: '2px 4px', minHeight: 24, minWidth: 24 }}
-                  aria-label="Previous resource"
-                  title="Previous resource in table"
-                  disabled={siblingIndex <= 0}
-                  onClick={() => {
-                    const prev = siblingRefs[siblingIndex - 1];
-                    if (prev) onSelectSibling(prev);
-                  }}
-                >
-                  <ChevronUp size={13} aria-hidden="true" />
-                </button>
-                <span className="inspector-stepper-count" aria-hidden="true">
-                  {siblingIndex + 1}/{siblingRefs.length}
-                </span>
-                <button
-                  type="button"
-                  className="btn btn-quiet"
-                  style={{ padding: '2px 4px', minHeight: 24, minWidth: 24 }}
-                  aria-label="Next resource"
-                  title="Next resource in table"
-                  disabled={siblingIndex >= siblingRefs.length - 1}
-                  onClick={() => {
-                    const next = siblingRefs[siblingIndex + 1];
-                    if (next) onSelectSibling(next);
-                  }}
-                >
-                  <ChevronDown size={13} aria-hidden="true" />
-                </button>
-              </div>
-            )}
+          {/* Row 2: Full-width resource name + Copy */}
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+            <h2
+              className="mono"
+              style={{
+                margin: 0,
+                fontSize: '0.98rem',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+                minWidth: 0,
+              }}
+              title={target.name}
+            >
+              {target.name}
+            </h2>
             <button
               type="button"
               className="btn btn-quiet"
-              aria-label={dock === 'right' ? 'Dock inspector to bottom (Ctrl+J)' : 'Dock inspector to right (Ctrl+J)'}
-              title={dock === 'right' ? 'Dock bottom for wide logs (Ctrl+J)' : 'Dock right split (Ctrl+J)'}
-              onClick={onToggleDock}
+              style={{ padding: '2px 5px', minHeight: 24, minWidth: 24, flexShrink: 0 }}
+              aria-label="Copy resource name"
+              title={copiedName ? 'Copied!' : 'Copy resource name'}
+              onClick={handleCopyName}
             >
-              {dock === 'right' ? <PanelBottom size={14} aria-hidden="true" /> : <PanelRight size={14} aria-hidden="true" />}
+              {copiedName ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
             </button>
-            <button
-              type="button"
-              className="btn btn-quiet"
-              aria-label={maximized ? 'Restore inspector split (Ctrl+Shift+M)' : 'Maximize inspector to focus mode (Ctrl+Shift+M)'}
-              title={maximized ? 'Restore split view (Ctrl+Shift+M)' : 'Full-workspace Focus Mode (Ctrl+Shift+M)'}
-              onClick={onToggleMaximize}
-            >
-              {maximized ? <Minimize2 size={14} aria-hidden="true" /> : <Maximize2 size={14} aria-hidden="true" />}
-            </button>
-            <button
-              type="button"
-              className="btn btn-quiet"
-              aria-label={pinned ? 'Unpin inspector' : 'Pin inspector'}
-              aria-pressed={pinned}
-              onClick={onTogglePin}
-              title={pinned ? 'Pinned across navigation within scope' : 'Pin inspector'}
-            >
-              <Pin size={14} aria-hidden="true" style={pinned ? { color: 'var(--isakoso-brand-text)' } : undefined} />
-            </button>
-            <button
-              type="button"
-              className="btn btn-quiet"
-              aria-label="Refresh resource"
-              title="Refresh resource"
-              onClick={() => void loadDetail()}
-            >
-              <RefreshCw size={14} aria-hidden="true" />
-            </button>
-            <button
-              type="button"
-              className="btn btn-quiet"
-              aria-label="Close inspector"
-              title="Close inspector (Esc)"
-              onClick={onClose}
-            >
-              <X size={15} aria-hidden="true" />
-            </button>
+          </div>
+
+          {/* Row 3: Full-width context + namespace metadata */}
+          <div
+            className="mono"
+            style={{
+              fontSize: '0.75rem',
+              color: 'var(--isakoso-ink-muted)',
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+              whiteSpace: 'nowrap',
+            }}
+            title={`${target.contextId} · ${target.namespace ? `ns: ${target.namespace}` : 'cluster-scoped'}`}
+          >
+            {target.contextId} · {target.namespace ? `ns: ${target.namespace}` : 'cluster-scoped'}
           </div>
         </div>
 
@@ -599,24 +635,30 @@ export function ResourceInspector({
           {detail && tab === 'overview' && (
             <>
               <div className="card" style={{ padding: 12 }}>
-                <div className="kv-grid">
-                  <span className="kv-key">API Version</span>
-                  <span className="kv-val mono">{detail.summary.resourceRef.apiVersion}</span>
-                  <span className="kv-key">Age</span>
-                  <span className="kv-val tabular">{formatAge(detail.summary.ageSeconds)}</span>
-                  <span className="kv-key">Resource Version</span>
-                  <span className="kv-val mono">{detail.summary.resourceRef.resourceVersion ?? '-'}</span>
+                <div className="kv-grid-2col">
+                  <div className="kv-pair">
+                    <span className="kv-key">API Version</span>
+                    <span className="kv-val mono">{detail.summary.resourceRef.apiVersion}</span>
+                  </div>
+                  <div className="kv-pair">
+                    <span className="kv-key">Age</span>
+                    <span className="kv-val mono tabular">{formatAge(detail.summary.ageSeconds)}</span>
+                  </div>
+                  <div className="kv-pair">
+                    <span className="kv-key">Resource Version</span>
+                    <span className="kv-val mono tabular">{detail.summary.resourceRef.resourceVersion ?? '-'}</span>
+                  </div>
                   {detail.summary.nodeName && (
-                    <>
+                    <div className="kv-pair">
                       <span className="kv-key">Node</span>
                       <span className="kv-val mono">{detail.summary.nodeName}</span>
-                    </>
+                    </div>
                   )}
                   {detail.summary.podIp && (
-                    <>
+                    <div className="kv-pair">
                       <span className="kv-key">{effectiveKind === 'Node' ? 'Internal IP' : 'Pod IP'}</span>
-                      <span className="kv-val mono">{detail.summary.podIp}</span>
-                    </>
+                      <span className="kv-val mono tabular">{detail.summary.podIp}</span>
+                    </div>
                   )}
                   {Object.entries(detail.summary.summaryFields)
                     .filter(([k]) => {
@@ -625,9 +667,9 @@ export function ResourceInspector({
                       return true;
                     })
                     .map(([k, v]) => (
-                      <div key={k} style={{ display: 'contents' }}>
+                      <div key={k} className="kv-pair">
                         <span className="kv-key">{k}</span>
-                        <span className="kv-val tabular">{v}</span>
+                        <span className="kv-val mono tabular">{v}</span>
                       </div>
                     ))}
                 </div>
@@ -650,31 +692,45 @@ export function ResourceInspector({
                 <section className="card" style={{ padding: 12 }}>
                   <h3 style={{ margin: '0 0 8px', fontSize: '0.84rem' }}>Containers</h3>
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                    {detail.summary.containers.map((c) => (
-                      <div
-                        key={c.name}
-                        style={{
-                          padding: 8,
-                          borderRadius: 6,
-                          background: 'var(--isakoso-bg-sunken)',
-                          fontSize: '0.8rem',
-                        }}
-                      >
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                          <strong className="mono">{c.name}</strong>
-                          <HealthBadge
-                            health={c.ready ? 'healthy' : c.reason ? 'danger' : 'warning'}
-                            label={c.reason ?? c.state}
-                          />
+                    {detail.summary.containers.map((c) => {
+                      const cpuSpec =
+                        c.cpuRequest || c.cpuLimit
+                          ? `${c.cpuRequest ?? '-'} req / ${c.cpuLimit ?? 'no limit'}`
+                          : 'unspecified';
+                      const memSpec =
+                        c.memoryRequest || c.memoryLimit
+                          ? `${c.memoryRequest ?? '-'} req / ${c.memoryLimit ?? 'no limit'}`
+                          : c.hasMemoryLimit
+                            ? 'limit set'
+                            : 'no limit';
+                      return (
+                        <div
+                          key={c.name}
+                          style={{
+                            padding: 9,
+                            borderRadius: 6,
+                            background: 'var(--isakoso-bg-sunken)',
+                            fontSize: '0.8rem',
+                          }}
+                        >
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                            <strong className="mono">{c.name}</strong>
+                            <HealthBadge
+                              health={c.ready ? 'healthy' : c.reason ? 'danger' : 'warning'}
+                              label={c.reason ?? c.state}
+                            />
+                          </div>
+                          <div className="mono" style={{ fontSize: '0.74rem', color: 'var(--isakoso-ink-muted)', marginTop: 4, wordBreak: 'break-all' }}>
+                            {c.image}
+                          </div>
+                          <div className="tabular mono" style={{ fontSize: '0.74rem', marginTop: 5, color: 'var(--isakoso-ink-muted)', display: 'flex', flexWrap: 'wrap', gap: '4px 12px' }}>
+                            <span>Restarts: <strong style={{ color: 'var(--isakoso-ink-primary)' }}>{c.restarts}</strong></span>
+                            <span>CPU: {cpuSpec}</span>
+                            <span>Mem: {memSpec}</span>
+                          </div>
                         </div>
-                        <div className="mono" style={{ fontSize: '0.74rem', color: 'var(--isakoso-ink-muted)', marginTop: 4 }}>
-                          {c.image}
-                        </div>
-                        <div className="tabular" style={{ fontSize: '0.75rem', marginTop: 2 }}>
-                          Restarts: {c.restarts} · Memory limit: {c.hasMemoryLimit ? 'set' : 'not set'}
-                        </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 </section>
               )}

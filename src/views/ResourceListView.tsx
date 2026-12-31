@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { FileCode2, Plus, RefreshCw, ScrollText, Terminal } from 'lucide-react';
+import { Check, ChevronDown, FileCode2, Plus, RefreshCw, ScrollText, Terminal } from 'lucide-react';
 import { getApi } from '@/api/client';
 import { DataTable, type ColumnDef } from '@/components/DataTable';
 import { HealthBadge } from '@/components/StatusBadge';
@@ -16,7 +16,7 @@ import type {
   ResourceRef,
   ResourceSummary,
 } from '@/types/ipc';
-import { allowsNumericCount, formatAge, scopeLabel } from '@/types/ipc';
+import { allowsNumericCount, formatAge, formatRelativeTime, scopeLabel } from '@/types/ipc';
 
 export type ResourceSection =
   | 'nodes'
@@ -27,6 +27,13 @@ export type ResourceSection =
   | 'storage'
   | 'access'
   | 'crds';
+
+export interface WorkloadsTabCounts {
+  deployments?: number | null;
+  statefulsets?: number | null;
+  daemonsets?: number | null;
+  cronjobs?: number | null;
+}
 
 interface ResourceTabSpec {
   label: string;
@@ -61,6 +68,80 @@ function kindToPlural(kind: string, fallback: string): string {
     ClusterRoleBinding: 'clusterrolebindings',
   };
   return map[kind] ?? fallback;
+}
+
+function pluralizeCrdTitle(crd: ApiResourceDescriptor): string {
+  const kind = crd.kind;
+  if (kind.endsWith('s') || kind.endsWith('x') || kind.endsWith('ch') || kind.endsWith('sh')) {
+    return `${kind}es`;
+  }
+  if (kind.endsWith('y') && !/[aeiou]y$/i.test(kind)) {
+    return `${kind.slice(0, -1)}ies`;
+  }
+  return `${kind}s`;
+}
+
+function capitalizeSection(section: ResourceSection): string {
+  const map: Record<ResourceSection, string> = {
+    nodes: 'Nodes',
+    pods: 'Pods',
+    workloads: 'Workloads',
+    network: 'Network',
+    configuration: 'Configuration',
+    storage: 'Storage',
+    access: 'Access',
+    crds: 'Custom Resources',
+  };
+  return map[section];
+}
+
+function parseLeadingNumber(text: string | undefined): number {
+  if (!text) return 0;
+  const m = text.match(/^(\d+(?:\.\d+)?)/);
+  return m ? Number(m[1]) : 0;
+}
+
+/** Unit-aware parser for Kubernetes memory/storage quantities (e.g. "500.0 MiB", "5.0 GiB", "20Gi"). */
+function parseCapacityBytes(text: string | undefined): number {
+  if (!text) return 0;
+  const m = text.trim().match(/^(\d+(?:\.\d+)?)\s*([KMGTPE]i?B?)?/i);
+  if (!m) return 0;
+  const val = Number(m[1]);
+  const unit = (m[2] ?? '').toLowerCase();
+  const multipliers: Record<string, number> = {
+    '': 1,
+    b: 1,
+    k: 1e3,
+    kb: 1e3,
+    ki: 1024,
+    kib: 1024,
+    m: 1e6,
+    mb: 1e6,
+    mi: 1024 ** 2,
+    mib: 1024 ** 2,
+    g: 1e9,
+    gb: 1e9,
+    gi: 1024 ** 3,
+    gib: 1024 ** 3,
+    t: 1e12,
+    tb: 1e12,
+    ti: 1024 ** 4,
+    tib: 1024 ** 4,
+    p: 1e15,
+    pi: 1024 ** 5,
+    pib: 1024 ** 5,
+  };
+  return val * (multipliers[unit] ?? 1);
+}
+
+/** Unit-aware parser for CPU quantities (e.g. "4 cores", "500m", "2.5"). */
+function parseCpuCores(text: string | undefined): number {
+  if (!text) return 0;
+  const trimmed = text.trim();
+  const m = trimmed.match(/^(\d+(?:\.\d+)?)\s*(m|cores?)?/i);
+  if (!m) return 0;
+  const val = Number(m[1]);
+  return m[2]?.toLowerCase() === 'm' ? val / 1000 : val;
 }
 
 const SECTION_TABS: Record<Exclude<ResourceSection, 'crds'>, ResourceTabSpec[]> = {
@@ -104,8 +185,10 @@ interface ResourceListViewProps {
   scope: NamespaceScope;
   writeModeActive: boolean;
   selectedUid: string | null;
+  inspectorOpen?: boolean;
   density: 'comfortable' | 'compact';
   headingLevel?: 'h1' | 'h2';
+  workloadsCounts?: WorkloadsTabCounts | null;
   onSelectResource: (ref: ResourceRef, initialTab?: InspectorTab) => void;
   onVisibleResourcesChange?: (refs: ResourceRef[]) => void;
   onPreviewMutation: (req: MutationRequest) => void;
@@ -126,8 +209,10 @@ export function ResourceListView({
   scope,
   writeModeActive,
   selectedUid,
+  inspectorOpen = false,
   density,
   headingLevel = 'h1',
+  workloadsCounts = null,
   onSelectResource,
   onVisibleResourcesChange,
   onPreviewMutation,
@@ -143,9 +228,13 @@ export function ResourceListView({
   const [error, setError] = useState<ErrorDetail | null>(null);
   const [lastSuccessAt, setLastSuccessAt] = useState<string | null>(null);
 
-  // CRD catalog state
+  // CRD catalog + searchable grouped combobox state
   const [crds, setCrds] = useState<ApiResourceDescriptor[]>([]);
   const [selectedCrd, setSelectedCrd] = useState<ApiResourceDescriptor | null>(null);
+  const [crdMenuOpen, setCrdMenuOpen] = useState(false);
+  const [crdFilter, setCrdFilter] = useState('');
+  const crdMenuRef = useRef<HTMLDivElement>(null);
+  const crdTriggerRef = useRef<HTMLButtonElement>(null);
 
   // Create YAML drawer toggle
   const [showCreateYaml, setShowCreateYaml] = useState(false);
@@ -160,6 +249,8 @@ export function ResourceListView({
     setPodFacet('all');
     setSearch('');
     setShowCreateYaml(false);
+    setCrdMenuOpen(false);
+    setCrdFilter('');
   }, [section]);
 
   useEffect(() => {
@@ -167,7 +258,41 @@ export function ResourceListView({
   }, [context?.id, writeModeActive]);
 
   useEffect(() => {
+    if (!crdMenuOpen) return undefined;
+    const onMouseDown = (e: MouseEvent) => {
+      if (crdMenuRef.current && e.target instanceof Node && !crdMenuRef.current.contains(e.target)) {
+        setCrdMenuOpen(false);
+      }
+    };
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setCrdMenuOpen(false);
+        crdTriggerRef.current?.focus();
+      }
+    };
+    window.addEventListener('mousedown', onMouseDown);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      window.removeEventListener('mousedown', onMouseDown);
+      window.removeEventListener('keydown', onKeyDown, true);
+    };
+  }, [crdMenuOpen]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const inEditable =
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLTextAreaElement ||
+        e.target instanceof HTMLSelectElement;
+      if (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey && !inEditable) {
+        if (document.querySelector('dialog[open]')) return;
+        e.preventDefault();
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+        return;
+      }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
         // Yield Ctrl+F to active LogViewer/YamlViewer when focus is inside the inspector or Focus Mode is active
         const active = document.activeElement as HTMLElement | null;
@@ -229,11 +354,28 @@ export function ResourceListView({
     };
   }, [section, contextId, generation]);
 
+  const groupedCrds = useMemo(() => {
+    const q = crdFilter.trim().toLowerCase();
+    const filtered = q
+      ? crds.filter((c) =>
+          `${c.kind} ${c.plural} ${c.group} ${c.apiVersion}`.toLowerCase().includes(q),
+        )
+      : crds;
+    const map = new Map<string, ApiResourceDescriptor[]>();
+    for (const c of filtered) {
+      const grp = c.group || 'core';
+      const bucket = map.get(grp) ?? [];
+      bucket.push(c);
+      map.set(grp, bucket);
+    }
+    return Array.from(map.entries()).sort(([a], [b]) => a.localeCompare(b));
+  }, [crds, crdFilter]);
+
   const activeSpec: ResourceTabSpec | null = useMemo(() => {
     if (section === 'crds') {
       if (!selectedCrd) return null;
       return {
-        label: selectedCrd.kind,
+        label: pluralizeCrdTitle(selectedCrd),
         plural: selectedCrd.plural,
         apiVersion: selectedCrd.apiVersion,
         clusterScoped: !selectedCrd.namespaced,
@@ -332,7 +474,7 @@ export function ResourceListView({
         if (podFacet === 'succeeded' && r.statusLabel !== 'Succeeded') return false;
       }
       if (!q) return true;
-      const hay = `${r.resourceRef.name} ${r.resourceRef.namespace ?? ''} ${r.statusLabel} ${r.nodeName ?? ''}`.toLowerCase();
+      const hay = `${r.resourceRef.name} ${r.resourceRef.namespace ?? ''} ${r.statusLabel} ${r.nodeName ?? ''} ${Object.values(r.summaryFields).join(' ')}`.toLowerCase();
       return hay.includes(q);
     });
   }, [rows, search, section, podFacet]);
@@ -356,84 +498,182 @@ export function ResourceListView({
     }
   }, [state, onVisibleResourcesChange]);
 
+  // Discover dynamic CRD columns from printerColumns or non-empty summaryFields
+  const dynamicCrdColumns = useMemo(() => {
+    if (section !== 'crds' || !selectedCrd) return [];
+    const declared = (selectedCrd.printerColumns ?? []).filter(
+      (c) => c.name.toLowerCase() !== 'age' && c.name.toLowerCase() !== 'name',
+    );
+    if (declared.length > 0) {
+      return declared.slice(0, 4).map((c) => ({
+        name: c.name,
+        numeric: c.colType === 'integer' || c.colType === 'number',
+      }));
+    }
+    const keys: string[] = [];
+    for (const r of rows.slice(0, 25)) {
+      for (const k of Object.keys(r.summaryFields)) {
+        if (k.toLowerCase() !== 'age' && !keys.includes(k)) {
+          keys.push(k);
+        }
+      }
+      if (keys.length >= 3) break;
+    }
+    return keys.slice(0, 3).map((name) => ({ name, numeric: false }));
+  }, [section, selectedCrd, rows]);
+
   const columns: ColumnDef<ResourceSummary>[] = useMemo(() => {
-    const isPodList = activeSpec?.plural === 'pods';
-    const cols: ColumnDef<ResourceSummary>[] = [
-      {
-        id: 'name',
-        header: 'Name',
-        sortable: true,
-        sortValue: (r) => r.resourceRef.name,
-        render: (r) => (
-          <div className="name-cell-wrap">
-            <span className="mono name-cell-text" style={{ fontWeight: 600 }} title={r.resourceRef.name}>
-              {r.resourceRef.name}
+    const plural = activeSpec?.plural ?? '';
+    const isPodList = plural === 'pods';
+    const isConfigMap = plural === 'configmaps';
+    const isSecret = plural === 'secrets';
+    const isService = plural === 'services';
+    const isServiceAccount = plural === 'serviceaccounts';
+    const omitGenericStatus = isConfigMap || isSecret || isService || isServiceAccount;
+
+    // P0-1: NAME cell contains ONLY the clean resource name (no quick-action buttons inside NAME)
+    // Pure percentages summing to 100% prevent mixed %+px overflow under table-layout: fixed.
+    const nameWidthFull = isPodList
+      ? '35%'
+      : isService
+        ? '28%'
+        : plural === 'nodes'
+          ? '16%'
+          : isConfigMap
+            ? '48%'
+            : isSecret
+              ? '34%'
+              : isServiceAccount
+                ? '36%'
+                : plural === 'cronjobs'
+                  ? '26%'
+                  : plural === 'ingresses'
+                    ? '26%'
+                    : plural === 'rolebindings' || plural === 'clusterrolebindings'
+                      ? '28%'
+                      : plural === 'persistentvolumeclaims' || plural === 'persistentvolumes'
+                        ? '30%'
+                        : section === 'crds' && dynamicCrdColumns.length > 0
+                          ? `${Math.max(24, 58 - dynamicCrdColumns.length * 10)}%`
+                          : '34%';
+
+    const nameCol: ColumnDef<ResourceSummary> = {
+      id: 'name',
+      header: 'Name',
+      sortable: true,
+      width: inspectorOpen ? (isServiceAccount ? '50%' : '43%') : nameWidthFull,
+      sortValue: (r) => r.resourceRef.name,
+      render: (r) => (
+        <span className="mono name-cell-text" style={{ fontWeight: 600 }} title={r.resourceRef.name}>
+          {r.resourceRef.name}
+        </span>
+      ),
+    };
+
+    // P1-9: Compact master list in split-pane mode (pure % summing to 100%)
+    if (inspectorOpen) {
+      const compactCols: ColumnDef<ResourceSummary>[] = [nameCol];
+      if (!omitGenericStatus) {
+        compactCols.push({
+          id: 'status',
+          header: 'Status',
+          sortable: true,
+          width: '31%',
+          sortValue: (r) => r.statusLabel,
+          render: (r) => <HealthBadge health={r.health} label={r.statusLabel} />,
+        });
+      } else if (isService) {
+        compactCols.push({
+          id: 'type',
+          header: 'Type',
+          sortable: true,
+          width: '31%',
+          sortValue: (r) => r.summaryFields['Type'] ?? r.statusLabel,
+          render: (r) => <span className="mono">{r.summaryFields['Type'] ?? r.statusLabel}</span>,
+        });
+      } else if (isConfigMap || isSecret) {
+        compactCols.push({
+          id: 'keys',
+          header: 'Keys',
+          sortable: true,
+          type: 'number',
+          width: '26%',
+          sortValue: (r) => parseLeadingNumber(r.summaryFields['Keys']),
+          render: (r) => <span className="tabular cell-secondary">{r.summaryFields['Keys'] ?? '0'}</span>,
+        });
+      } else if (isServiceAccount) {
+        compactCols.push({
+          id: 'secrets',
+          header: 'Secrets',
+          sortable: true,
+          type: 'number',
+          width: '22%',
+          sortValue: (r) => parseLeadingNumber(r.summaryFields['Secrets']),
+          render: (r) => <span className="tabular cell-secondary">{r.summaryFields['Secrets'] ?? '0'}</span>,
+        });
+      }
+      if (!activeSpec?.clusterScoped) {
+        compactCols.push({
+          id: 'namespace',
+          header: 'Namespace',
+          sortable: true,
+          width: isServiceAccount ? '28%' : isConfigMap || isSecret ? '31%' : '26%',
+          sortValue: (r) => r.resourceRef.namespace ?? '',
+          render: (r) => (
+            <span className="mono cell-secondary" title={r.resourceRef.namespace ?? undefined}>
+              {r.resourceRef.namespace ?? '-'}
             </span>
-            <span className="row-quick-actions" onClick={(e) => e.stopPropagation()}>
-              {isPodList && (
-                <button
-                  type="button"
-                  className="row-quick-btn"
-                  aria-label={`Open logs for ${r.resourceRef.name}`}
-                  title="Inspect container logs"
-                  onClick={() => onSelectResource(r.resourceRef, 'logs')}
-                >
-                  <ScrollText size={11} aria-hidden="true" />
-                  Logs
-                </button>
-              )}
-              <button
-                type="button"
-                className="row-quick-btn"
-                aria-label={`Open YAML for ${r.resourceRef.name}`}
-                title="Inspect YAML manifest"
-                onClick={() => onSelectResource(r.resourceRef, 'yaml')}
-              >
-                <FileCode2 size={11} aria-hidden="true" />
-                YAML
-              </button>
-              {isPodList && (
-                <button
-                  type="button"
-                  className="row-quick-btn"
-                  aria-label={`Open exec and ports for ${r.resourceRef.name}`}
-                  title="Exec & Port-Forward"
-                  onClick={() => onSelectResource(r.resourceRef, 'debug')}
-                >
-                  <Terminal size={11} aria-hidden="true" />
-                </button>
-              )}
-            </span>
-          </div>
-        ),
-      },
-    ];
+          ),
+        });
+      } else {
+        compactCols.push({
+          id: 'age',
+          header: 'Age',
+          sortable: true,
+          type: 'number',
+          width: '26%',
+          sortValue: (r) => r.ageSeconds ?? 0,
+          render: (r) => <span className="tabular cell-secondary">{formatAge(r.ageSeconds)}</span>,
+        });
+      }
+      return compactCols;
+    }
+
+    const cols: ColumnDef<ResourceSummary>[] = [nameCol];
+
     if (!activeSpec?.clusterScoped) {
       cols.push({
         id: 'namespace',
         header: 'Namespace',
         sortable: true,
-        width: '150px',
+        width: isPodList ? '11%' : isConfigMap || isServiceAccount ? '20%' : '13%',
         sortValue: (r) => r.resourceRef.namespace ?? '',
-        render: (r) => <span className="mono cell-secondary">{r.resourceRef.namespace ?? '-'}</span>,
+        render: (r) => (
+          <span className="mono cell-secondary" title={r.resourceRef.namespace ?? undefined}>
+            {r.resourceRef.namespace ?? '-'}
+          </span>
+        ),
       });
     }
-    cols.push({
-      id: 'status',
-      header: 'Status',
-      sortable: true,
-      width: '140px',
-      sortValue: (r) => r.statusLabel,
-      render: (r) => <HealthBadge health={r.health} label={r.statusLabel} />,
-    });
 
-    if (activeSpec?.plural === 'pods') {
+    if (!omitGenericStatus) {
+      cols.push({
+        id: 'status',
+        header: 'Status',
+        sortable: true,
+        width: plural === 'nodes' ? '9%' : isPodList ? '12%' : '11%',
+        sortValue: (r) => r.statusLabel,
+        render: (r) => <HealthBadge health={r.health} label={r.statusLabel} />,
+      });
+    }
+
+    if (isPodList) {
       cols.push(
         {
           id: 'ready',
           header: 'Ready',
           sortable: true,
-          width: '80px',
+          width: '6%',
           sortValue: (r) => r.summaryFields['Ready'] ?? '',
           render: (r) => <span className="tabular">{r.summaryFields['Ready'] ?? '-'}</span>,
         },
@@ -442,7 +682,7 @@ export function ResourceListView({
           header: 'Restarts',
           sortable: true,
           type: 'number',
-          width: '96px',
+          width: '9%',
           sortValue: (r) => r.restarts ?? 0,
           render: (r) => {
             const count = r.restarts ?? 0;
@@ -459,37 +699,75 @@ export function ResourceListView({
           id: 'node',
           header: 'Node',
           sortable: true,
-          width: '126px',
+          width: '10%',
           sortValue: (r) => r.nodeName ?? '',
-          render: (r) => <span className="mono cell-secondary">{r.nodeName ?? '-'}</span>,
+          render: (r) => (
+            <span className="mono cell-secondary" title={r.nodeName ?? undefined}>
+              {r.nodeName ?? '-'}
+            </span>
+          ),
         },
       );
-    } else if (['deployments', 'statefulsets', 'daemonsets', 'replicasets'].includes(activeSpec?.plural ?? '')) {
+    } else if (['deployments', 'statefulsets', 'daemonsets', 'replicasets'].includes(plural)) {
       cols.push({
         id: 'replicas',
         header: 'Ready / Desired',
         sortable: true,
         type: 'number',
+        width: '28%',
         sortValue: (r) => r.replicasDesired ?? 0,
         render: (r) => (
           <span className="tabular">
-            {r.replicasReady ?? 0} / {r.replicasDesired ?? 0}
+            {r.replicasReady ?? 0}/{r.replicasDesired ?? 0}
           </span>
         ),
       });
-    } else if (activeSpec?.plural === 'nodes') {
+    } else if (plural === 'nodes') {
       cols.push(
         {
           id: 'roles',
           header: 'Roles',
           sortable: true,
+          width: '16%',
           sortValue: (r) => r.summaryFields['Roles'] ?? '',
-          render: (r) => <span>{r.summaryFields['Roles'] ?? '-'}</span>,
+          render: (r) => (
+            <span title={r.summaryFields['Roles'] ?? undefined}>
+              {r.summaryFields['Roles'] ?? '-'}
+            </span>
+          ),
+        },
+        {
+          id: 'cpu',
+          header: 'CPU',
+          sortable: true,
+          type: 'number',
+          width: '8%',
+          sortValue: (r) => parseCpuCores(r.summaryFields['CPU Capacity']),
+          render: (r) => <span className="tabular">{r.summaryFields['CPU Capacity'] ?? '-'}</span>,
+        },
+        {
+          id: 'memory',
+          header: 'Memory',
+          sortable: true,
+          type: 'number',
+          width: '9%',
+          sortValue: (r) => parseCapacityBytes(r.summaryFields['Memory Capacity']),
+          render: (r) => <span className="tabular">{r.summaryFields['Memory Capacity'] ?? '-'}</span>,
+        },
+        {
+          id: 'podsCap',
+          header: 'Pods',
+          sortable: true,
+          type: 'number',
+          width: '6%',
+          sortValue: (r) => parseLeadingNumber(r.summaryFields['Pod Capacity']),
+          render: (r) => <span className="tabular">{r.summaryFields['Pod Capacity'] ?? '-'}</span>,
         },
         {
           id: 'version',
           header: 'Version',
           sortable: true,
+          width: '14%',
           sortValue: (r) => r.summaryFields['Version'] ?? '',
           render: (r) => <span className="mono">{r.summaryFields['Version'] ?? '-'}</span>,
         },
@@ -497,58 +775,93 @@ export function ResourceListView({
           id: 'ip',
           header: 'Internal IP',
           sortable: true,
+          width: '10%',
           sortValue: (r) => r.podIp ?? '',
-          render: (r) => <span className="mono">{r.podIp ?? '-'}</span>,
+          render: (r) => <span className="mono cell-secondary">{r.podIp ?? '-'}</span>,
         },
       );
-    } else if (activeSpec?.plural === 'jobs') {
+    } else if (plural === 'jobs') {
       cols.push({
         id: 'completions',
         header: 'Completions',
         sortable: true,
+        width: '28%',
         sortValue: (r) => r.summaryFields['Completions'] ?? '',
         render: (r) => <span className="tabular">{r.summaryFields['Completions'] ?? '-'}</span>,
       });
-    } else if (activeSpec?.plural === 'cronjobs') {
+    } else if (plural === 'cronjobs') {
       cols.push(
         {
           id: 'schedule',
           header: 'Schedule',
           sortable: true,
+          width: '13%',
           sortValue: (r) => r.summaryFields['Schedule'] ?? '',
           render: (r) => <span className="mono">{r.summaryFields['Schedule'] ?? '-'}</span>,
+        },
+        {
+          id: 'lastSchedule',
+          header: 'Last Schedule',
+          sortable: true,
+          width: '13%',
+          sortValue: (r) => r.summaryFields['Last Schedule'] ?? '',
+          render: (r) => (
+            <span className="tabular cell-secondary" title={r.summaryFields['Last Schedule'] ?? undefined}>
+              {formatRelativeTime(r.summaryFields['Last Schedule'])}
+            </span>
+          ),
         },
         {
           id: 'suspended',
           header: 'Suspended',
           sortable: true,
+          width: '10%',
           sortValue: (r) => r.summaryFields['Suspended'] ?? '',
           render: (r) => <span>{r.summaryFields['Suspended'] ?? '-'}</span>,
         },
       );
-    } else if (activeSpec?.plural === 'services') {
+    } else if (isService) {
       cols.push(
+        {
+          id: 'type',
+          header: 'Type',
+          sortable: true,
+          width: '12%',
+          sortValue: (r) => r.summaryFields['Type'] ?? r.statusLabel,
+          render: (r) => (
+            <span className="status-pill stale mono" style={{ fontSize: '0.73rem' }}>
+              {r.summaryFields['Type'] ?? r.statusLabel}
+            </span>
+          ),
+        },
         {
           id: 'clusterIp',
           header: 'Cluster IP',
           sortable: true,
+          width: '13%',
           sortValue: (r) => r.summaryFields['Cluster IP'] ?? '',
-          render: (r) => <span className="mono">{r.summaryFields['Cluster IP'] ?? '-'}</span>,
+          render: (r) => <span className="mono cell-secondary">{r.summaryFields['Cluster IP'] ?? '-'}</span>,
         },
         {
           id: 'ports',
           header: 'Ports',
           sortable: true,
+          width: '20%',
           sortValue: (r) => r.summaryFields['Ports'] ?? '',
-          render: (r) => <span className="mono">{r.summaryFields['Ports'] ?? '-'}</span>,
+          render: (r) => (
+            <span className="mono" title={r.summaryFields['Ports'] ?? undefined}>
+              {r.summaryFields['Ports'] ?? '-'}
+            </span>
+          ),
         },
       );
-    } else if (activeSpec?.plural === 'ingresses') {
+    } else if (plural === 'ingresses') {
       cols.push(
         {
           id: 'class',
           header: 'Class',
           sortable: true,
+          width: '13%',
           sortValue: (r) => r.summaryFields['Class'] ?? '',
           render: (r) => <span className="mono">{r.summaryFields['Class'] ?? '-'}</span>,
         },
@@ -556,56 +869,155 @@ export function ResourceListView({
           id: 'hosts',
           header: 'Hosts',
           sortable: true,
+          width: '23%',
           sortValue: (r) => r.summaryFields['Hosts'] ?? '',
-          render: (r) => <span className="mono">{r.summaryFields['Hosts'] ?? '*'}</span>,
+          render: (r) => (
+            <span className="mono" title={r.summaryFields['Hosts'] ?? undefined}>
+              {r.summaryFields['Hosts'] ?? '*'}
+            </span>
+          ),
         },
       );
-    } else if (activeSpec?.plural === 'rolebindings' || activeSpec?.plural === 'clusterrolebindings') {
+    } else if (isConfigMap) {
+      cols.push({
+        id: 'keys',
+        header: 'Keys',
+        sortable: true,
+        type: 'number',
+        width: '18%',
+        sortValue: (r) => parseLeadingNumber(r.summaryFields['Keys']),
+        render: (r) => <span className="tabular">{r.summaryFields['Keys'] ?? '0'}</span>,
+      });
+    } else if (isSecret) {
+      cols.push(
+        {
+          id: 'type',
+          header: 'Type',
+          sortable: true,
+          width: '27%',
+          sortValue: (r) => r.summaryFields['Type'] ?? r.statusLabel,
+          render: (r) => (
+            <span className="mono cell-secondary" title={r.summaryFields['Type'] ?? r.statusLabel}>
+              {r.summaryFields['Type'] ?? r.statusLabel}
+            </span>
+          ),
+        },
+        {
+          id: 'keys',
+          header: 'Keys',
+          sortable: true,
+          type: 'number',
+          width: '12%',
+          sortValue: (r) => parseLeadingNumber(r.summaryFields['Keys']),
+          render: (r) => <span className="tabular">{r.summaryFields['Keys'] ?? '0'}</span>,
+        },
+      );
+    } else if (isServiceAccount) {
+      cols.push(
+        {
+          id: 'secrets',
+          header: 'Secrets',
+          sortable: true,
+          type: 'number',
+          width: '12%',
+          sortValue: (r) => parseLeadingNumber(r.summaryFields['Secrets']),
+          render: (r) => <span className="tabular">{r.summaryFields['Secrets'] ?? '0'}</span>,
+        },
+        {
+          id: 'pullSecrets',
+          header: 'Image Pull Secrets',
+          sortable: true,
+          type: 'number',
+          width: '18%',
+          sortValue: (r) => parseLeadingNumber(r.summaryFields['Image Pull Secrets']),
+          render: (r) => <span className="tabular">{r.summaryFields['Image Pull Secrets'] ?? '0'}</span>,
+        },
+      );
+    } else if (plural === 'rolebindings' || plural === 'clusterrolebindings') {
       cols.push(
         {
           id: 'role',
           header: 'Role',
           sortable: true,
+          width: '24%',
           sortValue: (r) => r.summaryFields['Role'] ?? '',
-          render: (r) => <span className="mono">{r.summaryFields['Role'] ?? '-'}</span>,
+          render: (r) => (
+            <span className="mono" title={r.summaryFields['Role'] ?? undefined}>
+              {r.summaryFields['Role'] ?? '-'}
+            </span>
+          ),
         },
         {
           id: 'subjects',
           header: 'Subjects',
           sortable: true,
-          sortValue: (r) => r.summaryFields['Subjects'] ?? '',
+          type: 'number',
+          width: '10%',
+          sortValue: (r) => parseLeadingNumber(r.summaryFields['Subjects']),
           render: (r) => <span className="tabular">{r.summaryFields['Subjects'] ?? '-'}</span>,
         },
       );
-    } else if (activeSpec?.plural === 'persistentvolumeclaims' || activeSpec?.plural === 'persistentvolumes') {
+    } else if (plural === 'persistentvolumeclaims' || plural === 'persistentvolumes') {
       cols.push(
         {
           id: 'capacity',
           header: 'Capacity',
           sortable: true,
-          sortValue: (r) => r.summaryFields['Capacity'] ?? '',
-          render: (r) => <span className="tabular">{r.summaryFields['Capacity'] ?? '-'}</span>,
+          type: 'number',
+          width: '12%',
+          sortValue: (r) => parseCapacityBytes(r.summaryFields['Capacity']),
+          render: (r) => <span className="tabular">{r.summaryFields['Capacity'] || '-'}</span>,
         },
         {
           id: 'storageClass',
-          header: 'StorageClass',
+          header: 'Storage Class',
           sortable: true,
+          width: activeSpec?.clusterScoped ? '33%' : '20%',
           sortValue: (r) => r.summaryFields['StorageClass'] ?? '',
-          render: (r) => <span className="mono">{r.summaryFields['StorageClass'] ?? '-'}</span>,
+          render: (r) => (
+            <span className="mono cell-secondary">{r.summaryFields['StorageClass'] || '-'}</span>
+          ),
         },
       );
+    } else if (section === 'crds' && dynamicCrdColumns.length > 0) {
+      const perColPct = `${Math.floor(40 / dynamicCrdColumns.length)}%`;
+      for (const dyn of dynamicCrdColumns) {
+        cols.push({
+          id: `crd-${dyn.name}`,
+          header: dyn.name,
+          sortable: true,
+          type: dyn.numeric ? 'number' : 'text',
+          width: perColPct,
+          sortValue: (r) =>
+            dyn.numeric
+              ? parseLeadingNumber(r.summaryFields[dyn.name])
+              : (r.summaryFields[dyn.name] ?? ''),
+          render: (r) => {
+            const val = r.summaryFields[dyn.name];
+            return (
+              <span className={dyn.numeric ? 'tabular' : 'mono cell-secondary'} title={val || undefined}>
+                {val || '-'}
+              </span>
+            );
+          },
+        });
+      }
     } else {
       cols.push({
         id: 'summary',
         header: 'Details',
-        render: (r) => (
-          <span style={{ color: 'var(--isakoso-ink-muted)' }}>
-            {Object.entries(r.summaryFields)
-              .slice(0, 3)
-              .map(([k, v]) => `${k}: ${v}`)
-              .join(' · ') || '-'}
-          </span>
-        ),
+        width: activeSpec?.clusterScoped ? '41%' : '28%',
+        render: (r) => {
+          const text = Object.entries(r.summaryFields)
+            .slice(0, 3)
+            .map(([k, v]) => `${k}: ${v}`)
+            .join(' · ');
+          return (
+            <span style={{ color: 'var(--isakoso-ink-muted)' }} title={text || undefined}>
+              {text || '-'}
+            </span>
+          );
+        },
       });
     }
 
@@ -614,14 +1026,65 @@ export function ResourceListView({
       header: 'Age',
       sortable: true,
       type: 'number',
-      width: '82px',
+      width: isPodList || plural === 'nodes' ? '6%' : '7%',
       sortValue: (r) => r.ageSeconds ?? 0,
       render: (r) => <span className="tabular cell-secondary">{formatAge(r.ageSeconds)}</span>,
     });
-    return cols;
-  }, [activeSpec, onSelectResource]);
 
-  const titleLabel = activeSpec?.label ?? 'Custom Resources';
+    // Dedicated trailing ACTIONS column (never overlays NAME text)
+    cols.push({
+      id: 'actions',
+      header: 'Actions',
+      type: 'actions',
+      width: isPodList ? '11%' : plural === 'nodes' ? '6%' : '7%',
+      render: (r) => (
+        <span className="row-actions-inline" onClick={(e) => e.stopPropagation()}>
+          {isPodList && (
+            <button
+              type="button"
+              className="row-quick-btn"
+              aria-label={`Open logs for ${r.resourceRef.name}`}
+              title="Inspect container logs"
+              onClick={() => onSelectResource(r.resourceRef, 'logs')}
+            >
+              <ScrollText size={11} aria-hidden="true" />
+              Logs
+            </button>
+          )}
+          <button
+            type="button"
+            className="row-quick-btn"
+            aria-label={`Open YAML for ${r.resourceRef.name}`}
+            title="Inspect YAML manifest"
+            onClick={() => onSelectResource(r.resourceRef, 'yaml')}
+          >
+            <FileCode2 size={11} aria-hidden="true" />
+            YAML
+          </button>
+          {isPodList && (
+            <button
+              type="button"
+              className="row-quick-btn"
+              aria-label={`Open exec and ports for ${r.resourceRef.name}`}
+              title="Exec & Port-Forward"
+              onClick={() => onSelectResource(r.resourceRef, 'debug')}
+            >
+              <Terminal size={11} aria-hidden="true" />
+            </button>
+          )}
+        </span>
+      ),
+    });
+
+    return cols;
+  }, [activeSpec, inspectorOpen, onSelectResource, section, dynamicCrdColumns]);
+
+  const titleLabel =
+    section === 'crds'
+      ? activeSpec
+        ? `Custom Resources · ${activeSpec.label}`
+        : 'Custom Resources'
+      : activeSpec?.label ?? 'Custom Resources';
   const isFiltered = Boolean(search.trim()) || (section === 'pods' && podFacet !== 'all');
   const countDisplay = allowsNumericCount(state)
     ? isFiltered
@@ -629,6 +1092,20 @@ export function ResourceListView({
       : `${rows.length}`
     : '--';
   const isOffline = state === 'offline' || context?.connectionState === 'offline';
+
+  const filterPlaceholder =
+    activeSpec?.plural === 'nodes'
+      ? inspectorOpen
+        ? 'Filter Nodes by name, role, or status...'
+        : 'Filter Nodes by name, role, or status (/ to filter)...'
+      : inspectorOpen
+        ? `Filter ${activeSpec?.label ?? 'resources'} by name, namespace, or status...`
+        : `Filter ${activeSpec?.label ?? 'resources'} by name, namespace, or status (/ to filter)...`;
+
+  const tableCaption =
+    activeSpec?.plural === 'nodes'
+      ? 'Cluster Nodes'
+      : `${activeSpec?.label ?? 'Custom Resources'} in ${scopeLabel(effectiveScope)}`;
 
   return (
     <>
@@ -679,47 +1156,138 @@ export function ResourceListView({
       </div>
 
       {section !== 'crds' && SECTION_TABS[section].length > 1 && (
-        <div className="tab-list" role="tablist" aria-label={`${section} resource kinds`}>
-          {SECTION_TABS[section].map((t, idx) => (
-            <button
-              key={t.plural}
-              type="button"
-              role="tab"
-              aria-selected={idx === tabIdx}
-              className="tab-btn"
-              onClick={() => setTabIdx(idx)}
-            >
-              {t.label}
-            </button>
-          ))}
+        <div
+          className="tab-list"
+          role="tablist"
+          aria-label={`${capitalizeSection(section)} resource kinds`}
+        >
+          {SECTION_TABS[section].map((t, idx) => {
+            const tabCount =
+              section === 'workloads' && workloadsCounts
+                ? t.plural === 'deployments'
+                  ? workloadsCounts.deployments
+                  : t.plural === 'statefulsets'
+                    ? workloadsCounts.statefulsets
+                    : t.plural === 'daemonsets'
+                      ? workloadsCounts.daemonsets
+                      : t.plural === 'cronjobs'
+                        ? workloadsCounts.cronjobs
+                        : null
+                : null;
+            return (
+              <button
+                key={t.plural}
+                type="button"
+                role="tab"
+                aria-selected={idx === tabIdx}
+                className="tab-btn"
+                onClick={() => setTabIdx(idx)}
+              >
+                {t.label}
+                {typeof tabCount === 'number' && (
+                  <span className="tabular" style={{ marginLeft: 5, color: 'var(--isakoso-ink-muted)', fontWeight: 500 }}>
+                    ({tabCount})
+                  </span>
+                )}
+              </button>
+            );
+          })}
         </div>
       )}
 
       {section === 'crds' && (
         <div className="toolbar-row">
-          <label htmlFor="crd-select" style={{ fontSize: '0.8rem', fontWeight: 600 }}>
+          <span style={{ fontSize: '0.8rem', fontWeight: 600 }}>
             Custom Resource Definition ({allowsNumericCount(state) ? crds.length : '--'}):
-          </label>
-          <select
-            id="crd-select"
-            className="select mono"
-            style={{ minWidth: 280 }}
-            value={selectedCrd ? `${selectedCrd.apiVersion}/${selectedCrd.plural}` : ''}
-            onChange={(e) => {
-              const found = crds.find((c) => `${c.apiVersion}/${c.plural}` === e.target.value) ?? null;
-              setSelectedCrd(found);
-            }}
-          >
-            {crds.length === 0 ? (
-              <option value="">No CRDs discovered</option>
-            ) : (
-              crds.map((c) => (
-                <option key={`${c.apiVersion}/${c.plural}`} value={`${c.apiVersion}/${c.plural}`}>
-                  {c.kind} ({c.apiVersion}) - {c.namespaced ? 'Namespaced' : 'Cluster'}
-                </option>
-              ))
+          </span>
+          <div ref={crdMenuRef} className="dropdown-wrap">
+            <button
+              ref={crdTriggerRef}
+              type="button"
+              className="bar-chip"
+              style={{ minWidth: 320, justifyContent: 'space-between' }}
+              aria-haspopup="dialog"
+              aria-expanded={crdMenuOpen}
+              aria-label="Select Custom Resource Definition"
+              disabled={crds.length === 0}
+              onClick={() => setCrdMenuOpen((o) => !o)}
+            >
+              <span className="mono" style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                {selectedCrd
+                  ? `${selectedCrd.kind} (${selectedCrd.apiVersion})`
+                  : 'No CRDs discovered'}
+              </span>
+              <ChevronDown size={14} aria-hidden="true" style={{ flexShrink: 0 }} />
+            </button>
+
+            {crdMenuOpen && (
+              <div
+                className="dropdown-panel"
+                style={{ minWidth: 400, maxWidth: 520, maxHeight: 420 }}
+                role="dialog"
+                aria-label="Search Custom Resource Definitions"
+              >
+                <input
+                  type="search"
+                  className="input dropdown-search"
+                  aria-label="Search CRDs by kind or API group"
+                  placeholder="Search CRDs by kind, plural, or API group..."
+                  value={crdFilter}
+                  autoFocus
+                  onChange={(e) => setCrdFilter(e.target.value)}
+                />
+                <div className="dropdown-list" role="listbox" aria-label="Custom Resource Definitions">
+                  {groupedCrds.length === 0 ? (
+                    <div style={{ padding: 10, fontSize: '0.8rem', color: 'var(--isakoso-ink-muted)' }}>
+                      No matching Custom Resource Definitions.
+                    </div>
+                  ) : (
+                    groupedCrds.map(([grp, items]) => (
+                      <div key={grp}>
+                        <div className="palette-group-header mono">
+                          {grp} ({items.length})
+                        </div>
+                        {items.map((c) => {
+                          const key = `${c.apiVersion}/${c.plural}`;
+                          const isSelected =
+                            selectedCrd?.apiVersion === c.apiVersion &&
+                            selectedCrd?.plural === c.plural;
+                          return (
+                            <button
+                              key={key}
+                              type="button"
+                              role="option"
+                              aria-selected={isSelected}
+                              className="dropdown-item"
+                              onClick={() => {
+                                setSelectedCrd(c);
+                                setCrdMenuOpen(false);
+                              }}
+                            >
+                              <div style={{ minWidth: 0 }}>
+                                <div style={{ fontWeight: 600 }} className="mono">
+                                  {c.kind}
+                                </div>
+                                <div style={{ fontSize: '0.72rem', color: 'var(--isakoso-ink-muted)' }} className="mono">
+                                  {c.apiVersion} · {c.namespaced ? 'Namespaced' : 'Cluster'}
+                                </div>
+                              </div>
+                              {isSelected && <Check size={14} aria-hidden="true" style={{ color: 'var(--isakoso-brand-accent)', flexShrink: 0 }} />}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
             )}
-          </select>
+          </div>
+          {selectedCrd && (
+            <span className="status-pill stale mono">
+              {selectedCrd.namespaced ? 'Namespaced' : 'Cluster-scoped'}
+            </span>
+          )}
         </div>
       )}
 
@@ -741,7 +1309,7 @@ export function ResourceListView({
           <div className="toolbar-row" style={{ justifyContent: 'flex-end' }}>
             <button
               type="button"
-              className="btn btn-primary"
+              className="btn btn-action"
               disabled={isOffline || !writeModeActive}
               onClick={() => {
                 const apiMatch = createYamlText.match(/^\s*apiVersion:\s*([^\s#]+)/m);
@@ -781,9 +1349,9 @@ export function ResourceListView({
           ref={searchInputRef}
           type="search"
           className="input"
-          style={{ minWidth: 260, flex: '0 1 360px' }}
-          aria-label={`Filter ${titleLabel}`}
-          placeholder={`Filter ${titleLabel} by name, namespace, or status (Ctrl+F)...`}
+          style={{ minWidth: 240, flex: '0 1 360px' }}
+          aria-label={`Filter ${activeSpec?.label ?? 'Custom Resources'}`}
+          placeholder={filterPlaceholder}
           value={search}
           onChange={(e) => setSearch(e.target.value)}
         />
@@ -805,6 +1373,7 @@ export function ResourceListView({
                   type="button"
                   className="segmented-btn"
                   aria-pressed={podFacet === f}
+                  aria-label={count !== null ? `${label}, ${count}` : label}
                   onClick={() => setPodFacet(f)}
                 >
                   {f === 'failing' && (count ?? 0) > 0 && podFacet !== 'failing' && (
@@ -837,7 +1406,7 @@ export function ResourceListView({
       {allowsNumericCount(state) && (
         <DataTable
           key={`${section}-${activeSpec?.plural ?? 'none'}`}
-          caption={`${titleLabel} in ${scopeLabel(effectiveScope)}`}
+          caption={tableCaption}
           rows={filteredRows}
           columns={columns}
           getRowId={(r) => r.resourceRef.uid}
@@ -845,15 +1414,16 @@ export function ResourceListView({
           onSelectRow={(r) => onSelectResource(r.resourceRef)}
           onSortedRowsChange={handleSortedRowsChange}
           rowHeight={density === 'compact' ? 34 : 40}
+          tableLayout="fixed"
           emptyContent={
             <div className="empty-state">
               <h2>
-                No {titleLabel} in {scopeLabel(effectiveScope)}
+                No {activeSpec?.label ?? 'resources'} in {scopeLabel(effectiveScope)}
               </h2>
               <p>
                 {search.trim() || podFacet !== 'all'
                   ? 'No resources match your active filter.'
-                  : `The Kubernetes API returned 0 ${titleLabel} for this scope.`}
+                  : `The Kubernetes API returned 0 ${activeSpec?.label ?? 'resources'} for this scope.`}
               </p>
               {(search.trim() || podFacet !== 'all') && (
                 <button

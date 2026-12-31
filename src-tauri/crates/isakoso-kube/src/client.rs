@@ -1,14 +1,14 @@
 use crate::KubeError;
 use crate::helm::decode_helm_secret;
-use crate::projection::{build_resource_detail, project_dynamic_object};
+use crate::projection::{apply_printer_columns, build_resource_detail, project_dynamic_object};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use chrono::Utc;
 use futures::AsyncBufReadExt;
 use isakoso_domain::{
     ActionExecutionResult, ActionPreview, ApiResourceDescriptor, ContextId, DiffLineKind,
-    EventSummary, HelmListResult, MutationKind, MutationRequest, NamespaceScope, RbacCheckRequest,
-    RbacVerdict, ResourceDetail, ResourceRef, ResourceSummary, SemanticDiffLine,
+    EventSummary, HelmListResult, MutationKind, MutationRequest, NamespaceScope, PrinterColumnSpec,
+    RbacCheckRequest, RbacVerdict, ResourceDetail, ResourceRef, ResourceSummary, SemanticDiffLine,
 };
 use k8s_openapi::api::authorization::v1::{
     ResourceAttributes, SelfSubjectAccessReview, SelfSubjectAccessReviewSpec,
@@ -39,6 +39,9 @@ pub async fn discover_api_resources(
         .await
         .map_err(KubeError::from_kube)?;
 
+    // Best-effort read of CRD additionalPrinterColumns so CRD tables show native domain columns
+    let crd_columns = fetch_crd_printer_columns(client).await;
+
     let mut descriptors = Vec::new();
     for group in discovery.groups() {
         for (ar, caps) in group.recommended_resources() {
@@ -65,6 +68,14 @@ pub async fn discover_api_resources(
                         | "authorization.k8s.io"
                 );
             let category = categorize_resource(&ar.group, &ar.kind, is_crd);
+            let printer_columns = if is_crd {
+                crd_columns
+                    .get(&(ar.group.clone(), ar.version.clone(), ar.plural.clone()))
+                    .cloned()
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             descriptors.push(ApiResourceDescriptor {
                 group: ar.group.clone(),
                 version: ar.version.clone(),
@@ -75,12 +86,84 @@ pub async fn discover_api_resources(
                 verbs: caps.operations.iter().map(|op| op.to_string()).collect(),
                 is_crd,
                 category,
+                printer_columns,
             });
         }
     }
 
     descriptors.sort_by(|a, b| a.kind.cmp(&b.kind).then_with(|| a.group.cmp(&b.group)));
     Ok(descriptors)
+}
+
+async fn fetch_crd_printer_columns(
+    client: &Client,
+) -> BTreeMap<(String, String, String), Vec<PrinterColumnSpec>> {
+    let mut map = BTreeMap::new();
+    let ar = ApiResource {
+        group: "apiextensions.k8s.io".into(),
+        version: "v1".into(),
+        api_version: "apiextensions.k8s.io/v1".into(),
+        kind: "CustomResourceDefinition".into(),
+        plural: "customresourcedefinitions".into(),
+    };
+    let api: Api<DynamicObject> = Api::all_with(client.clone(), &ar);
+    let Ok(list) = api.list(&ListParams::default()).await else {
+        return map;
+    };
+    for crd in list.items {
+        let Some(group) = crd.data.pointer("/spec/group").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(plural) = crd
+            .data
+            .pointer("/spec/names/plural")
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        let Some(versions) = crd.data.pointer("/spec/versions").and_then(Value::as_array) else {
+            continue;
+        };
+        for ver in versions {
+            let Some(vname) = ver.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let cols: Vec<PrinterColumnSpec> = ver
+                .get("additionalPrinterColumns")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|c| {
+                            let name = c.get("name")?.as_str()?.to_string();
+                            let json_path = c.get("jsonPath")?.as_str()?.to_string();
+                            let col_type = c
+                                .get("type")
+                                .and_then(Value::as_str)
+                                .unwrap_or("string")
+                                .to_string();
+                            let priority =
+                                c.get("priority").and_then(Value::as_i64).unwrap_or(0) as i32;
+                            if name.eq_ignore_ascii_case("age")
+                                || json_path.trim() == ".metadata.creationTimestamp"
+                            {
+                                return None;
+                            }
+                            Some(PrinterColumnSpec {
+                                name,
+                                json_path,
+                                col_type,
+                                priority,
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !cols.is_empty() {
+                map.insert((group.to_string(), vname.to_string(), plural.to_string()), cols);
+            }
+        }
+    }
+    map
 }
 
 fn categorize_resource(group: &str, kind: &str, is_crd: bool) -> String {
@@ -166,7 +249,17 @@ pub async fn list_dynamic_resources(
         .items
         .iter()
         .map(|obj| {
-            project_dynamic_object(context_id, &desc.api_version, &desc.kind, &desc.plural, obj)
+            let mut summary = project_dynamic_object(
+                context_id,
+                &desc.api_version,
+                &desc.kind,
+                &desc.plural,
+                obj,
+            );
+            if desc.is_crd && !desc.printer_columns.is_empty() {
+                apply_printer_columns(&mut summary, obj, &desc.printer_columns);
+            }
+            summary
         })
         .collect();
     items.sort_by(|a, b| {
@@ -1162,6 +1255,7 @@ pub fn standard_descriptors() -> Vec<ApiResourceDescriptor> {
             ],
             is_crd: false,
             category: (*cat).to_string(),
+            printer_columns: Vec::new(),
         })
         .collect()
 }

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Maximize2, RefreshCw, ZoomIn, ZoomOut } from 'lucide-react';
+import { List, Maximize2, Network, RefreshCw, ZoomIn, ZoomOut } from 'lucide-react';
 import { getApi } from '@/api/client';
 import { HealthBadge } from '@/components/StatusBadge';
 import { RequestStateBanner } from '@/components/RequestStateBanner';
@@ -30,11 +30,11 @@ interface DependencyMapViewProps {
 }
 
 const EDGE_LABELS: Record<EdgeKind, { label: string; color: string }> = {
-  ownerRef: { label: 'Ownership (ownerRef)', color: 'var(--isakoso-brand-text)' },
-  scheduledOn: { label: 'Hosted on Node (spec.nodeName)', color: 'var(--isakoso-info-icon)' },
-  serviceSelector: { label: 'Service Selector -> Pod', color: 'var(--isakoso-healthy-icon)' },
-  ingressBackend: { label: 'Ingress -> Service', color: 'var(--isakoso-warning-icon)' },
-  configRef: { label: 'Config / Secret / PVC Ref', color: 'var(--isakoso-stale-icon)' },
+  ownerRef: { label: 'Ownership (ownerRef)', color: 'var(--isakoso-map-edge-owner)' },
+  scheduledOn: { label: 'Hosted on Node (spec.nodeName)', color: 'var(--isakoso-map-edge-node)' },
+  serviceSelector: { label: 'Service Selector → Pod', color: 'var(--isakoso-map-edge-svc)' },
+  ingressBackend: { label: 'Ingress → Service', color: 'var(--isakoso-map-edge-ing)' },
+  configRef: { label: 'Config / Secret / PVC Ref', color: 'var(--isakoso-map-edge-cfg)' },
 };
 
 const COLUMN_GROUPS: Array<{ id: string; title: string; kinds: string[] }> = [
@@ -47,12 +47,15 @@ const COLUMN_GROUPS: Array<{ id: string; title: string; kinds: string[] }> = [
   { id: 'node', title: 'Node', kinds: ['Node'] },
 ];
 
-const CARD_W = 196;
-const CARD_H = 52;
-const COL_GAP = 72;
-const ROW_GAP = 16;
-const HEADER_Y = 32;
-const OVERVIEW_NODE_LIMIT = 80;
+const CARD_W = 212;
+const CARD_H = 54;
+const SUBCOL_GAP = 22;
+const COL_GAP = 76;
+const ROW_GAP = 14;
+const HEADER_Y = 26;
+const PAD_X = 28;
+const PAD_BOTTOM = 64;
+const OVERVIEW_NODE_LIMIT = 64;
 
 function kindGroupIndex(kind: string): number {
   const idx = COLUMN_GROUPS.findIndex((g) => g.kinds.includes(kind));
@@ -86,8 +89,17 @@ function guessPlural(kind: string): string {
   return map[kind] ?? `${kind.toLowerCase()}s`;
 }
 
+/** Smart middle truncation that preserves distinguishing suffix (e.g. Pod hash or CronJob run ID). */
+function compactCardName(name: string, maxLen = 25): string {
+  if (name.length <= maxLen) return name;
+  const keepEnd = 8;
+  const keepStart = maxLen - keepEnd - 1;
+  return `${name.slice(0, keepStart)}…${name.slice(-keepEnd)}`;
+}
+
 interface PositionedNode {
   node: GraphNode;
+  groupIdx: number;
   x: number;
   y: number;
 }
@@ -109,6 +121,7 @@ export function DependencyMapView({
   const [search, setSearch] = useState('');
   const [connectedOnly, setConnectedOnly] = useState(true);
   const [showAllNodes, setShowAllNodes] = useState(false);
+  const [viewMode, setViewMode] = useState<'graph' | 'list'>('graph');
   const [selectedNode, setSelectedNode] = useState<GraphNode | null>(null);
 
   const canvasRef = useRef<HTMLDivElement>(null);
@@ -142,9 +155,35 @@ export function DependencyMapView({
       setSelectedNode(null);
       onFreshness?.(targetCtxId, res.state, res.lastSuccessAt, res.error);
       if (res.data && contextChanged) {
-        // Default to showing connected nodes on initial load when the cluster graph is dense
-        setConnectedOnly(res.data.nodes.length > 40);
+        setConnectedOnly(res.data.nodes.length > 35);
         setShowAllNodes(false);
+        // P0-3: On dense multi-namespace clusters (> 50 nodes), focus initial view on the most
+        // relevant namespace so the graph opens legible at ~80-100% zoom instead of 35% micro-text.
+        if (scope.kind !== 'single' && res.data.nodes.length > 50) {
+          const nsStats = new Map<string, { count: number; unhealthy: number }>();
+          for (const n of res.data.nodes) {
+            if (!n.namespace) continue;
+            const entry = nsStats.get(n.namespace) ?? { count: 0, unhealthy: 0 };
+            entry.count += 1;
+            if (n.health === 'danger' || n.health === 'warning') entry.unhealthy += 1;
+            nsStats.set(n.namespace, entry);
+          }
+          // Prefer a manageable namespace (6..45 nodes) with workloads/incidents, else smallest dense app ns
+          const candidates = Array.from(nsStats.entries())
+            .filter(([ns]) => ns !== 'kube-system')
+            .sort((a, b) => {
+              const aManageable = a[1].count >= 5 && a[1].count <= 45 ? 0 : 1;
+              const bManageable = b[1].count >= 5 && b[1].count <= 45 ? 0 : 1;
+              return (
+                aManageable - bManageable ||
+                b[1].unhealthy - a[1].unhealthy ||
+                b[1].count - a[1].count
+              );
+            });
+          if (candidates[0]) {
+            setNsFilter(candidates[0][0]);
+          }
+        }
       }
     } catch (err) {
       if (seq !== seqRef.current) return;
@@ -173,14 +212,7 @@ export function DependencyMapView({
     return Array.from(new Set(graph.nodes.map((n) => n.kind))).sort();
   }, [graph]);
 
-  const namespacesInGraph = useMemo(() => {
-    if (!graph) return [];
-    return Array.from(
-      new Set(graph.nodes.map((n) => n.namespace).filter((ns): ns is string => Boolean(ns))),
-    ).sort();
-  }, [graph]);
-
-  const topNamespaces = useMemo(() => {
+  const namespacesWithCounts = useMemo(() => {
     if (!graph) return [];
     const counts = new Map<string, number>();
     for (const n of graph.nodes) {
@@ -188,9 +220,17 @@ export function DependencyMapView({
     }
     return Array.from(counts.entries())
       .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
-      .slice(0, 5)
       .map(([ns, count]) => ({ ns, count }));
   }, [graph]);
+
+  const quickNamespaces = useMemo(() => {
+    const top = namespacesWithCounts.slice(0, 5);
+    if (nsFilter !== 'all' && !top.some((t) => t.ns === nsFilter)) {
+      const found = namespacesWithCounts.find((t) => t.ns === nsFilter);
+      if (found) return [found, ...top.slice(0, 4)];
+    }
+    return top;
+  }, [namespacesWithCounts, nsFilter]);
 
   const degreeByUid = useMemo(() => {
     const counts = new Map<string, number>();
@@ -206,11 +246,9 @@ export function DependencyMapView({
     if (!graph) return { displayedNodes: [] as GraphNode[], totalMatchingNodes: 0, truncated: false };
     const q = search.trim().toLowerCase();
 
-    // First filter by namespace, kind, search, and connected-only
     let filtered = graph.nodes.filter((n) => {
       if (kindFilter !== 'all' && n.kind !== kindFilter) return false;
       if (nsFilter !== 'all') {
-        // Keep cluster-scoped Nodes connected to pods in this namespace
         if (n.namespace !== nsFilter && n.kind !== 'Node') return false;
       }
       if (connectedOnly && (degreeByUid.get(n.uid) ?? 0) === 0) return false;
@@ -221,7 +259,6 @@ export function DependencyMapView({
       return true;
     });
 
-    // If namespace filter is active, prune Nodes not linked to any node in that namespace
     if (nsFilter !== 'all') {
       const nsUids = new Set(filtered.filter((n) => n.namespace === nsFilter).map((n) => n.uid));
       const linkedNodes = new Set<string>();
@@ -234,7 +271,6 @@ export function DependencyMapView({
 
     const total = filtered.length;
     if (!showAllNodes && total > OVERVIEW_NODE_LIMIT) {
-      // Preserve connected Workload -> ReplicaSet -> Pod chains by BFS-expanding from highest-priority seeds
       const filteredByUid = new Map(filtered.map((n) => [n.uid, n]));
       const adj = new Map<string, string[]>();
       for (const e of graph.edges) {
@@ -281,7 +317,7 @@ export function DependencyMapView({
     return { displayedNodes: filtered, totalMatchingNodes: total, truncated: false };
   }, [graph, kindFilter, nsFilter, search, connectedOnly, showAllNodes, degreeByUid]);
 
-  // Compute compact packed column layout for the visible nodes so there are never empty gaps or off-screen columns
+  // Packed column layout with exact outer bounding box (zero clipped rightmost columns)
   const layout = useMemo(() => {
     const grouped = new Map<number, GraphNode[]>();
     for (const n of displayedNodes) {
@@ -294,9 +330,11 @@ export function DependencyMapView({
     const sortedGroupIndices = Array.from(grouped.keys()).sort((a, b) => a - b);
     const positioned = new Map<string, PositionedNode>();
     const headers: Array<{ title: string; count: number; x: number }> = [];
+    const columnBounds = new Map<number, { left: number; right: number }>();
 
-    let curX = 24;
-    let maxY = 120;
+    let curX = PAD_X;
+    let maxRight = PAD_X + CARD_W;
+    let maxBottom = 120;
 
     for (const gi of sortedGroupIndices) {
       const groupNodes = grouped.get(gi)!;
@@ -306,26 +344,34 @@ export function DependencyMapView({
       });
 
       const title = COLUMN_GROUPS[gi]?.title ?? 'Other';
-      // Wrap tall columns into neat sub-columns (up to 14 rows per sub-column) so the graph stays compact & readable
-      const maxRowsPerSubCol = Math.max(8, Math.min(14, Math.ceil(Math.sqrt(groupNodes.length * 1.4))));
+      const maxRowsPerSubCol = Math.max(8, Math.min(12, Math.ceil(Math.sqrt(groupNodes.length * 1.5))));
       const subCols = Math.ceil(groupNodes.length / maxRowsPerSubCol);
 
+      const colLeft = curX;
       headers.push({ title, count: groupNodes.length, x: curX });
 
       groupNodes.forEach((node, idx) => {
         const sc = Math.floor(idx / maxRowsPerSubCol);
         const row = idx % maxRowsPerSubCol;
-        const x = curX + sc * (CARD_W + 20);
-        const y = HEADER_Y + 22 + row * (CARD_H + ROW_GAP);
-        positioned.set(node.uid, { node, x, y });
-        maxY = Math.max(maxY, y + CARD_H + 28);
+        const x = curX + sc * (CARD_W + SUBCOL_GAP);
+        const y = HEADER_Y + 20 + row * (CARD_H + ROW_GAP);
+        positioned.set(node.uid, { node, groupIdx: gi, x, y });
+        maxRight = Math.max(maxRight, x + CARD_W);
+        maxBottom = Math.max(maxBottom, y + CARD_H);
       });
 
-      curX += subCols * (CARD_W + 20) - 20 + COL_GAP;
+      const colRight = curX + subCols * CARD_W + Math.max(0, subCols - 1) * SUBCOL_GAP;
+      columnBounds.set(gi, { left: colLeft, right: colRight });
+      curX = colRight + COL_GAP;
     }
 
-    const width = Math.max(400, curX - COL_GAP + 32);
-    return { positioned, headers, width, height: maxY };
+    return {
+      positioned,
+      headers,
+      columnBounds,
+      width: maxRight + PAD_X,
+      height: maxBottom + PAD_BOTTOM,
+    };
   }, [displayedNodes]);
 
   const visibleEdges = useMemo(() => {
@@ -342,25 +388,28 @@ export function DependencyMapView({
       setPan({ x: 20, y: 20 });
       return;
     }
-    const rect = el.getBoundingClientRect();
-    const viewW = Math.max(320, rect.width - 32);
-    const viewH = Math.max(240, rect.height - 32);
+    const viewW = Math.max(320, el.clientWidth - 28);
+    const viewH = Math.max(220, el.clientHeight - 28);
     const scaleX = viewW / layout.width;
     const scaleY = viewH / layout.height;
-    const fitZoom = Math.max(0.35, Math.min(1.05, Math.min(scaleX, scaleY)));
-    const offsetX = Math.max(16, Math.round((rect.width - layout.width * fitZoom) / 2));
-    const offsetY = Math.max(12, Math.round((rect.height - layout.height * fitZoom) / 2));
-    setZoom(Number(fitZoom.toFixed(2)));
+    // Floor to 2 decimals BEFORE computing centered offsets so Fit never overflows right/bottom edge
+    const rawFit = Math.max(0.1, Math.min(1.08, Math.min(scaleX, scaleY)));
+    const fitZoom = Math.max(0.1, Math.floor(rawFit * 100) / 100);
+    const scaledW = layout.width * fitZoom;
+    const scaledH = layout.height * fitZoom;
+    const offsetX = Math.max(12, Math.floor((el.clientWidth - scaledW) / 2));
+    const offsetY = Math.max(12, Math.floor((el.clientHeight - scaledH) / 2));
+    setZoom(fitZoom);
     setPan({ x: offsetX, y: offsetY });
   }, [layout]);
 
   useEffect(() => {
-    if (allowsNumericCount(state) && layout.positioned.size > 0) {
+    if (allowsNumericCount(state) && layout.positioned.size > 0 && viewMode === 'graph') {
       const id = window.requestAnimationFrame(() => fitToView());
       return () => window.cancelAnimationFrame(id);
     }
     return undefined;
-  }, [state, layout, fitToView]);
+  }, [state, layout, viewMode, fitToView]);
 
   const selectedEdges = useMemo(() => {
     if (!graph || !selectedNode) return { hostedOrDependents: [], outgoing: [] };
@@ -381,18 +430,18 @@ export function DependencyMapView({
     };
     el.addEventListener('wheel', onCanvasWheel, { passive: false });
     return () => el.removeEventListener('wheel', onCanvasWheel);
-  }, [state, graph]);
+  }, [state, graph, viewMode]);
 
-  const openSelectedInInspector = () => {
-    if (!selectedNode || !context || !onSelectResource) return;
+  const openNodeInInspector = (node: GraphNode) => {
+    if (!context || !onSelectResource) return;
     onSelectResource({
       contextId: context.id,
-      apiVersion: selectedNode.apiVersion || guessApiVersion(selectedNode.kind),
-      kind: selectedNode.kind,
-      plural: selectedNode.plural || guessPlural(selectedNode.kind),
-      namespace: selectedNode.namespace,
-      name: selectedNode.name,
-      uid: selectedNode.uid,
+      apiVersion: node.apiVersion || guessApiVersion(node.kind),
+      kind: node.kind,
+      plural: node.plural || guessPlural(node.kind),
+      namespace: node.namespace,
+      name: node.name,
+      uid: node.uid,
       resourceVersion: null,
     });
   };
@@ -412,34 +461,20 @@ export function DependencyMapView({
             </span>
           </h1>
           <p className="view-scope-subtitle">
-            Verified Kubernetes relationships with explicit provenance in <strong>{scopeLabel(scope)}</strong>.
+            Verified Kubernetes relationships with explicit provenance in{' '}
+            <strong>{nsFilter !== 'all' ? `ns: ${nsFilter}` : scopeLabel(scope)}</strong>.
           </p>
         </div>
         <div className="toolbar-row">
           <input
             type="search"
             className="input"
-            style={{ width: 180 }}
+            style={{ width: 170 }}
             aria-label="Filter graph nodes"
             placeholder="Search node..."
             value={search}
             onChange={(e) => setSearch(e.target.value)}
           />
-          {scope.kind !== 'single' && namespacesInGraph.length > 1 && (
-            <select
-              className="select"
-              aria-label="Filter graph by namespace"
-              value={nsFilter}
-              onChange={(e) => setNsFilter(e.target.value)}
-            >
-              <option value="all">All namespaces ({namespacesInGraph.length})</option>
-              {namespacesInGraph.map((ns) => (
-                <option key={ns} value={ns}>
-                  ns: {ns}
-                </option>
-              ))}
-            </select>
-          )}
           <select
             className="select"
             aria-label="Filter graph by resource kind"
@@ -461,6 +496,26 @@ export function DependencyMapView({
             />
             Connected only
           </label>
+          <div className="segmented-group" role="group" aria-label="Dependency Map presentation">
+            <button
+              type="button"
+              className="segmented-btn"
+              aria-pressed={viewMode === 'graph'}
+              onClick={() => setViewMode('graph')}
+            >
+              <Network size={13} aria-hidden="true" />
+              <span>Graph</span>
+            </button>
+            <button
+              type="button"
+              className="segmented-btn"
+              aria-pressed={viewMode === 'list'}
+              onClick={() => setViewMode('list')}
+            >
+              <List size={13} aria-hidden="true" />
+              <span>Node List</span>
+            </button>
+          </div>
           <button type="button" className="btn" onClick={() => void load()} disabled={!context}>
             <RefreshCw size={14} aria-hidden="true" />
             Refresh
@@ -468,23 +523,28 @@ export function DependencyMapView({
         </div>
       </div>
 
-      {scope.kind !== 'single' && topNamespaces.length > 1 && (
+      {/* Single consolidated local namespace quick-scope bar (no redundant 3rd selector) */}
+      {scope.kind !== 'single' && namespacesWithCounts.length > 1 && (
         <div className="toolbar-row" style={{ gap: 6 }}>
-          <span style={{ fontSize: '0.74rem', color: 'var(--isakoso-ink-muted)', fontWeight: 600 }}>Quick scope:</span>
+          <span style={{ fontSize: '0.74rem', color: 'var(--isakoso-ink-muted)', fontWeight: 600 }}>
+            Focus namespace:
+          </span>
           <button
             type="button"
-            className={nsFilter === 'all' ? 'btn btn-primary' : 'btn'}
+            className={nsFilter === 'all' ? 'btn btn-primary mono' : 'btn mono'}
             style={{ minHeight: 26, padding: '2px 9px', fontSize: '0.75rem' }}
+            aria-pressed={nsFilter === 'all'}
             onClick={() => setNsFilter('all')}
           >
-            All
+            All ({graph?.nodes.length ?? 0})
           </button>
-          {topNamespaces.map(({ ns, count }) => (
+          {quickNamespaces.map(({ ns, count }) => (
             <button
               key={ns}
               type="button"
               className={nsFilter === ns ? 'btn btn-primary mono' : 'btn mono'}
               style={{ minHeight: 26, padding: '2px 9px', fontSize: '0.75rem' }}
+              aria-pressed={nsFilter === ns}
               onClick={() => setNsFilter(ns)}
             >
               {ns} ({count})
@@ -497,7 +557,7 @@ export function DependencyMapView({
         <div className="toolbar-row" style={{ gap: 12 }}>
           {Object.entries(EDGE_LABELS).map(([k, v]) => (
             <span key={k} style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-              <span style={{ width: 12, height: 3, background: v.color, display: 'inline-block' }} />
+              <span style={{ width: 12, height: 3, background: v.color, display: 'inline-block', borderRadius: 2 }} />
               {v.label}
             </span>
           ))}
@@ -505,10 +565,14 @@ export function DependencyMapView({
         {truncated && (
           <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
             <span style={{ color: 'var(--isakoso-ink-muted)' }}>
-              Showing top {OVERVIEW_NODE_LIMIT} connected/unhealthy nodes out of {totalMatchingNodes}. Filter by
-              namespace to inspect a single service.
+              Showing top {OVERVIEW_NODE_LIMIT} connected/unhealthy nodes out of {totalMatchingNodes}.
             </span>
-            <button type="button" className="btn btn-quiet" onClick={() => setShowAllNodes(true)}>
+            <button
+              type="button"
+              className="btn"
+              style={{ minHeight: 26, padding: '2px 9px', fontSize: '0.75rem' }}
+              onClick={() => setShowAllNodes(true)}
+            >
               Show all {totalMatchingNodes}
             </button>
           </div>
@@ -524,209 +588,285 @@ export function DependencyMapView({
       />
 
       {allowsNumericCount(state) && graph && (
-        <div style={{ display: 'grid', gridTemplateColumns: selectedNode ? '1fr 340px' : '1fr', gap: 12, flex: 1, minHeight: 0 }}>
-          <div
-            ref={canvasRef}
-            className="map-canvas-wrap"
-            style={{ cursor: 'grab' }}
-            onMouseDown={(e) => {
-              dragRef.current = { x: e.clientX, y: e.clientY, panX: pan.x, panY: pan.y };
-            }}
-            onMouseMove={(e) => {
-              if (!dragRef.current) return;
-              setPan({
-                x: dragRef.current.panX + (e.clientX - dragRef.current.x),
-                y: dragRef.current.panY + (e.clientY - dragRef.current.y),
-              });
-            }}
-            onMouseUp={() => {
-              dragRef.current = null;
-            }}
-            onMouseLeave={() => {
-              dragRef.current = null;
-            }}
-          >
-            {/* Floating Canvas Zoom/Fit HUD */}
-            <div
-              className="map-hud"
-              role="group"
-              aria-label="Graph viewport controls"
-              onMouseDown={(e) => e.stopPropagation()}
-            >
-              <button
-                type="button"
-                className="btn btn-quiet"
-                style={{ minHeight: 28, padding: '3px 8px', fontSize: '0.76rem' }}
-                aria-label="Fit graph to view"
-                title="Fit to view"
-                onClick={fitToView}
-              >
-                <Maximize2 size={13} aria-hidden="true" />
-                Fit
-              </button>
-              <button
-                type="button"
-                className="btn btn-quiet"
-                style={{ minHeight: 28, padding: '3px 7px' }}
-                aria-label="Zoom out graph"
-                title="Zoom out"
-                onClick={() => setZoom((z) => Math.max(0.25, +(z - 0.15).toFixed(2)))}
-              >
-                <ZoomOut size={13} aria-hidden="true" />
-              </button>
-              <span className="tabular" style={{ fontSize: '0.75rem', minWidth: 38, textAlign: 'center', fontWeight: 600 }}>
-                {Math.round(zoom * 100)}%
-              </span>
-              <button
-                type="button"
-                className="btn btn-quiet"
-                style={{ minHeight: 28, padding: '3px 7px' }}
-                aria-label="Zoom in graph"
-                title="Zoom in"
-                onClick={() => setZoom((z) => Math.min(2, +(z + 0.15).toFixed(2)))}
-              >
-                <ZoomIn size={13} aria-hidden="true" />
-              </button>
-            </div>
-            {displayedNodes.length === 0 ? (
-              <div className="empty-state" style={{ margin: 20 }}>
-                <h2>No nodes match the current graph filter</h2>
-                <p>
-                  {connectedOnly
-                    ? 'No connected resources matched your filter. Try unchecking "Connected only" or switching to All namespaces.'
-                    : 'Zero resources found in this scope.'}
+        <div style={{ display: 'grid', gridTemplateColumns: selectedNode ? '1fr 330px' : '1fr', gap: 12, flex: 1, minHeight: 0 }}>
+          {viewMode === 'list' ? (
+            <div className="card" style={{ overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 6 }}>
+              <h2 style={{ margin: '0 0 4px', fontSize: '0.9rem' }}>
+                Accessible Node Directory ({displayedNodes.length})
+              </h2>
+              {displayedNodes.length === 0 ? (
+                <p style={{ margin: 0, color: 'var(--isakoso-ink-muted)', fontSize: '0.82rem' }}>
+                  No nodes match the current filter.
                 </p>
-                {connectedOnly && (
-                  <button type="button" className="btn" onClick={() => setConnectedOnly(false)}>
-                    Include isolated nodes
-                  </button>
-                )}
-              </div>
-            ) : (
-              <svg width="100%" height="100%" role="img" aria-label="Typed Kubernetes dependency graph">
-                <g transform={`translate(${pan.x}, ${pan.y}) scale(${zoom})`}>
-                  {layout.headers.map((h) => (
-                    <text
-                      key={h.title}
-                      x={h.x}
-                      y={HEADER_Y}
-                      fontSize={12}
-                      fontWeight={700}
-                      fill="var(--isakoso-ink-muted)"
+              ) : (
+                displayedNodes.map((node) => {
+                  const deg = degreeByUid.get(node.uid) ?? 0;
+                  const isSel = selectedNode?.uid === node.uid;
+                  return (
+                    <button
+                      key={node.uid}
+                      type="button"
+                      className="incident-row"
+                      style={isSel ? { borderColor: 'var(--isakoso-brand-accent)', background: 'var(--isakoso-bg-selected)' } : undefined}
+                      onClick={() => setSelectedNode(node)}
                     >
-                      {h.title} ({h.count})
-                    </text>
-                  ))}
+                      <div className="incident-row-main">
+                        <div className="incident-row-title">
+                          <span className="status-pill info" style={{ fontSize: '0.7rem' }}>{node.kind}</span>
+                          <span className="mono">{node.name}</span>
+                          {node.namespace && (
+                            <span className="status-pill stale mono" style={{ fontSize: '0.68rem' }}>{node.namespace}</span>
+                          )}
+                        </div>
+                        <div className="incident-row-summary">
+                          {node.statusLabel} · {deg} {deg === 1 ? 'edge' : 'edges'}
+                        </div>
+                      </div>
+                      <HealthBadge health={node.health} label={node.statusLabel} />
+                    </button>
+                  );
+                })
+              )}
+            </div>
+          ) : (
+            <div
+              ref={canvasRef}
+              className="map-canvas-wrap"
+              style={{ cursor: 'grab' }}
+              onMouseDown={(e) => {
+                dragRef.current = { x: e.clientX, y: e.clientY, panX: pan.x, panY: pan.y };
+              }}
+              onMouseMove={(e) => {
+                if (!dragRef.current) return;
+                setPan({
+                  x: dragRef.current.panX + (e.clientX - dragRef.current.x),
+                  y: dragRef.current.panY + (e.clientY - dragRef.current.y),
+                });
+              }}
+              onMouseUp={() => {
+                dragRef.current = null;
+              }}
+              onMouseLeave={() => {
+                dragRef.current = null;
+              }}
+            >
+              {/* Floating Canvas Zoom/Fit HUD */}
+              <div
+                className="map-hud"
+                role="group"
+                aria-label="Graph viewport controls"
+                onMouseDown={(e) => e.stopPropagation()}
+              >
+                <button
+                  type="button"
+                  className="btn btn-quiet"
+                  style={{ minHeight: 28, padding: '3px 8px', fontSize: '0.76rem' }}
+                  aria-label="Fit graph to view"
+                  title="Fit to view"
+                  onClick={fitToView}
+                >
+                  <Maximize2 size={13} aria-hidden="true" />
+                  Fit
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-quiet"
+                  style={{ minHeight: 28, padding: '3px 7px' }}
+                  aria-label="Zoom out graph"
+                  title="Zoom out"
+                  onClick={() => setZoom((z) => Math.max(0.25, +(z - 0.15).toFixed(2)))}
+                >
+                  <ZoomOut size={13} aria-hidden="true" />
+                </button>
+                <span className="tabular" style={{ fontSize: '0.75rem', minWidth: 38, textAlign: 'center', fontWeight: 600 }}>
+                  {Math.round(zoom * 100)}%
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-quiet"
+                  style={{ minHeight: 28, padding: '3px 7px' }}
+                  aria-label="Zoom in graph"
+                  title="Zoom in"
+                  onClick={() => setZoom((z) => Math.min(2, +(z + 0.15).toFixed(2)))}
+                >
+                  <ZoomIn size={13} aria-hidden="true" />
+                </button>
+              </div>
 
-                  {visibleEdges.map((edge) => {
-                    const s = layout.positioned.get(edge.sourceUid);
-                    const t = layout.positioned.get(edge.targetUid);
-                    if (!s || !t) return null;
-                    const meta = EDGE_LABELS[edge.edgeKind];
-                    const highlighted =
-                      selectedNode && (edge.sourceUid === selectedNode.uid || edge.targetUid === selectedNode.uid);
-                    const sx = s.x <= t.x ? s.x + CARD_W : s.x;
-                    const sy = s.y + CARD_H / 2;
-                    const tx = s.x <= t.x ? t.x : t.x + CARD_W;
-                    const ty = t.y + CARD_H / 2;
-                    const mx = (sx + tx) / 2;
-                    return (
-                      <path
-                        key={edge.id}
-                        d={`M ${sx} ${sy} C ${mx} ${sy}, ${mx} ${ty}, ${tx} ${ty}`}
-                        fill="none"
-                        stroke={meta.color}
-                        strokeWidth={highlighted ? 2.4 : 1.25}
-                        strokeOpacity={selectedNode ? (highlighted ? 0.95 : 0.12) : 0.55}
+              {displayedNodes.length === 0 ? (
+                <div className="empty-state" style={{ margin: 20 }}>
+                  <h2>No nodes match the current graph filter</h2>
+                  <p>
+                    {connectedOnly
+                      ? 'No connected resources matched your filter. Try unchecking "Connected only" or switching to All namespaces.'
+                      : 'Zero resources found in this scope.'}
+                  </p>
+                  {connectedOnly && (
+                    <button type="button" className="btn" onClick={() => setConnectedOnly(false)}>
+                      Include isolated nodes
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <svg
+                  width="100%"
+                  height="100%"
+                  role="group"
+                  aria-label={`Kubernetes dependency graph with ${displayedNodes.length} nodes and ${visibleEdges.length} edges`}
+                >
+                  <g transform={`translate(${pan.x}, ${pan.y}) scale(${zoom})`}>
+                    {layout.headers.map((h) => (
+                      <text
+                        key={h.title}
+                        x={h.x}
+                        y={HEADER_Y}
+                        fontSize={12}
+                        fontWeight={700}
+                        fill="var(--isakoso-ink-muted)"
                       >
-                        <title>{`${edge.provenanceDetail} (${edge.provenanceField})`}</title>
-                      </path>
-                    );
-                  })}
+                        {h.title} ({h.count})
+                      </text>
+                    ))}
 
-                  {displayedNodes.map((node) => {
-                    const pos = layout.positioned.get(node.uid);
-                    if (!pos) return null;
-                    const isSel = selectedNode?.uid === node.uid;
-                    const connectedToSel =
-                      selectedNode &&
-                      visibleEdges.some(
-                        (e) =>
-                          (e.sourceUid === selectedNode.uid && e.targetUid === node.uid) ||
-                          (e.targetUid === selectedNode.uid && e.sourceUid === node.uid),
+                    {visibleEdges.map((edge) => {
+                      const s = layout.positioned.get(edge.sourceUid);
+                      const t = layout.positioned.get(edge.targetUid);
+                      if (!s || !t) return null;
+                      const meta = EDGE_LABELS[edge.edgeKind];
+                      const highlighted =
+                        selectedNode && (edge.sourceUid === selectedNode.uid || edge.targetUid === selectedNode.uid);
+                      const goingRight = s.x <= t.x;
+                      const sx = goingRight ? s.x + CARD_W : s.x;
+                      const sy = s.y + CARD_H / 2;
+                      const tx = goingRight ? t.x : t.x + CARD_W;
+                      const ty = t.y + CARD_H / 2;
+
+                      // Route through the inter-column gutter cleanly; lift edges that skip columns or
+                      // leave an inner sub-column so paths arc clear of neighboring sibling cards.
+                      const sBounds = layout.columnBounds.get(s.groupIdx);
+                      const tBounds = layout.columnBounds.get(t.groupIdx);
+                      let d: string;
+                      if (sBounds && tBounds && s.groupIdx !== t.groupIdx) {
+                        const gutterX = goingRight
+                          ? (sBounds.right + tBounds.left) / 2
+                          : (tBounds.right + sBounds.left) / 2;
+                        const skipsColumns = Math.abs(t.groupIdx - s.groupIdx) > 1;
+                        const crossesSubCol = goingRight
+                          ? s.x + CARD_W < sBounds.right - 4 || t.x > tBounds.left + 4
+                          : s.x > sBounds.left + 4 || t.x + CARD_W < tBounds.right - 4;
+                        if (skipsColumns || crossesSubCol) {
+                          const lift = (sy <= ty ? -1 : 1) * (skipsColumns ? 26 : 18);
+                          const cp1x = goingRight ? sx + Math.min(48, (gutterX - sx) * 0.5) : sx - Math.min(48, (sx - gutterX) * 0.5);
+                          const cp2x = goingRight ? tx - Math.min(48, (tx - gutterX) * 0.5) : tx + Math.min(48, (gutterX - tx) * 0.5);
+                          d = `M ${sx} ${sy} C ${cp1x} ${sy + lift}, ${cp2x} ${ty + lift}, ${tx} ${ty}`;
+                        } else {
+                          const cp1x = goingRight ? Math.max(sx + 18, gutterX) : Math.min(sx - 18, gutterX);
+                          const cp2x = goingRight ? Math.min(tx - 18, gutterX) : Math.max(tx + 18, gutterX);
+                          d = `M ${sx} ${sy} C ${cp1x} ${sy}, ${cp2x} ${ty}, ${tx} ${ty}`;
+                        }
+                      } else {
+                        const mx = (sx + tx) / 2;
+                        d = `M ${sx} ${sy} C ${mx} ${sy}, ${mx} ${ty}, ${tx} ${ty}`;
+                      }
+
+                      return (
+                        <path
+                          key={edge.id}
+                          d={d}
+                          fill="none"
+                          stroke={meta.color}
+                          strokeWidth={highlighted ? 2.6 : 1.5}
+                          strokeOpacity={selectedNode ? (highlighted ? 0.96 : 0.16) : 0.78}
+                        >
+                          <title>{`${edge.provenanceDetail} (${edge.provenanceField})`}</title>
+                        </path>
                       );
-                    const dimmed = Boolean(selectedNode && !isSel && !connectedToSel);
-                    const stripeColor =
-                      node.health === 'healthy'
-                        ? 'var(--isakoso-healthy-icon)'
+                    })}
+
+                    {displayedNodes.map((node) => {
+                      const pos = layout.positioned.get(node.uid);
+                      if (!pos) return null;
+                      const isSel = selectedNode?.uid === node.uid;
+                      const connectedToSel =
+                        selectedNode &&
+                        visibleEdges.some(
+                          (e) =>
+                            (e.sourceUid === selectedNode.uid && e.targetUid === node.uid) ||
+                            (e.targetUid === selectedNode.uid && e.sourceUid === node.uid),
+                        );
+                      const dimmed = Boolean(selectedNode && !isSel && !connectedToSel);
+                      const stripeColor =
+                        node.health === 'healthy'
+                          ? 'var(--isakoso-healthy-icon)'
+                          : node.health === 'danger'
+                            ? 'var(--isakoso-danger-icon)'
+                            : node.health === 'warning'
+                              ? 'var(--isakoso-warning-icon)'
+                              : node.health === 'info'
+                                ? 'var(--isakoso-info-icon)'
+                                : 'var(--isakoso-stale-icon)';
+                      const stroke = isSel
+                        ? 'var(--isakoso-brand-accent)'
                         : node.health === 'danger'
                           ? 'var(--isakoso-danger-icon)'
                           : node.health === 'warning'
                             ? 'var(--isakoso-warning-icon)'
-                            : node.health === 'info'
-                              ? 'var(--isakoso-info-icon)'
-                              : 'var(--isakoso-stale-icon)';
-                    const stroke = isSel
-                      ? 'var(--isakoso-brand-accent)'
-                      : node.health === 'danger'
-                        ? 'var(--isakoso-danger-icon)'
-                        : node.health === 'warning'
-                          ? 'var(--isakoso-warning-icon)'
-                          : 'var(--isakoso-border-control)';
-                    return (
-                      <g
-                        key={node.uid}
-                        transform={`translate(${pos.x}, ${pos.y})`}
-                        role="button"
-                        tabIndex={0}
-                        opacity={dimmed ? 0.35 : 1}
-                        aria-label={`${node.kind} ${node.name} (${node.statusLabel})`}
-                        style={{ cursor: 'pointer' }}
-                        onMouseDown={(e) => e.stopPropagation()}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setSelectedNode(node);
-                        }}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter' || e.key === ' ') {
-                            e.preventDefault();
+                            : 'var(--isakoso-border-control)';
+                      return (
+                        <g
+                          key={node.uid}
+                          transform={`translate(${pos.x}, ${pos.y})`}
+                          role="button"
+                          tabIndex={0}
+                          opacity={dimmed ? 0.35 : 1}
+                          aria-label={`${node.kind} ${node.name}${node.namespace ? ` in ${node.namespace}` : ''}, ${node.statusLabel}`}
+                          style={{ cursor: 'pointer' }}
+                          onMouseDown={(e) => e.stopPropagation()}
+                          onClick={(e) => {
+                            e.stopPropagation();
                             setSelectedNode(node);
-                          }
-                        }}
-                      >
-                        <rect
-                          width={CARD_W}
-                          height={CARD_H}
-                          rx={8}
-                          fill="var(--isakoso-bg-surface)"
-                          stroke={stroke}
-                          strokeWidth={isSel ? 2.2 : 1.15}
-                        />
-                        <rect
-                          x={1}
-                          y={6}
-                          width={3.5}
-                          height={CARD_H - 12}
-                          rx={2}
-                          fill={stripeColor}
-                        />
-                        <text x={13} y={18} fontSize={10} fontWeight={600} fill="var(--isakoso-ink-muted)">
-                          {(() => {
-                            const hdr = `${node.kind}${node.namespace ? ` · ${node.namespace}` : ''}`;
-                            return hdr.length > 27 ? `${hdr.slice(0, 26)}…` : hdr;
-                          })()}
-                        </text>
-                        <text x={13} y={37} fontSize={12} fontWeight={600} fill="var(--isakoso-ink-primary)">
-                          {node.name.length > 22 ? `${node.name.slice(0, 21)}…` : node.name}
-                        </text>
-                        <title>{`${node.kind} ${node.namespace ? `${node.namespace}/` : ''}${node.name} (${node.statusLabel})`}</title>
-                      </g>
-                    );
-                  })}
-                </g>
-              </svg>
-            )}
-          </div>
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              setSelectedNode(node);
+                            }
+                          }}
+                        >
+                          <rect
+                            width={CARD_W}
+                            height={CARD_H}
+                            rx={8}
+                            fill="var(--isakoso-bg-surface)"
+                            stroke={stroke}
+                            strokeWidth={isSel ? 2.2 : 1.15}
+                          />
+                          <rect
+                            x={1}
+                            y={6}
+                            width={3.5}
+                            height={CARD_H - 12}
+                            rx={2}
+                            fill={stripeColor}
+                          />
+                          <text x={13} y={19} fontSize={10} fontWeight={600} fill="var(--isakoso-ink-muted)">
+                            {(() => {
+                              const hdr = `${node.kind}${node.namespace ? ` · ${node.namespace}` : ''}`;
+                              return hdr.length > 28 ? `${hdr.slice(0, 27)}…` : hdr;
+                            })()}
+                          </text>
+                          <text x={13} y={38} fontSize={12} fontWeight={600} fill="var(--isakoso-ink-primary)">
+                            {compactCardName(node.name, 25)}
+                          </text>
+                          <title>{`${node.kind} ${node.namespace ? `${node.namespace}/` : ''}${node.name} (${node.statusLabel})`}</title>
+                        </g>
+                      );
+                    })}
+                  </g>
+                </svg>
+              )}
+            </div>
+          )}
 
           {selectedNode && (
             <aside className="card" style={{ overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 10 }}>
@@ -746,7 +886,7 @@ export function DependencyMapView({
                     type="button"
                     className="btn"
                     style={{ marginTop: 8 }}
-                    onClick={openSelectedInInspector}
+                    onClick={() => openNodeInInspector(selectedNode)}
                   >
                     Inspect {selectedNode.kind}
                   </button>

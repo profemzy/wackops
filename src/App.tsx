@@ -4,6 +4,7 @@ import {
   Activity,
   AlertTriangle,
   Box,
+  Check,
   ChevronDown,
   FileCode2,
   FolderKanban,
@@ -41,7 +42,7 @@ import {
   type InspectorTab,
 } from '@/components/inspector/ResourceInspector';
 import { HomeView } from '@/views/HomeView';
-import { ResourceListView, type ResourceSection } from '@/views/ResourceListView';
+import { ResourceListView, type ResourceSection, type WorkloadsTabCounts } from '@/views/ResourceListView';
 import { EventsView } from '@/views/EventsView';
 import { HelmView } from '@/views/HelmView';
 import { RbacView } from '@/views/RbacView';
@@ -112,6 +113,7 @@ interface NavLiveCounts {
   podsTotal: number | null;
   podsFailing: number | null;
   workloadsTotal: number | null;
+  workloadsBreakdown: WorkloadsTabCounts | null;
   incidentCount: number | null;
 }
 
@@ -215,6 +217,7 @@ export function App() {
   const [syncing, setSyncing] = useState(false);
   const [navCounts, setNavCounts] = useState<NavLiveCounts | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   // Guarded mutation preview state
   const [pendingMutationReq, setPendingMutationReq] = useState<MutationRequest | null>(null);
@@ -231,7 +234,9 @@ export function App() {
   const syncSeqRef = useRef(0);
   const syncSeqByCtxRef = useRef<Map<string, number>>(new Map());
   const ctxMenuWrapRef = useRef<HTMLDivElement>(null);
+  const ctxTriggerRef = useRef<HTMLButtonElement>(null);
   const nsMenuWrapRef = useRef<HTMLDivElement>(null);
+  const nsTriggerRef = useRef<HTMLButtonElement>(null);
 
   // Dismiss context / namespace dropdowns when clicking outside
   useEffect(() => {
@@ -303,7 +308,17 @@ export function App() {
       nodesTotal: allowsNumericCount(overview.nodesState) ? overview.nodesTotal : null,
       podsTotal: allowsNumericCount(overview.podsState) ? overview.podsTotal : null,
       podsFailing: allowsNumericCount(overview.podsState) ? overview.podsFailing : null,
-      workloadsTotal: allowsNumericCount(overview.workloadsState) ? overview.workloadsTotal : null,
+      workloadsTotal: allowsNumericCount(overview.workloadsState)
+        ? (overview.primaryWorkloadsTotal ?? overview.workloadsTotal)
+        : null,
+      workloadsBreakdown: allowsNumericCount(overview.workloadsState)
+        ? {
+            deployments: overview.workloadsTotal,
+            statefulsets: overview.statefulsetsTotal ?? null,
+            daemonsets: overview.daemonsetsTotal ?? null,
+            cronjobs: overview.cronjobsTotal ?? null,
+          }
+        : null,
       incidentCount:
         allowsNumericCount(overview.connectionState) && overview.incidentCount !== null
           ? overview.incidentCount
@@ -452,6 +467,21 @@ export function App() {
       setTabRequestSeq((s) => s + 1);
     }
   }, []);
+
+  // Tick remaining Write Mode countdown every 15 seconds while armed
+  useEffect(() => {
+    if (!writeMode?.enabled || !writeMode.expiresAt) return undefined;
+    setNowMs(Date.now());
+    const interval = window.setInterval(() => setNowMs(Date.now()), 15_000);
+    return () => window.clearInterval(interval);
+  }, [writeMode?.enabled, writeMode?.expiresAt]);
+
+  const writeModeMinutesLeft = useMemo(() => {
+    if (!writeMode?.enabled || !writeMode.expiresAt) return null;
+    const ms = new Date(writeMode.expiresAt).getTime() - nowMs;
+    if (!Number.isFinite(ms) || ms <= 0) return null;
+    return Math.max(1, Math.ceil(ms / 60_000));
+  }, [writeMode?.enabled, writeMode?.expiresAt, nowMs]);
 
   // Automatically lock Write Mode in UI when backend expiry time elapses
   useEffect(() => {
@@ -747,9 +777,13 @@ export function App() {
         e.preventDefault();
         setShortcutsOpen(true);
       } else if (e.key === 'Escape') {
-        if (contextMenuOpen) setContextMenuOpen(false);
-        else if (nsMenuOpen) setNsMenuOpen(false);
-        else if (selectedResource && !paletteOpen && !pendingPreview && !writeConfirmOpen && !shortcutsOpen) {
+        if (contextMenuOpen) {
+          setContextMenuOpen(false);
+          ctxTriggerRef.current?.focus();
+        } else if (nsMenuOpen) {
+          setNsMenuOpen(false);
+          nsTriggerRef.current?.focus();
+        } else if (selectedResource && !paletteOpen && !pendingPreview && !writeConfirmOpen && !shortcutsOpen) {
           const activeEl = document.activeElement as HTMLElement | null;
           // Do not discard unsaved YAML/ConfigMap edits when pressing Esc inside an editor field
           if (
@@ -942,6 +976,7 @@ export function App() {
           {/* Context Switcher Card */}
           <div ref={ctxMenuWrapRef} className="rail-ctx-wrap">
             <button
+              ref={ctxTriggerRef}
               type="button"
               className="rail-ctx-card"
               aria-haspopup="dialog"
@@ -1056,7 +1091,7 @@ export function App() {
                       key={itemRoute}
                       type="button"
                       className={`nav-item${route === itemRoute ? ' active' : ''}`}
-                      aria-label={label}
+                      aria-label={badgeText !== null ? `${label}, ${badgeText}` : label}
                       aria-current={route === itemRoute ? 'page' : undefined}
                       title={badgeText ? `${label} (${badgeText})` : label}
                       onClick={() => handleNavigate(itemRoute)}
@@ -1201,6 +1236,7 @@ export function App() {
             {/* Searchable Namespace Combobox */}
             <div ref={nsMenuWrapRef} className="dropdown-wrap">
               <button
+                ref={nsTriggerRef}
                 type="button"
                 className="bar-chip"
                 aria-haspopup="dialog"
@@ -1221,7 +1257,7 @@ export function App() {
               <div className="dropdown-panel" role="dialog" aria-label="Select namespace scope">
                 <input
                   type="search"
-                  className="input"
+                  className="input dropdown-search"
                   aria-label="Filter namespaces"
                   placeholder="Type namespace name..."
                   value={nsFilter}
@@ -1237,40 +1273,51 @@ export function App() {
                     onClick={() => void handleChangeScope({ kind: 'allNamespaces' })}
                   >
                     <strong>All namespaces</strong>
+                    {scope.kind === 'allNamespaces' && (
+                      <Check size={14} aria-hidden="true" style={{ color: 'var(--isakoso-brand-accent)' }} />
+                    )}
                   </button>
                   {recentNamespaces.length > 0 && !nsFilter.trim() && (
-                    <div style={{ fontSize: '0.7rem', padding: '4px 8px', color: 'var(--isakoso-ink-muted)' }}>
-                      Recent
-                    </div>
+                    <div className="dropdown-section-label">Recent</div>
                   )}
                   {!nsFilter.trim() &&
-                    recentNamespaces.map((rn) => (
+                    recentNamespaces.map((rn) => {
+                      const active = scope.kind === 'single' && scope.namespace === rn;
+                      return (
+                        <button
+                          key={`recent-${rn}`}
+                          type="button"
+                          role="option"
+                          aria-selected={active}
+                          className="dropdown-item mono"
+                          onClick={() => void handleChangeScope({ kind: 'single', namespace: rn })}
+                        >
+                          <span>{rn}</span>
+                          {active && (
+                            <Check size={14} aria-hidden="true" style={{ color: 'var(--isakoso-brand-accent)' }} />
+                          )}
+                        </button>
+                      );
+                    })}
+                  <div className="dropdown-section-label">All ({filteredNamespaces.length})</div>
+                  {filteredNamespaces.map((n) => {
+                    const active = scope.kind === 'single' && scope.namespace === n;
+                    return (
                       <button
-                        key={`recent-${rn}`}
+                        key={n}
                         type="button"
                         role="option"
-                        aria-selected={scope.kind === 'single' && scope.namespace === rn}
+                        aria-selected={active}
                         className="dropdown-item mono"
-                        onClick={() => void handleChangeScope({ kind: 'single', namespace: rn })}
+                        onClick={() => void handleChangeScope({ kind: 'single', namespace: n })}
                       >
-                        {rn}
+                        <span>{n}</span>
+                        {active && (
+                          <Check size={14} aria-hidden="true" style={{ color: 'var(--isakoso-brand-accent)' }} />
+                        )}
                       </button>
-                    ))}
-                  <div style={{ fontSize: '0.7rem', padding: '4px 8px', color: 'var(--isakoso-ink-muted)' }}>
-                    All ({filteredNamespaces.length})
-                  </div>
-                  {filteredNamespaces.map((n) => (
-                    <button
-                      key={n}
-                      type="button"
-                      role="option"
-                      aria-selected={scope.kind === 'single' && scope.namespace === n}
-                      className="dropdown-item mono"
-                      onClick={() => void handleChangeScope({ kind: 'single', namespace: n })}
-                    >
-                      {n}
-                    </button>
-                  ))}
+                    );
+                  })}
                 </div>
               </div>
             )}
@@ -1328,7 +1375,7 @@ export function App() {
             {writeMode?.enabled ? (
               <>
                 <ShieldAlert size={14} aria-hidden="true" />
-                Write Mode
+                {writeModeMinutesLeft !== null ? `Write Mode · ${writeModeMinutesLeft}m` : 'Write Mode'}
               </>
             ) : (
               <>
@@ -1368,7 +1415,13 @@ export function App() {
                 scope={scope}
                 writeModeActive={Boolean(writeMode?.enabled)}
                 selectedUid={selectedResource?.uid ?? null}
+                inspectorOpen={Boolean(selectedResource)}
                 density={preferences.density}
+                workloadsCounts={
+                  navCounts && activeContext && navCounts.contextId === activeContext.id
+                    ? navCounts.workloadsBreakdown
+                    : null
+                }
                 onSelectResource={handleOpenResource}
                 onVisibleResourcesChange={setSiblingRefs}
                 onPreviewMutation={(req) => void handlePreviewMutation(req)}
@@ -1383,6 +1436,7 @@ export function App() {
                 context={activeContext}
                 generation={generation}
                 scope={scope}
+                density={preferences.density}
                 onFreshness={reportContextFreshness}
               />
             )}
@@ -1392,6 +1446,7 @@ export function App() {
                 context={activeContext}
                 generation={generation}
                 scope={scope}
+                density={preferences.density}
                 onOpenRbac={() => handleNavigate('rbac')}
                 onFreshness={reportContextFreshness}
               />
@@ -1404,6 +1459,7 @@ export function App() {
                 scope={scope}
                 writeModeActive={Boolean(writeMode?.enabled)}
                 selectedUid={selectedResource?.uid ?? null}
+                inspectorOpen={Boolean(selectedResource)}
                 density={preferences.density}
                 onSelectResource={handleOpenResource}
                 onVisibleResourcesChange={setSiblingRefs}
@@ -1418,6 +1474,7 @@ export function App() {
                 context={activeContext}
                 generation={generation}
                 scope={scope}
+                selectedUid={selectedResource?.uid ?? null}
                 onSelectResource={setSelectedResource}
                 onFreshness={reportContextFreshness}
               />
@@ -1437,6 +1494,7 @@ export function App() {
               <ProjectsView
                 contexts={contexts}
                 activeContext={activeContext}
+                availableNamespaces={namespaces}
                 onApplyProjectScope={async (ctxId, ns) => {
                   if (ctxId && ctxId !== activeContextId) {
                     await handleSelectContext(ctxId);
@@ -1449,7 +1507,9 @@ export function App() {
               />
             )}
 
-            {route === 'activity' && <ActivityView activeContext={activeContext} />}
+            {route === 'activity' && (
+              <ActivityView activeContext={activeContext} density={preferences.density} />
+            )}
             {route === 'diagnostics' && <DiagnosticsView />}
             {route === 'settings' && (
               <SettingsView

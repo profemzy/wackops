@@ -4,14 +4,16 @@ import { getApi } from '@/api/client';
 import { DataTable, type ColumnDef } from '@/components/DataTable';
 import { HealthBadge } from '@/components/StatusBadge';
 import type { ActivityEntry, ContextInfo } from '@/types/ipc';
+import { formatUtcTimestamp } from '@/types/ipc';
 
 interface ActivityViewProps {
   activeContext: ContextInfo | null;
+  density?: 'comfortable' | 'compact';
 }
 
-export function ActivityView({ activeContext }: ActivityViewProps) {
+export function ActivityView({ activeContext, density = 'comfortable' }: ActivityViewProps) {
   const [entries, setEntries] = useState<ActivityEntry[]>([]);
-  const [onlyCurrent, setOnlyCurrent] = useState(false);
+  const [onlyCurrent, setOnlyCurrent] = useState(true);
   const [selectedId, setSelectedId] = useState<string | null>(null);
 
   const load = async () => {
@@ -37,25 +39,46 @@ export function ActivityView({ activeContext }: ActivityViewProps) {
   const columns: ColumnDef<ActivityEntry>[] = [
     {
       id: 'timestamp',
-      header: 'Timestamp',
+      header: 'Timestamp (UTC)',
       sortable: true,
+      width: '152px',
       sortValue: (e) => e.timestamp,
-      render: (e) => <span className="tabular">{new Date(e.timestamp).toLocaleString()}</span>,
+      render: (e) => (
+        <span className="tabular cell-secondary" title={e.timestamp}>
+          {formatUtcTimestamp(e.timestamp)}
+        </span>
+      ),
     },
     {
       id: 'context',
       header: 'Context',
       sortable: true,
+      width: '148px',
       sortValue: (e) => e.contextId,
-      render: (e) => <span className="mono">{e.contextId}</span>,
+      render: (e) => {
+        const isDemo = e.contextId.toLowerCase().startsWith('demo');
+        return (
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, maxWidth: '100%' }}>
+            <span className="mono" style={{ overflow: 'hidden', textOverflow: 'ellipsis' }} title={e.contextId}>
+              {e.contextId}
+            </span>
+            {isDemo && (
+              <span className="status-pill warning" style={{ fontSize: '0.66rem', padding: '0 5px', flexShrink: 0 }}>
+                DEMO
+              </span>
+            )}
+          </span>
+        );
+      },
     },
     {
       id: 'target',
       header: 'Resource',
       sortable: true,
+      width: '190px',
       sortValue: (e) => `${e.kind}/${e.name}`,
       render: (e) => (
-        <span className="mono">
+        <span className="mono" title={`${e.kind}/${e.name}${e.namespace ? ` (${e.namespace})` : ''}`}>
           {e.kind}/{e.name} {e.namespace ? `(${e.namespace})` : ''}
         </span>
       ),
@@ -64,6 +87,7 @@ export function ActivityView({ activeContext }: ActivityViewProps) {
       id: 'action',
       header: 'Action',
       sortable: true,
+      width: '96px',
       sortValue: (e) => e.action,
       render: (e) => <strong>{e.action}</strong>,
     },
@@ -71,6 +95,7 @@ export function ActivityView({ activeContext }: ActivityViewProps) {
       id: 'outcome',
       header: 'Outcome',
       sortable: true,
+      width: '126px',
       sortValue: (e) => e.outcome,
       render: (e) => (
         <HealthBadge
@@ -92,8 +117,9 @@ export function ActivityView({ activeContext }: ActivityViewProps) {
     {
       id: 'correlation',
       header: 'Ref',
+      width: '84px',
       render: (e) => (
-        <span className="mono" style={{ fontSize: '0.74rem', color: 'var(--isakoso-ink-muted)' }} title={e.correlationId}>
+        <span className="mono cell-secondary" style={{ fontSize: '0.74rem' }} title={e.correlationId}>
           {e.correlationId ? e.correlationId.slice(0, 8) : '-'}
         </span>
       ),
@@ -132,10 +158,15 @@ export function ActivityView({ activeContext }: ActivityViewProps) {
         getRowId={(e) => e.id}
         selectedRowId={selectedId}
         onSelectRow={(e) => setSelectedId(e.id)}
+        rowHeight={density === 'compact' ? 34 : 40}
+        tableLayout="fixed"
         emptyContent={
           <div className="empty-state">
-            <h2>No recorded activity yet</h2>
-            <p>Every attempted mutation (blocked, denied, failed, or succeeded) is logged here with secrets redacted.</p>
+            <h2>No recorded activity{onlyCurrent && activeContext ? ` in ${activeContext.name}` : ' yet'}</h2>
+            <p>
+              Every attempted mutation (blocked, denied, failed, or succeeded) is logged here with secrets redacted.
+              {onlyCurrent ? ' Uncheck "Current context only" to inspect activity from other contexts.' : ''}
+            </p>
           </div>
         }
       />

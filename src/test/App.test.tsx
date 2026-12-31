@@ -1,5 +1,5 @@
 import { describe, expect, it, afterEach } from 'vitest';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { App } from '@/App';
 import { resetApiClient, setApiClientForTesting, type IsakosoApi } from '@/api/client';
 import type {
@@ -12,6 +12,7 @@ import type {
   UserPreferences,
   WriteModeState,
 } from '@/types/ipc';
+import { formatRelativeTime, formatUtcTimestamp } from '@/types/ipc';
 
 function buildMockApi(options?: { offline?: boolean }): IsakosoApi {
   const offline = Boolean(options?.offline);
@@ -459,7 +460,8 @@ describe('Ìṣàkóso UI truthfulness and safety invariants', () => {
       expect(screen.getAllByText(/Test Cluster A/).length).toBeGreaterThan(0);
     });
 
-    fireEvent.click(screen.getByRole('button', { name: /^Pods$/i }));
+    const nav = within(screen.getByRole('navigation', { name: 'Primary' }));
+    fireEvent.click(nav.getByRole('button', { name: /^Pods\b/i }));
     await waitFor(() => {
       expect(screen.getByText('checkout-api-0')).toBeInTheDocument();
     });
@@ -477,7 +479,7 @@ describe('Ìṣàkóso UI truthfulness and safety invariants', () => {
     fireEvent.click(screen.getByRole('button', { name: /Read-Only/i }));
     fireEvent.click(screen.getByRole('button', { name: /^Enable Write Mode$/i }));
     await waitFor(() => {
-      expect(screen.getByRole('button', { name: /^Write Mode$/i })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /^Write Mode/i })).toBeInTheDocument();
     });
 
     const checkbox = screen.getByRole('checkbox', { name: /Confirm running/i });
@@ -559,19 +561,20 @@ describe('Ìṣàkóso UI truthfulness and safety invariants', () => {
       expect(screen.getAllByText(/Test Cluster A/).length).toBeGreaterThan(0);
     });
 
-    fireEvent.click(screen.getByRole('button', { name: /^Pods$/i }));
+    const nav = within(screen.getByRole('navigation', { name: 'Primary' }));
+    fireEvent.click(nav.getByRole('button', { name: /^Pods\b/i }));
     await waitFor(() => {
       expect(screen.getByText('sync-job-done-0')).toBeInTheDocument();
     });
     expect(screen.getByRole('table', { name: 'Pods in All namespaces' })).toBeInTheDocument();
 
     // Filter to Running -> Succeeded job pod must be excluded
-    fireEvent.click(screen.getByRole('button', { name: /^Running$/i }));
+    fireEvent.click(screen.getByRole('button', { name: /^Running\b/i }));
     expect(screen.queryByText('sync-job-done-0')).not.toBeInTheDocument();
     expect(screen.getByText('checkout-api-0')).toBeInTheDocument();
 
     // Navigate to Workloads -> accessible table name MUST update to Deployments
-    fireEvent.click(screen.getByRole('button', { name: /^Workloads$/i }));
+    fireEvent.click(screen.getByRole('button', { name: /^Workloads\b/i }));
     await waitFor(() => {
       expect(screen.getByText('litellm')).toBeInTheDocument();
     });
@@ -741,30 +744,33 @@ describe('Ìṣàkóso UI truthfulness and safety invariants', () => {
     fireEvent.keyDown(window, { key: 'b', ctrlKey: true });
     expect(screen.getByRole('button', { name: /Fold sidebar/i })).toBeInTheDocument();
 
-    // Open Pods and use hover quick-action to jump straight to Logs tab
-    fireEvent.click(screen.getByRole('button', { name: /^Pods$/i }));
+    // Open Pods and verify NAME cell is clean (P0-1) with quick-actions in trailing ACTIONS column
+    const nav = within(screen.getByRole('navigation', { name: 'Primary' }));
+    fireEvent.click(nav.getByRole('button', { name: /^Pods\b/i }));
     await waitFor(() => {
       expect(screen.getByRole('button', { name: /Open logs for checkout-api-0/i })).toBeInTheDocument();
     });
+    const nameCell = screen.getByText('checkout-api-0').closest('td');
+    expect(nameCell?.textContent).toBe('checkout-api-0');
+    expect(nameCell?.querySelectorAll('button').length).toBe(0);
+
+    // Quick-action jumps straight to Logs tab and switches table to compact split-pane (no ACTIONS column)
     fireEvent.click(screen.getByRole('button', { name: /Open logs for checkout-api-0/i }));
 
     await waitFor(() => {
       expect(screen.getByText(/database timeout connecting to pg/i)).toBeInTheDocument();
     });
+    expect(screen.queryByRole('button', { name: /Open YAML for checkout-api-0/i })).not.toBeInTheDocument();
 
     // Filter logs to Errors only and verify original line number (seq = 2) is preserved
-    fireEvent.click(screen.getByRole('button', { name: /^Errors$/i }));
+    fireEvent.click(screen.getByRole('button', { name: /^Errors\b/i }));
     expect(screen.getByText(/database timeout connecting to pg/i)).toBeInTheDocument();
     expect(screen.queryByText(/server started on :8080/i)).not.toBeInTheDocument();
     expect(document.querySelector('.log-lineno')?.textContent).toBe('2');
 
-    // Keyboard Enter on row quick-action button opens YAML tab instead of being intercepted by row Enter
-    const yamlQuickBtn = screen.getByRole('button', { name: /Open YAML for checkout-api-0/i });
-    fireEvent.keyDown(yamlQuickBtn, { key: 'Enter' });
-    fireEvent.click(yamlQuickBtn);
-    await waitFor(() => {
-      expect(screen.getByLabelText(/Search YAML manifest/i)).toBeInTheDocument();
-    });
+    // Switch to Actions tab, then step to next Pod -> MUST reset to Overview (P0-2)
+    fireEvent.click(screen.getByRole('tab', { name: /^Actions$/i }));
+    expect(screen.getByRole('tab', { name: /^Actions$/i })).toHaveAttribute('aria-selected', 'true');
 
     // Resize inspector wider via splitter keyboard navigation
     const splitter = screen.getByRole('separator', { name: /Resize inspector width/i });
@@ -784,10 +790,11 @@ describe('Ìṣàkóso UI truthfulness and safety invariants', () => {
     expect(screen.queryByText('Focus Mode')).not.toBeInTheDocument();
     expect(screen.getByRole('complementary', { name: /Resource inspector/i })).toBeInTheDocument();
 
-    // Step to next Pod right from the inspector header
+    // Step to next Pod right from the inspector header -> resets tab back to Overview
     fireEvent.click(screen.getByRole('button', { name: /Next resource/i }));
     await waitFor(() => {
       expect(screen.getByRole('heading', { name: 'prom-0' })).toBeInTheDocument();
+      expect(screen.getByRole('tab', { name: /^Overview$/i })).toHaveAttribute('aria-selected', 'true');
     });
   });
 
@@ -869,5 +876,190 @@ describe('Ìṣàkóso UI truthfulness and safety invariants', () => {
       expect(screen.getByRole('complementary', { name: /Resource inspector/i })).toBeInTheDocument();
       expect(screen.getByRole('heading', { name: 'checkout-api-0' })).toBeInTheDocument();
     });
+  });
+
+  it('dismisses Keyboard shortcuts dialog on Escape, keeps Projects empty by default, and groups Incident Lens hygiene rules', async () => {
+    const base = buildMockApi({ offline: false });
+    base.getIncidents = async (id, g, scope) => ({
+      contextId: id,
+      generation: g,
+      scope,
+      state: 'live',
+      data: [
+        {
+          id: 'hygiene:uid-pod-payments:no-mem-limit:api',
+          category: 'hygiene',
+          severity: 'info',
+          title: 'Container api has no memory limit',
+          summary: 'Container api has no memory limit.',
+          target: {
+            contextId: 'test-ctx-a',
+            apiVersion: 'v1',
+            kind: 'Pod',
+            plural: 'pods',
+            namespace: 'payments',
+            name: 'checkout-api-0',
+            uid: 'uid-pod-payments',
+            resourceVersion: '10',
+          },
+          evidence: [],
+          guidance: 'Set resources.limits.memory to prevent noisy-neighbor OOM.',
+          isHeuristicAdvice: true,
+          firstSeen: null,
+          lastSeen: null,
+          occurrenceCount: 1,
+        },
+        {
+          id: 'hygiene:uid-pod-mon:no-mem-limit:prometheus',
+          category: 'hygiene',
+          severity: 'info',
+          title: 'Container prometheus has no memory limit',
+          summary: 'Container prometheus has no memory limit.',
+          target: {
+            contextId: 'test-ctx-a',
+            apiVersion: 'v1',
+            kind: 'Pod',
+            plural: 'pods',
+            namespace: 'monitoring',
+            name: 'prom-0',
+            uid: 'uid-pod-mon',
+            resourceVersion: '11',
+          },
+          evidence: [],
+          guidance: 'Set resources.limits.memory to prevent noisy-neighbor OOM.',
+          isHeuristicAdvice: true,
+          firstSeen: null,
+          lastSeen: null,
+          occurrenceCount: 1,
+        },
+        {
+          id: 'hygiene:uid-pod-payments:mutable-tag:proxy',
+          category: 'hygiene',
+          severity: 'info',
+          title: 'Mutable image tag on proxy',
+          summary: 'Container proxy uses :latest tag.',
+          target: {
+            contextId: 'test-ctx-a',
+            apiVersion: 'v1',
+            kind: 'Pod',
+            plural: 'pods',
+            namespace: 'payments',
+            name: 'checkout-api-0',
+            uid: 'uid-pod-payments',
+            resourceVersion: '10',
+          },
+          evidence: [],
+          guidance: 'Pin immutable image versions or digests.',
+          isHeuristicAdvice: true,
+          firstSeen: null,
+          lastSeen: null,
+          occurrenceCount: 1,
+        },
+      ],
+      lastSuccessAt: new Date().toISOString(),
+      error: null,
+      durationMs: 2,
+    });
+    const origList = base.listResources;
+    base.listResources = async (id, g, plural, av, scope) => {
+      if (plural === 'serviceaccounts') {
+        return {
+          contextId: id,
+          generation: g,
+          scope,
+          state: 'live',
+          data: [
+            {
+              resourceRef: {
+                contextId: id,
+                apiVersion: 'v1',
+                kind: 'ServiceAccount',
+                plural: 'serviceaccounts',
+                namespace: 'payments',
+                name: 'builder-sa',
+                uid: 'uid-sa-1',
+                resourceVersion: '1',
+              },
+              statusLabel: 'Configured',
+              health: 'info',
+              createdAt: new Date().toISOString(),
+              ageSeconds: 900,
+              labels: {},
+              annotations: {},
+              ownerRefs: [],
+              summaryFields: { Secrets: '2', 'Image Pull Secrets': '3' },
+              replicasDesired: null,
+              replicasReady: null,
+              replicasAvailable: null,
+              replicasUpdated: null,
+              restarts: null,
+              nodeName: null,
+              podIp: null,
+              containers: [],
+              selector: {},
+              configRefs: [],
+              ingressBackends: [],
+            },
+          ],
+          lastSuccessAt: new Date().toISOString(),
+          error: null,
+          durationMs: 2,
+        };
+      }
+      return origList(id, g, plural, av, scope);
+    };
+
+    setApiClientForTesting(base);
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getAllByText(/Test Cluster A/).length).toBeGreaterThan(0);
+    });
+
+    // P0-4: '?' opens shortcuts dialog and Escape closes it
+    fireEvent.keyDown(window, { key: '?' });
+    expect(screen.getByRole('heading', { name: /Keyboard shortcuts/i })).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    await waitFor(() => {
+      expect(screen.queryByRole('heading', { name: /Keyboard shortcuts/i })).not.toBeInTheDocument();
+    });
+
+    // P1-6: Projects form has no hardcoded "payments, monitoring" prefill
+    fireEvent.click(screen.getByRole('button', { name: /^Projects$/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/Namespaces \(0 selected\)/i)).toBeInTheDocument();
+    });
+    expect(screen.queryByDisplayValue(/payments, monitoring/i)).not.toBeInTheDocument();
+
+    // P1-8: Incident Lens groups real backend hygiene titles (missing memory limit + mutable tag)
+    fireEvent.click(screen.getByRole('button', { name: /^Incident Lens$/i }));
+    await waitFor(() => {
+      expect(screen.getByText('Container missing memory limit')).toBeInTheDocument();
+      expect(screen.getByText('2 findings')).toBeInTheDocument();
+      expect(screen.getByText('Mutable container image tag')).toBeInTheDocument();
+      expect(screen.getByText('1 finding')).toBeInTheDocument();
+    });
+    expect(
+      screen.getByRole('button', { name: /Inspect Pod checkout-api-0\/api/i }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: /Inspect Pod prom-0\/prometheus/i }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: /Inspect Pod checkout-api-0\/proxy/i }),
+    ).toBeInTheDocument();
+
+    // Verify ServiceAccount Image Pull Secrets column reads 'Image Pull Secrets' accurately
+    fireEvent.click(screen.getByRole('button', { name: /^Access \/ RBAC$/i }));
+    await waitFor(() => {
+      expect(screen.getByText('builder-sa')).toBeInTheDocument();
+    });
+    const saRow = screen.getByText('builder-sa').closest('tr');
+    expect(saRow?.textContent).toContain('2');
+    expect(saRow?.textContent).toContain('3');
+
+    // Time formatting helpers
+    expect(formatUtcTimestamp('2026-12-31T08:05:09Z')).toBe('2026-12-31 08:05:09 UTC');
+    expect(formatRelativeTime(null)).toBe('-');
   });
 });

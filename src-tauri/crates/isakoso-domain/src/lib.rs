@@ -213,6 +213,17 @@ pub struct ContextInfo {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct PrinterColumnSpec {
+    pub name: String,
+    pub json_path: String,
+    #[serde(default)]
+    pub col_type: String,
+    #[serde(default)]
+    pub priority: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ApiResourceDescriptor {
     pub group: String,
     pub version: String,
@@ -223,6 +234,8 @@ pub struct ApiResourceDescriptor {
     pub verbs: Vec<String>,
     pub is_crd: bool,
     pub category: String,
+    #[serde(default)]
+    pub printer_columns: Vec<PrinterColumnSpec>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -269,6 +282,14 @@ pub struct ContainerSummary {
     pub is_init: bool,
     pub has_memory_limit: bool,
     pub has_cpu_request: bool,
+    #[serde(default)]
+    pub cpu_request: Option<String>,
+    #[serde(default)]
+    pub cpu_limit: Option<String>,
+    #[serde(default)]
+    pub memory_request: Option<String>,
+    #[serde(default)]
+    pub memory_limit: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -726,6 +747,14 @@ impl Default for UserPreferences {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct HygieneRuleSummary {
+    pub rule_key: String,
+    pub title: String,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct HomeOverview {
     pub context_id: ContextId,
     pub context_name: String,
@@ -750,10 +779,20 @@ pub struct HomeOverview {
     pub workloads_state: RequestState,
     pub workloads_total: Option<usize>,
     pub workloads_degraded: Option<usize>,
+    #[serde(default)]
+    pub primary_workloads_total: Option<usize>,
+    #[serde(default)]
+    pub statefulsets_total: Option<usize>,
+    #[serde(default)]
+    pub daemonsets_total: Option<usize>,
+    #[serde(default)]
+    pub cronjobs_total: Option<usize>,
     pub warning_events: Vec<EventSummary>,
     pub recent_activity: Vec<ActivityEntry>,
     #[serde(default)]
     pub top_incidents: Vec<IncidentFinding>,
+    #[serde(default)]
+    pub top_hygiene_rules: Vec<HygieneRuleSummary>,
     pub incident_count: Option<usize>,
     pub hygiene_count: Option<usize>,
 }

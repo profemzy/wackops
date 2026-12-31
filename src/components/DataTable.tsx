@@ -6,7 +6,7 @@ export interface ColumnDef<T> {
   id: string;
   header: string;
   sortable?: boolean;
-  type?: 'text' | 'number';
+  type?: 'text' | 'number' | 'actions';
   width?: string;
   sortValue?: (row: T) => string | number;
   render: (row: T) => ReactNode;
@@ -21,6 +21,7 @@ interface DataTableProps<T> {
   onSelectRow: (row: T) => void;
   onSortedRowsChange?: (sortedRows: T[]) => void;
   rowHeight?: number;
+  tableLayout?: 'auto' | 'fixed';
   emptyContent?: ReactNode;
 }
 
@@ -35,6 +36,7 @@ export function DataTable<T>({
   onSelectRow,
   onSortedRowsChange,
   rowHeight = 40,
+  tableLayout = 'auto',
   emptyContent,
 }: DataTableProps<T>) {
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -145,17 +147,23 @@ export function DataTable<T>({
         aria-label={caption}
         tabIndex={0}
       >
-        <table className="data-table" aria-label={caption}>
+        <table className={`data-table${tableLayout === 'fixed' ? ' fixed-layout' : ''}`} aria-label={caption}>
           <caption className="visually-hidden">{caption}</caption>
           <thead>
             <tr>
               {columns.map((col) => {
                 const isSorted = sortCol === col.id;
+                const cellClass =
+                  col.type === 'number'
+                    ? 'col-num'
+                    : col.type === 'actions'
+                      ? 'col-actions'
+                      : undefined;
                 return (
                   <th
                     key={col.id}
                     scope="col"
-                    className={col.type === 'number' ? 'col-num' : undefined}
+                    className={cellClass}
                     style={col.width ? { width: col.width } : undefined}
                     aria-sort={isSorted ? sortDir : undefined}
                   >
@@ -163,15 +171,16 @@ export function DataTable<T>({
                       <button
                         type="button"
                         className="sort-btn"
+                        data-sorted={isSorted ? 'true' : undefined}
                         aria-description="Sortable"
                         onClick={() => handleSort(col)}
                       >
                         <span>{col.header}</span>
                         {isSorted ? (
                           sortDir === 'ascending' ? (
-                            <ArrowUp size={13} aria-hidden="true" />
+                            <ArrowUp size={13} aria-hidden="true" className="sort-icon-active" />
                           ) : (
-                            <ArrowDown size={13} aria-hidden="true" />
+                            <ArrowDown size={13} aria-hidden="true" className="sort-icon-active" />
                           )
                         ) : (
                           <ArrowUpDown size={12} aria-hidden="true" className="sort-icon-idle" />
@@ -205,15 +214,24 @@ export function DataTable<T>({
                   }}
                   className={`data-row${isSelected ? ' selected' : ''}`}
                   data-selected={isSelected ? 'true' : undefined}
+                  style={{ height: `${rowHeight}px` }}
                   tabIndex={0}
                   onClick={() => onSelectRow(row)}
                   onKeyDown={(e) => handleRowKeyDown(e, rowIndex)}
                 >
-                  {columns.map((col) => (
-                    <td key={col.id} className={col.type === 'number' ? 'col-num' : undefined}>
-                      {col.render(row)}
-                    </td>
-                  ))}
+                  {columns.map((col) => {
+                    const cellClass =
+                      col.type === 'number'
+                        ? 'col-num'
+                        : col.type === 'actions'
+                          ? 'col-actions'
+                          : undefined;
+                    return (
+                      <td key={col.id} className={cellClass}>
+                        {col.render(row)}
+                      </td>
+                    );
+                  })}
                 </tr>
               );
             })}

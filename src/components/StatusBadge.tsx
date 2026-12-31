@@ -9,12 +9,13 @@ import {
   OctagonAlert,
   RefreshCw,
   ShieldBan,
+  Sparkles,
   WifiOff,
 } from 'lucide-react';
 import type { HealthStatus, RequestState } from '@/types/ipc';
 
 interface HealthBadgeProps {
-  health: HealthStatus;
+  health: HealthStatus | 'hygiene';
   label: string;
 }
 
@@ -26,9 +27,11 @@ export function HealthBadge({ health, label }: HealthBadgeProps) {
         ? AlertTriangle
         : health === 'danger'
           ? OctagonAlert
-          : health === 'info'
-            ? Info
-            : CircleDot;
+          : health === 'hygiene'
+            ? Sparkles
+            : health === 'info'
+              ? Info
+              : CircleDot;
 
   return (
     <span className={`status-pill ${health}`}>

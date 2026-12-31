@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Save, Sparkles, WifiOff } from 'lucide-react';
+import { Check, Save, Sparkles, WifiOff } from 'lucide-react';
 import type { ContextInfo, UserPreferences } from '@/types/ipc';
 
 interface SettingsViewProps {
@@ -38,6 +38,7 @@ export function SettingsView({
   }, [preferences, dirty]);
 
   const handleSave = async () => {
+    if (!dirty) return;
     setSaving(true);
     try {
       const updated: UserPreferences = {
@@ -63,14 +64,33 @@ export function SettingsView({
             Appearance, accessibility, Write Mode safety timeout, and kubeconfig discovery paths.
           </p>
         </div>
-        <button type="button" className="btn btn-primary" disabled={saving} onClick={() => void handleSave()}>
-          <Save size={14} aria-hidden="true" />
-          {saving ? 'Saving...' : 'Save preferences'}
+        <button
+          type="button"
+          className={dirty ? 'btn btn-action' : 'btn'}
+          disabled={saving || !dirty}
+          onClick={() => void handleSave()}
+        >
+          {dirty ? (
+            <>
+              <Save size={14} aria-hidden="true" />
+              {saving ? 'Saving...' : 'Save preferences'}
+            </>
+          ) : (
+            <>
+              <Check size={14} aria-hidden="true" />
+              Saved
+            </>
+          )}
         </button>
       </div>
 
       <section className="card" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-        <h2 style={{ margin: 0, fontSize: '0.96rem' }}>Appearance &amp; Accessibility</h2>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: 8, flexWrap: 'wrap' }}>
+          <h2 style={{ margin: 0, fontSize: '0.96rem' }}>Appearance &amp; Accessibility</h2>
+          <span style={{ fontSize: '0.75rem', color: 'var(--isakoso-ink-muted)' }}>
+            Theme saves immediately · Density, zoom, and reduced motion apply on Save
+          </span>
+        </div>
         <div className="toolbar-row">
           <label style={{ fontSize: '0.84rem' }}>
             Theme

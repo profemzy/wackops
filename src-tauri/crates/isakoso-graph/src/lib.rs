@@ -290,7 +290,8 @@ fn infer_plural_for_kind(kind: &str) -> String {
 }
 
 /// Analyze real runtime incidents separately from hygiene advice.
-/// Deduplicates by (resource UID, reason key) and cites exact evidence.
+/// Deduplicates by (resource UID, reason key), suppresses superseded failed CronJob pods
+/// when a newer Job from the same CronJob has already succeeded, and cites exact evidence.
 pub fn analyze_incidents(
     resources: &[ResourceSummary],
     events: &[EventSummary],
@@ -298,14 +299,142 @@ pub fn analyze_incidents(
     let mut findings: Vec<IncidentFinding> = Vec::new();
     let mut dedup: HashSet<String> = HashSet::new();
 
+    // Build CronJob -> latest succeeded Job timestamp map and Job -> (CronJob, created_at, completed) lookup
+    // so historical Terminated/Error pods retained by ttlSecondsAfterFinished are suppressed once
+    // a newer scheduled run (or retry of the same Job) succeeds.
+    type JobCronOwner<'a> = (&'a str, Option<chrono::DateTime<chrono::Utc>>, bool);
+    type JobCronUidOwner<'a> = (&'a str, &'a str, Option<chrono::DateTime<chrono::Utc>>, bool);
+    let mut job_to_cronjob_by_uid: HashMap<&str, JobCronUidOwner<'_>> = HashMap::new();
+    let mut job_to_cronjob_by_name: HashMap<(&str, &str), JobCronOwner<'_>> = HashMap::new();
+    let mut cronjob_latest_success: HashMap<(&str, &str), chrono::DateTime<chrono::Utc>> = HashMap::new();
+
+    for r in resources {
+        if r.resource_ref.kind != "Job" {
+            continue;
+        }
+        let ns = r.resource_ref.namespace.as_deref().unwrap_or("");
+        if let Some(cj_owner) = r.owner_refs.iter().find(|o| o.kind == "CronJob") {
+            let cj_name = cj_owner.name.as_str();
+            let job_complete = r.status_label == "Complete";
+            job_to_cronjob_by_uid.insert(
+                r.resource_ref.uid.as_str(),
+                (ns, cj_name, r.created_at, job_complete),
+            );
+            job_to_cronjob_by_name.insert(
+                (ns, r.resource_ref.name.as_str()),
+                (cj_name, r.created_at, job_complete),
+            );
+            if job_complete
+                && let Some(ts) = r.created_at
+            {
+                cronjob_latest_success
+                    .entry((ns, cj_name))
+                    .and_modify(|prev| {
+                        if ts > *prev {
+                            *prev = ts;
+                        }
+                    })
+                    .or_insert(ts);
+            }
+        }
+    }
+
+    // Fallback: also infer newer succeeded CronJob runs from Succeeded Pods owned by sibling Jobs
+    // of the same CronJob when Job status wasn't updated yet or only Pods + Jobs are present.
+    for r in resources {
+        if r.resource_ref.kind != "Pod" || r.status_label != "Succeeded" {
+            continue;
+        }
+        let ns = r.resource_ref.namespace.as_deref().unwrap_or("");
+        if let Some(job_owner) = r.owner_refs.iter().find(|o| o.kind == "Job")
+            && let Some((cj_name, job_created, _)) = job_to_cronjob_by_uid
+                .get(job_owner.uid.as_str())
+                .map(|(_, cj, ts, ok)| (*cj, *ts, *ok))
+                .or_else(|| {
+                    job_to_cronjob_by_name
+                        .get(&(ns, job_owner.name.as_str()))
+                        .copied()
+                })
+            && let Some(ts) = job_created.or(r.created_at)
+        {
+            cronjob_latest_success
+                .entry((ns, cj_name))
+                .and_modify(|prev| {
+                    if ts > *prev {
+                        *prev = ts;
+                    }
+                })
+                .or_insert(ts);
+        }
+    }
+
+    let is_superseded_cronjob_job = |ns: &str, job_name: &str| -> bool {
+        let Some((cj_name, job_created, job_complete)) =
+            job_to_cronjob_by_name.get(&(ns, job_name)).copied()
+        else {
+            return false;
+        };
+        if job_complete {
+            return true;
+        }
+        let Some(&latest_ok) = cronjob_latest_success.get(&(ns, cj_name)) else {
+            return false;
+        };
+        job_created.is_some_and(|failed_ts| latest_ok > failed_ts)
+    };
+
+    let is_superseded_cronjob_pod = |pod: &ResourceSummary| -> bool {
+        let ns = pod.resource_ref.namespace.as_deref().unwrap_or("");
+        let Some(job_owner) = pod.owner_refs.iter().find(|o| o.kind == "Job") else {
+            return false;
+        };
+        let Some((cj_name, job_created, job_complete)) = job_to_cronjob_by_uid
+            .get(job_owner.uid.as_str())
+            .map(|(_, cj, ts, ok)| (*cj, *ts, *ok))
+            .or_else(|| {
+                job_to_cronjob_by_name
+                    .get(&(ns, job_owner.name.as_str()))
+                    .copied()
+            })
+        else {
+            return false;
+        };
+        if job_complete {
+            return true;
+        }
+        let Some(&latest_ok) = cronjob_latest_success.get(&(ns, cj_name)) else {
+            return false;
+        };
+        let Some(failed_ts) = job_created.or(pod.created_at) else {
+            return false;
+        };
+        latest_ok > failed_ts
+    };
+
+    let mut superseded_cronjob_pods: HashSet<(&str, &str)> = HashSet::new();
+    for r in resources {
+        if r.resource_ref.kind == "Pod" && is_superseded_cronjob_pod(r) {
+            let ns = r.resource_ref.namespace.as_deref().unwrap_or("");
+            superseded_cronjob_pods.insert((ns, r.resource_ref.name.as_str()));
+        }
+    }
+
     for r in resources {
         let kind = r.resource_ref.kind.as_str();
         let uid = r.resource_ref.uid.as_str();
 
         // Runtime Pod incidents
         if kind == "Pod" {
+            let superseded_cronjob = is_superseded_cronjob_pod(r);
             for c in &r.containers {
                 if let Some(reason) = c.reason.as_deref() {
+                    // Suppress historical Terminated/Error pods belonging to an older CronJob run
+                    // once a newer Job from the same CronJob has succeeded.
+                    let is_terminated_error =
+                        c.state == "Terminated" && matches!(reason, "Error" | "OOMKilled");
+                    if superseded_cronjob && is_terminated_error {
+                        continue;
+                    }
                     let sev = match reason {
                         "CrashLoopBackOff" | "OOMKilled" | "ImagePullBackOff" | "ErrImagePull" => {
                             Some(FindingSeverity::Critical)
@@ -500,6 +629,14 @@ pub fn analyze_incidents(
     }
 
     for ev in events.iter().filter(|e| e.event_type == "Warning") {
+        let ev_ns = ev.involved_namespace.as_deref().unwrap_or("");
+        if (ev.involved_kind == "Pod"
+            && superseded_cronjob_pods.contains(&(ev_ns, ev.involved_name.as_str())))
+            || (ev.involved_kind == "Job"
+                && is_superseded_cronjob_job(ev_ns, ev.involved_name.as_str()))
+        {
+            continue;
+        }
         let key = format!(
             "event:{}:{}:{}:{}",
             ev.involved_kind,
@@ -653,6 +790,10 @@ mod tests {
             is_init: false,
             has_memory_limit: false,
             has_cpu_request: true,
+            cpu_request: Some("100m".into()),
+            cpu_limit: None,
+            memory_request: Some("128Mi".into()),
+            memory_limit: None,
         });
         let findings = analyze_incidents(&[pod], &[]);
         let incidents: Vec<_> = findings
@@ -667,6 +808,201 @@ mod tests {
         assert_eq!(incidents[0].severity, FindingSeverity::Critical);
         assert_eq!(hygiene.len(), 2);
         assert!(hygiene.iter().all(|h| h.severity == FindingSeverity::Info));
+    }
+
+    #[test]
+    fn suppresses_superseded_failed_cronjob_pod_when_newer_run_succeeded() {
+        let now = chrono::Utc::now();
+        let mut old_job = make_resource("Job", Some("monitoring"), "gitops-29977882", "uid-job-old");
+        old_job.status_label = "Failed".into();
+        old_job.health = HealthStatus::Danger;
+        old_job.created_at = Some(now - chrono::Duration::hours(17));
+        old_job.owner_refs.push(OwnerRefSummary {
+            api_version: "batch/v1".into(),
+            kind: "CronJob".into(),
+            name: "gitops-health".into(),
+            uid: "uid-cj-1".into(),
+        });
+
+        let mut new_job = make_resource("Job", Some("monitoring"), "gitops-29978900", "uid-job-new");
+        new_job.status_label = "Complete".into();
+        new_job.health = HealthStatus::Healthy;
+        new_job.created_at = Some(now - chrono::Duration::hours(1));
+        new_job.owner_refs.push(OwnerRefSummary {
+            api_version: "batch/v1".into(),
+            kind: "CronJob".into(),
+            name: "gitops-health".into(),
+            uid: "uid-cj-1".into(),
+        });
+
+        let mut old_pod = make_resource(
+            "Pod",
+            Some("monitoring"),
+            "gitops-29977882-pzcwh",
+            "uid-pod-old",
+        );
+        old_pod.status_label = "Error".into();
+        old_pod.health = HealthStatus::Danger;
+        old_pod.created_at = Some(now - chrono::Duration::hours(17));
+        old_pod.owner_refs.push(OwnerRefSummary {
+            api_version: "batch/v1".into(),
+            kind: "Job".into(),
+            name: "gitops-29977882".into(),
+            uid: "uid-job-old".into(),
+        });
+        old_pod.containers.push(ContainerSummary {
+            name: "gitops".into(),
+            image: "ghcr.io/example/gitops:1.0.0".into(),
+            ready: false,
+            state: "Terminated".into(),
+            reason: Some("Error".into()),
+            restarts: 0,
+            is_init: false,
+            has_memory_limit: true,
+            has_cpu_request: true,
+            cpu_request: Some("50m".into()),
+            cpu_limit: None,
+            memory_request: Some("64Mi".into()),
+            memory_limit: Some("128Mi".into()),
+        });
+
+        let findings = analyze_incidents(&[old_job, new_job, old_pod], &[]);
+        let active: Vec<_> = findings
+            .iter()
+            .filter(|f| f.category == FindingCategory::Incident)
+            .collect();
+        assert!(
+            active.is_empty(),
+            "Superseded failed CronJob pod should not surface as active incident, got {active:?}"
+        );
+    }
+
+    #[test]
+    fn keeps_active_incident_when_latest_cronjob_run_failed() {
+        let now = chrono::Utc::now();
+        let mut prev_job = make_resource("Job", Some("monitoring"), "gitops-100", "uid-job-prev");
+        prev_job.status_label = "Complete".into();
+        prev_job.health = HealthStatus::Healthy;
+        prev_job.created_at = Some(now - chrono::Duration::hours(5));
+        prev_job.owner_refs.push(OwnerRefSummary {
+            api_version: "batch/v1".into(),
+            kind: "CronJob".into(),
+            name: "gitops-health".into(),
+            uid: "uid-cj-1".into(),
+        });
+
+        let mut latest_job = make_resource("Job", Some("monitoring"), "gitops-200", "uid-job-latest");
+        latest_job.status_label = "Failed".into();
+        latest_job.health = HealthStatus::Danger;
+        latest_job.created_at = Some(now - chrono::Duration::minutes(10));
+        latest_job.owner_refs.push(OwnerRefSummary {
+            api_version: "batch/v1".into(),
+            kind: "CronJob".into(),
+            name: "gitops-health".into(),
+            uid: "uid-cj-1".into(),
+        });
+
+        let mut latest_pod = make_resource("Pod", Some("monitoring"), "gitops-200-abc", "uid-pod-latest");
+        latest_pod.status_label = "Error".into();
+        latest_pod.health = HealthStatus::Danger;
+        latest_pod.created_at = Some(now - chrono::Duration::minutes(10));
+        latest_pod.owner_refs.push(OwnerRefSummary {
+            api_version: "batch/v1".into(),
+            kind: "Job".into(),
+            name: "gitops-200".into(),
+            uid: "uid-job-latest".into(),
+        });
+        latest_pod.containers.push(ContainerSummary {
+            name: "gitops".into(),
+            image: "ghcr.io/example/gitops:1.0.0".into(),
+            ready: false,
+            state: "Terminated".into(),
+            reason: Some("Error".into()),
+            restarts: 0,
+            is_init: false,
+            has_memory_limit: true,
+            has_cpu_request: true,
+            cpu_request: Some("50m".into()),
+            cpu_limit: None,
+            memory_request: Some("64Mi".into()),
+            memory_limit: Some("128Mi".into()),
+        });
+
+        let findings = analyze_incidents(&[prev_job, latest_job, latest_pod], &[]);
+        let active: Vec<_> = findings
+            .iter()
+            .filter(|f| f.category == FindingCategory::Incident)
+            .collect();
+        assert_eq!(
+            active.len(),
+            1,
+            "Latest-run CronJob failure must remain an active incident"
+        );
+    }
+
+    #[test]
+    fn suppresses_warning_events_and_same_job_retry_for_succeeded_cronjob() {
+        let now = chrono::Utc::now();
+        let mut retried_job = make_resource("Job", Some("monitoring"), "gitops-300", "uid-job-300");
+        retried_job.status_label = "Complete".into();
+        retried_job.created_at = Some(now - chrono::Duration::minutes(5));
+        retried_job.owner_refs.push(OwnerRefSummary {
+            api_version: "batch/v1".into(),
+            kind: "CronJob".into(),
+            name: "gitops-health".into(),
+            uid: "uid-cj-1".into(),
+        });
+
+        let mut failed_attempt =
+            make_resource("Pod", Some("monitoring"), "gitops-300-try1", "uid-pod-try1");
+        failed_attempt.status_label = "Error".into();
+        failed_attempt.health = HealthStatus::Danger;
+        failed_attempt.created_at = Some(now - chrono::Duration::minutes(5));
+        failed_attempt.owner_refs.push(OwnerRefSummary {
+            api_version: "batch/v1".into(),
+            kind: "Job".into(),
+            name: "gitops-300".into(),
+            uid: "uid-job-300".into(),
+        });
+        failed_attempt.containers.push(ContainerSummary {
+            name: "gitops".into(),
+            image: "ghcr.io/example/gitops:1.0.0".into(),
+            ready: false,
+            state: "Terminated".into(),
+            reason: Some("Error".into()),
+            restarts: 0,
+            is_init: false,
+            has_memory_limit: true,
+            has_cpu_request: true,
+            cpu_request: Some("50m".into()),
+            cpu_limit: None,
+            memory_request: Some("64Mi".into()),
+            memory_limit: Some("128Mi".into()),
+        });
+
+        let warn_ev = EventSummary {
+            uid: "ev-1".into(),
+            event_type: "Warning".into(),
+            reason: "BackOff".into(),
+            message: "Back-off restarting failed container".into(),
+            count: 2,
+            first_seen: None,
+            last_seen: None,
+            involved_kind: "Pod".into(),
+            involved_name: "gitops-300-try1".into(),
+            involved_namespace: Some("monitoring".into()),
+            source_component: Some("kubelet".into()),
+        };
+
+        let findings = analyze_incidents(&[retried_job, failed_attempt], &[warn_ev]);
+        let active: Vec<_> = findings
+            .iter()
+            .filter(|f| f.category == FindingCategory::Incident)
+            .collect();
+        assert!(
+            active.is_empty(),
+            "Completed CronJob retry pod and its Warning event must be suppressed, got: {active:?}"
+        );
     }
 
     #[test]

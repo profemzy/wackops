@@ -64,6 +64,13 @@ export interface ContextInfo {
   lastError: ErrorDetail | null;
 }
 
+export interface PrinterColumnSpec {
+  name: string;
+  jsonPath: string;
+  colType?: string;
+  priority?: number;
+}
+
 export interface ApiResourceDescriptor {
   group: string;
   version: string;
@@ -74,6 +81,7 @@ export interface ApiResourceDescriptor {
   verbs: string[];
   isCrd: boolean;
   category: string;
+  printerColumns?: PrinterColumnSpec[];
 }
 
 export interface ResourceRef {
@@ -104,6 +112,10 @@ export interface ContainerSummary {
   isInit: boolean;
   hasMemoryLimit: boolean;
   hasCpuRequest: boolean;
+  cpuRequest?: string | null;
+  cpuLimit?: string | null;
+  memoryRequest?: string | null;
+  memoryLimit?: string | null;
 }
 
 export interface ConfigRefTarget {
@@ -420,6 +432,12 @@ export interface UserPreferences {
   extraKubeconfigPaths: string[];
 }
 
+export interface HygieneRuleSummary {
+  ruleKey: string;
+  title: string;
+  count: number;
+}
+
 export interface HomeOverview {
   contextId: ContextId;
   contextName: string;
@@ -441,11 +459,16 @@ export interface HomeOverview {
   workloadsState: RequestState;
   workloadsTotal: number | null;
   workloadsDegraded: number | null;
+  primaryWorkloadsTotal?: number | null;
+  statefulsetsTotal?: number | null;
+  daemonsetsTotal?: number | null;
+  cronjobsTotal?: number | null;
   warningEvents: EventSummary[];
   recentActivity: ActivityEntry[];
   incidentCount: number | null;
   hygieneCount: number | null;
   topIncidents?: IncidentFinding[];
+  topHygieneRules?: HygieneRuleSummary[];
 }
 
 export interface DiagnosticsReport {
@@ -489,6 +512,22 @@ export function formatAge(ageSeconds: number | null): string {
   if (hours < 48) return `${hours}h`;
   const days = Math.floor(hours / 24);
   return `${days}d`;
+}
+
+export function formatRelativeTime(iso: string | null | undefined): string {
+  if (!iso) return '-';
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return '-';
+  const sec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  return formatAge(sec);
+}
+
+export function formatUtcTimestamp(iso: string | null | undefined): string {
+  if (!iso) return '-';
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return iso;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${dt.getUTCFullYear()}-${pad(dt.getUTCMonth() + 1)}-${pad(dt.getUTCDate())} ${pad(dt.getUTCHours())}:${pad(dt.getUTCMinutes())}:${pad(dt.getUTCSeconds())} UTC`;
 }
 
 export function scopeLabel(scope: NamespaceScope): string {

@@ -6,31 +6,54 @@ interface ShortcutsDialogProps {
   onClose: () => void;
 }
 
-const SHORTCUTS: Array<[string, string]> = [
-  ['Ctrl+K', 'Open global command palette'],
+export const APP_SHORTCUTS: Array<[string, string]> = [
+  ['Ctrl+K', 'Open global command palette across views, contexts, namespaces, and resources'],
   ['Ctrl+B', 'Fold or expand left navigation sidebar'],
   ['Ctrl+J', 'Toggle inspector dock between Right Split and Bottom Drawer'],
-  ['Ctrl+Shift+M', 'Toggle full-workspace Focus Mode for active inspector'],
-  ['Ctrl+F', 'Focus in-view filter or log/YAML search'],
+  ['Ctrl+Shift+M', 'Toggle full-workspace Focus Mode for the active inspector'],
+  ['/', 'Focus the active resource list filter'],
+  ['Ctrl+F', 'Focus find in the active inspector (Logs / YAML) or current view'],
   ['Ctrl++ / Ctrl+=', 'Zoom in (+10%, up to 200%)'],
   ['Ctrl+-', 'Zoom out (-10%, down to 80%)'],
   ['Ctrl+0', 'Reset zoom to 100%'],
   ['?', 'Open keyboard shortcuts reference'],
-  ['Esc', 'Close active dialog, popover, or inspector'],
-  ['ArrowUp / ArrowDown', 'Move through resource tables and palette results'],
-  ['Enter', 'Open selected resource in inspector'],
+  ['Esc', 'Close topmost dialog, popover, Focus Mode, or inspector'],
+  ['ArrowUp / ArrowDown', 'Move through resource tables and command palette results'],
+  ['Enter', 'Open selected resource in the inspector'],
   ['Home / End', 'Jump to first or last row in active table'],
 ];
 
 export function ShortcutsDialog({ open, onClose }: ShortcutsDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     const el = dialogRef.current;
     if (!el) return;
-    if (open && !el.open) el.showModal();
-    else if (!open && el.open) el.close();
+    if (open && !el.open) {
+      previousFocusRef.current = document.activeElement as HTMLElement | null;
+      el.showModal();
+    } else if (!open && el.open) {
+      el.close();
+      const prev = previousFocusRef.current;
+      previousFocusRef.current = null;
+      prev?.focus?.();
+    }
   }, [open]);
+
+  // Reliable Escape dismissal on Windows WebView2 regardless of which control inside <dialog> has focus
+  useEffect(() => {
+    if (!open) return undefined;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [open, onClose]);
 
   return (
     <dialog
@@ -40,37 +63,40 @@ export function ShortcutsDialog({ open, onClose }: ShortcutsDialogProps) {
         e.preventDefault();
         onClose();
       }}
+      onClick={(e) => {
+        if (e.target === dialogRef.current) onClose();
+      }}
     >
       <div className="dialog-inner">
         <div className="dialog-header">
           <h1 id="shortcuts-title">Keyboard shortcuts</h1>
-          <button type="button" className="btn btn-quiet" aria-label="Close" onClick={onClose}>
+          <button
+            type="button"
+            className="btn btn-quiet dialog-close-btn"
+            aria-label="Close keyboard shortcuts"
+            onClick={onClose}
+          >
             <X size={16} aria-hidden="true" />
           </button>
         </div>
         <div className="dialog-content">
-          <table className="data-table">
-            <caption className="visually-hidden">Ìṣàkóso keyboard shortcuts</caption>
-            <thead>
-              <tr>
-                <th scope="col">Shortcut</th>
-                <th scope="col">Action</th>
-              </tr>
-            </thead>
-            <tbody>
-              {SHORTCUTS.map(([key, desc]) => (
-                <tr key={key}>
-                  <td>
-                    <span className="kbd">{key}</span>
-                  </td>
-                  <td>{desc}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+          <div className="shortcuts-table" role="table" aria-label="Ìṣàkóso keyboard shortcuts">
+            <div className="shortcuts-row shortcuts-head" role="row">
+              <span role="columnheader">Shortcut</span>
+              <span role="columnheader">Action</span>
+            </div>
+            {APP_SHORTCUTS.map(([key, desc]) => (
+              <div key={key} className="shortcuts-row" role="row">
+                <span role="cell">
+                  <span className="kbd">{key}</span>
+                </span>
+                <span role="cell">{desc}</span>
+              </div>
+            ))}
+          </div>
         </div>
         <div className="dialog-footer">
-          <button type="button" className="btn btn-primary" autoFocus onClick={onClose}>
+          <button type="button" className="btn btn-action" autoFocus onClick={onClose}>
             Done
           </button>
         </div>

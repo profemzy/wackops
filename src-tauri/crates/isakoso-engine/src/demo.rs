@@ -40,6 +40,7 @@ impl DemoCluster {
             verbs: vec!["get".into(), "list".into(), "watch".into(), "patch".into()],
             is_crd: true,
             category: "Custom Resources".into(),
+            printer_columns: Vec::new(),
         });
 
         let mut resources = Vec::new();
@@ -272,6 +273,10 @@ impl DemoCluster {
             is_init: false,
             has_memory_limit: true,
             has_cpu_request: true,
+            cpu_request: Some("100m".into()),
+            cpu_limit: Some("500m".into()),
+            memory_request: Some("128Mi".into()),
+            memory_limit: Some("512Mi".into()),
         });
         pod1.summary_fields.insert("Ready".into(), "1/1".into());
         pod1.summary_fields.insert("Restarts".into(), "0".into());
@@ -311,6 +316,10 @@ impl DemoCluster {
             is_init: false,
             has_memory_limit: false,
             has_cpu_request: true,
+            cpu_request: Some("100m".into()),
+            cpu_limit: None,
+            memory_request: Some("128Mi".into()),
+            memory_limit: None,
         });
         pod2.summary_fields.insert("Ready".into(), "0/1".into());
         pod2.summary_fields.insert("Restarts".into(), "7".into());
@@ -344,6 +353,10 @@ impl DemoCluster {
             is_init: false,
             has_memory_limit: true,
             has_cpu_request: true,
+            cpu_request: Some("100m".into()),
+            cpu_limit: Some("500m".into()),
+            memory_request: Some("128Mi".into()),
+            memory_limit: Some("512Mi".into()),
         });
         pod3.summary_fields.insert("Ready".into(), "1/1".into());
         pod3.summary_fields.insert("Restarts".into(), "0".into());
@@ -379,6 +392,10 @@ impl DemoCluster {
             is_init: false,
             has_memory_limit: true,
             has_cpu_request: true,
+            cpu_request: Some("100m".into()),
+            cpu_limit: Some("500m".into()),
+            memory_request: Some("128Mi".into()),
+            memory_limit: Some("512Mi".into()),
         });
         pod_default
             .summary_fields

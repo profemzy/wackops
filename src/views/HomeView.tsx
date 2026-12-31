@@ -22,7 +22,7 @@ import type {
   NamespaceScope,
   ResourceRef,
 } from '@/types/ipc';
-import { allowsNumericCount, scopeLabel } from '@/types/ipc';
+import { allowsNumericCount, formatUtcTimestamp, scopeLabel } from '@/types/ipc';
 
 interface HomeViewProps {
   context: ContextInfo | null;
@@ -55,21 +55,20 @@ function HealthRing({
   const circumference = 2 * Math.PI * radius;
   const count = effectiveState !== 'offline' && available && incidentCount !== null ? incidentCount : null;
   const hasIncidents = count !== null && count > 0;
-  // Cap visual arc smoothly so 1..12+ incidents read cleanly without hiding the track
   const ratio = count === null ? 0 : count === 0 ? 1 : Math.min(1, Math.max(0.18, count / 10));
   const strokeDashoffset = circumference * (1 - ratio);
   const subLabel =
     count !== null
       ? hasIncidents
-        ? 'INCIDENTS'
-        : 'CLEAR'
+        ? 'Active'
+        : 'Clear'
       : effectiveState === 'offline'
-        ? 'OFFLINE'
+        ? 'Offline'
         : effectiveState === 'loading' || effectiveState === 'refreshing'
-          ? 'LOADING'
+          ? 'Loading'
           : effectiveState === 'unauthorized'
-            ? 'NO ACCESS'
-            : 'UNAVAILABLE';
+            ? 'No Access'
+            : 'Unavailable';
 
   return (
     <svg
@@ -153,7 +152,6 @@ export function HomeView({
     const targetCtxId = context.id;
     const queryKey = `${targetCtxId}|${scope.kind}|${scope.kind === 'single' ? scope.namespace : ''}`;
     const seq = ++seqRef.current;
-    // Immediately clear previous context or scope overview so stale counts never render under a new scope
     if (prevQueryKeyRef.current !== queryKey) {
       prevQueryKeyRef.current = queryKey;
       setOverview(null);
@@ -215,7 +213,7 @@ export function HomeView({
             (clearly labeled fixture data) to evaluate multi-context isolation, RBAC, and guarded changes.
           </p>
           <div className="toolbar-row" style={{ marginTop: 6 }}>
-            <button type="button" className="btn btn-primary" onClick={onEnableDemo}>
+            <button type="button" className="btn btn-action" onClick={onEnableDemo}>
               <Sparkles size={15} aria-hidden="true" />
               Launch Demo Sandbox (opt-in)
             </button>
@@ -228,7 +226,6 @@ export function HomeView({
     );
   }
 
-  // Strict context isolation: never render an overview belonging to a different context
   const scopedOverview = overview && overview.contextId === context.id ? overview : null;
   const busy = syncing || loading;
   const effectiveState =
@@ -255,9 +252,15 @@ export function HomeView({
   const podsFailing = podsReadable ? scopedOverview?.podsFailing ?? 0 : 0;
 
   const workloadsReadable = canRead(scopedOverview?.workloadsState);
-  const workloadsTotal = workloadsReadable ? scopedOverview?.workloadsTotal ?? 0 : 0;
+  const primaryWorkloadsTotal = workloadsReadable
+    ? (scopedOverview?.primaryWorkloadsTotal ?? scopedOverview?.workloadsTotal ?? 0)
+    : 0;
+  const deployTotal = workloadsReadable ? scopedOverview?.workloadsTotal ?? 0 : 0;
+  const stsTotal = workloadsReadable ? scopedOverview?.statefulsetsTotal ?? 0 : 0;
+  const dsTotal = workloadsReadable ? scopedOverview?.daemonsetsTotal ?? 0 : 0;
+  const cjTotal = workloadsReadable ? scopedOverview?.cronjobsTotal ?? 0 : 0;
   const workloadsDegraded = workloadsReadable ? scopedOverview?.workloadsDegraded ?? 0 : 0;
-  const workloadsHealthy = Math.max(0, workloadsTotal - workloadsDegraded);
+  const workloadsHealthy = Math.max(0, primaryWorkloadsTotal - workloadsDegraded);
 
   const nodesReadable = canRead(scopedOverview?.nodesState);
   const nodesTotal = nodesReadable ? scopedOverview?.nodesTotal ?? 0 : 0;
@@ -266,6 +269,7 @@ export function HomeView({
 
   const overviewAvailable = Boolean(scopedOverview && !isOffline && allowsNumericCount(scopedOverview.connectionState));
   const topIncidents = overviewAvailable ? scopedOverview?.topIncidents ?? [] : [];
+  const topHygieneRules = overviewAvailable ? scopedOverview?.topHygieneRules ?? [] : [];
 
   return (
     <div className="main-scroll">
@@ -298,7 +302,7 @@ export function HomeView({
 
       {/* Tier 1: Executive SRE KPI Band */}
       <div className="home-kpi-grid">
-        {/* 1. Incident & Health Ring Summary */}
+        {/* 1. Incident & Advisory Summary (Donut exclusively tracks Active Incidents) */}
         <button
           type="button"
           className="card kpi-card-btn"
@@ -317,7 +321,12 @@ export function HomeView({
             <div className="health-ring-list tabular">
               <div className="health-ring-row">
                 <span className="health-ring-label">
-                  <span className="stat-dot danger" aria-hidden="true" />
+                  <span
+                    className={`stat-dot ${
+                      (scopedOverview?.incidentCount ?? 0) > 0 ? 'danger' : 'healthy'
+                    }`}
+                    aria-hidden="true"
+                  />
                   Active Incidents
                 </span>
                 <strong>
@@ -326,32 +335,24 @@ export function HomeView({
                     : '--'}
                 </strong>
               </div>
+              <div
+                style={{
+                  borderTop: '1px solid var(--isakoso-border-subtle)',
+                  margin: '2px 0',
+                }}
+                aria-hidden="true"
+              />
               <div className="health-ring-row">
-                <span className="health-ring-label">
-                  <span className="stat-dot hygiene" aria-hidden="true" />
-                  Hygiene Advice
-                </span>
-                <strong>
+                <span className="health-ring-label">Hygiene Checks</span>
+                <strong style={{ color: 'var(--isakoso-hygiene-text)' }}>
                   {overviewAvailable && scopedOverview?.hygieneCount !== null
                     ? scopedOverview?.hygieneCount
                     : '--'}
                 </strong>
               </div>
               <div className="health-ring-row">
-                <span className="health-ring-label">
-                  <span className="stat-dot warning" aria-hidden="true" />
-                  Warning Events
-                </span>
+                <span className="health-ring-label">Warning Events</span>
                 <strong>{overviewAvailable && podsReadable ? scopedOverview?.warningEvents.length ?? 0 : '--'}</strong>
-              </div>
-              <div className="health-ring-row">
-                <span className="health-ring-label">
-                  <span className="stat-dot healthy" aria-hidden="true" />
-                  Nodes Ready
-                </span>
-                <strong>
-                  {nodesReadable ? `${nodesReady}/${nodesTotal}` : '--'}
-                </strong>
               </div>
             </div>
           </div>
@@ -364,14 +365,14 @@ export function HomeView({
           onClick={() => onNavigate('pods')}
         >
           <div className="kpi-label">
-            <span>Pods ({scopeLabel(scope)})</span>
+            <span>Pods</span>
             <Box size={15} aria-hidden="true" />
           </div>
           <div className="kpi-value-row">
             <span className="kpi-value">{fmtCount(scopedOverview?.podsState, scopedOverview?.podsTotal)}</span>
             {podsReadable && (
               <span className={`kpi-callout ${podsFailing > 0 ? 'danger' : 'healthy'}`}>
-                {podsFailing > 0 ? `${podsFailing} failing` : 'Healthy'}
+                {podsFailing > 0 ? `${podsFailing} Failing` : 'Healthy'}
               </span>
             )}
           </div>
@@ -415,28 +416,28 @@ export function HomeView({
           </div>
         </button>
 
-        {/* 3. Workloads / Deployments */}
+        {/* 3. Workloads (Matches Sidebar Workloads badge truthfully) */}
         <button
           type="button"
           className="card kpi-card-btn"
           onClick={() => onNavigate('workloads')}
         >
           <div className="kpi-label">
-            <span>Deployments</span>
+            <span>Workloads</span>
             <Layers size={15} aria-hidden="true" />
           </div>
           <div className="kpi-value-row">
             <span className="kpi-value">
-              {fmtCount(scopedOverview?.workloadsState, scopedOverview?.workloadsTotal)}
+              {workloadsReadable ? String(primaryWorkloadsTotal) : '--'}
             </span>
             {workloadsReadable && (
               <span className={`kpi-callout ${workloadsDegraded > 0 ? 'warning' : 'healthy'}`}>
-                {workloadsDegraded > 0 ? `${workloadsDegraded} degraded` : 'All ready'}
+                {workloadsDegraded > 0 ? `${workloadsDegraded} Degraded` : 'All Ready'}
               </span>
             )}
           </div>
           <div className="health-bar" aria-hidden="true">
-            {workloadsReadable && workloadsTotal > 0 && (
+            {workloadsReadable && primaryWorkloadsTotal > 0 && (
               <>
                 {workloadsHealthy > 0 && (
                   <div className="health-seg healthy" style={{ flex: workloadsHealthy }} />
@@ -450,12 +451,17 @@ export function HomeView({
           <div className="kpi-stat-list">
             <span className="kpi-stat-token">
               <span className="stat-dot healthy" aria-hidden="true" />
-              Available: {workloadsReadable ? workloadsHealthy : '--'}
+              Deploy: {workloadsReadable ? deployTotal : '--'}
             </span>
-            <span className="kpi-stat-token">
-              <span className="stat-dot warning" aria-hidden="true" />
-              Degraded: {fmtCount(scopedOverview?.workloadsState, scopedOverview?.workloadsDegraded)}
-            </span>
+            {workloadsReadable && stsTotal > 0 && (
+              <span className="kpi-stat-token">STS: {stsTotal}</span>
+            )}
+            {workloadsReadable && dsTotal > 0 && (
+              <span className="kpi-stat-token">DS: {dsTotal}</span>
+            )}
+            {workloadsReadable && cjTotal > 0 && (
+              <span className="kpi-stat-token">CJ: {cjTotal}</span>
+            )}
           </div>
         </button>
 
@@ -477,7 +483,7 @@ export function HomeView({
             </span>
             {nodesReadable && (
               <span className={`kpi-callout ${nodesNotReady > 0 ? 'danger' : 'healthy'}`}>
-                {nodesNotReady > 0 ? `${nodesNotReady} not ready` : 'Ready'}
+                {nodesNotReady > 0 ? `${nodesNotReady} Not Ready` : 'Ready'}
               </span>
             )}
           </div>
@@ -504,15 +510,16 @@ export function HomeView({
 
       {/* Tier 2: Actionable Triage Split */}
       <div className="home-lower-grid">
-        {/* Left: Top Active Incidents */}
-        <section className="card">
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+        {/* Left: Top Active Incidents + Top Hygiene Rules when clear */}
+        <section className="card" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
             <h2 style={{ margin: 0, fontSize: '0.96rem', display: 'flex', alignItems: 'center', gap: 6 }}>
               <ShieldAlert size={15} aria-hidden="true" />
               Top Active Incidents
             </h2>
-            <button type="button" className="btn btn-quiet" onClick={() => onNavigate('incidents')}>
+            <button type="button" className="card-link-btn" onClick={() => onNavigate('incidents')}>
               Open Incident Lens
+              <ArrowRight size={13} aria-hidden="true" />
             </button>
           </div>
           {!overviewAvailable ? (
@@ -520,22 +527,66 @@ export function HomeView({
               Incident findings unavailable until cluster contact succeeds.
             </p>
           ) : topIncidents.length === 0 ? (
-            <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                gap: 8,
-                padding: '10px 12px',
-                borderRadius: 8,
-                background: 'var(--isakoso-healthy-bg)',
-                color: 'var(--isakoso-healthy-text)',
-                fontSize: '0.83rem',
-                fontWeight: 500,
-              }}
-            >
-              <CheckCircle2 size={15} aria-hidden="true" style={{ flexShrink: 0 }} />
-              <span>No active incidents detected in {scopeLabel(scope)}.</span>
-            </div>
+            <>
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 8,
+                  padding: '10px 12px',
+                  borderRadius: 8,
+                  background: 'var(--isakoso-healthy-bg)',
+                  color: 'var(--isakoso-healthy-text)',
+                  fontSize: '0.83rem',
+                  fontWeight: 500,
+                }}
+              >
+                <CheckCircle2 size={15} aria-hidden="true" style={{ flexShrink: 0 }} />
+                <span>No active runtime incidents detected in {scopeLabel(scope)}.</span>
+              </div>
+
+              {topHygieneRules.length > 0 && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      fontSize: '0.78rem',
+                      fontWeight: 600,
+                      color: 'var(--isakoso-ink-muted)',
+                      textTransform: 'uppercase',
+                      letterSpacing: '0.04em',
+                    }}
+                  >
+                    <span>Top Advisory Hygiene Rules</span>
+                    <span className="tabular">{scopedOverview?.hygieneCount ?? 0} total checks</span>
+                  </div>
+                  {topHygieneRules.map((rule) => (
+                    <button
+                      key={rule.ruleKey}
+                      type="button"
+                      className="incident-row"
+                      onClick={() => onNavigate('incidents')}
+                    >
+                      <div className="incident-row-main">
+                        <div className="incident-row-title">
+                          <span className="stat-dot hygiene" aria-hidden="true" />
+                          <span>{rule.title}</span>
+                          <span className="status-pill hygiene tabular" style={{ fontSize: '0.7rem', padding: '1px 7px' }}>
+                            {rule.count} {rule.count === 1 ? 'item' : 'items'}
+                          </span>
+                        </div>
+                        <div className="incident-row-summary">
+                          Advisory check · click to inspect affected containers in Incident Lens
+                        </div>
+                      </div>
+                      <ArrowRight size={14} aria-hidden="true" style={{ flexShrink: 0, color: 'var(--isakoso-ink-muted)' }} />
+                    </button>
+                  ))}
+                </div>
+              )}
+            </>
           ) : (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
               {topIncidents.map((inc) => (
@@ -575,16 +626,34 @@ export function HomeView({
                 <AlertTriangle size={15} aria-hidden="true" />
                 Recent Warning Events
               </h2>
-              <button type="button" className="btn btn-quiet" onClick={() => onNavigate('events')}>
+              <button type="button" className="card-link-btn" onClick={() => onNavigate('events')}>
                 View all
+                <ArrowRight size={13} aria-hidden="true" />
               </button>
             </div>
             {!scopedOverview || isOffline || scopedOverview.warningEvents.length === 0 ? (
-              <p style={{ margin: 0, color: 'var(--isakoso-ink-muted)', fontSize: '0.83rem' }}>
-                {scopedOverview && !isOffline && allowsNumericCount(scopedOverview.podsState)
-                  ? `No Warning events in ${scopeLabel(scope)}.`
-                  : 'Event data unavailable until cluster contact succeeds.'}
-              </p>
+              scopedOverview && !isOffline && allowsNumericCount(scopedOverview.podsState) ? (
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 8,
+                    padding: '10px 12px',
+                    borderRadius: 8,
+                    background: 'var(--isakoso-healthy-bg)',
+                    color: 'var(--isakoso-healthy-text)',
+                    fontSize: '0.83rem',
+                    fontWeight: 500,
+                  }}
+                >
+                  <CheckCircle2 size={15} aria-hidden="true" style={{ flexShrink: 0 }} />
+                  <span>No Warning events in {scopeLabel(scope)}.</span>
+                </div>
+              ) : (
+                <p style={{ margin: 0, color: 'var(--isakoso-ink-muted)', fontSize: '0.83rem' }}>
+                  Event data unavailable until cluster contact succeeds.
+                </p>
+              )
             ) : (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
                 {scopedOverview.warningEvents.slice(0, 5).map((ev) => (
@@ -610,14 +679,15 @@ export function HomeView({
             )}
           </section>
 
-          <section className="card">
+          <section className="card" style={{ flex: 1 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
               <h2 style={{ margin: 0, fontSize: '0.96rem', display: 'flex', alignItems: 'center', gap: 6 }}>
                 <Activity size={15} aria-hidden="true" />
                 Recent Session Activity
               </h2>
-              <button type="button" className="btn btn-quiet" onClick={() => onNavigate('activity')}>
+              <button type="button" className="card-link-btn" onClick={() => onNavigate('activity')}>
                 Open Activity
+                <ArrowRight size={13} aria-hidden="true" />
               </button>
             </div>
             {!scopedOverview || scopedOverview.recentActivity.length === 0 ? (
@@ -633,7 +703,7 @@ export function HomeView({
                         {act.action} {act.kind}/{act.name}
                       </strong>
                       <div style={{ color: 'var(--isakoso-ink-muted)', fontSize: '0.74rem' }}>
-                        {new Date(act.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false })} · {act.summary}
+                        {formatUtcTimestamp(act.timestamp)} · {act.summary}
                         {act.correlationId ? ` · Ref ${act.correlationId.slice(0, 8)}` : ''}
                       </div>
                     </div>

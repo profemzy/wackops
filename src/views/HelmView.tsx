@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
-import { RefreshCw } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { RefreshCw, X } from 'lucide-react';
 import { getApi } from '@/api/client';
 import { DataTable, type ColumnDef } from '@/components/DataTable';
 import { HealthBadge } from '@/components/StatusBadge';
@@ -13,12 +13,13 @@ import type {
   NamespaceScope,
   RequestState,
 } from '@/types/ipc';
-import { allowsNumericCount, scopeLabel } from '@/types/ipc';
+import { allowsNumericCount, formatRelativeTime, formatUtcTimestamp, scopeLabel } from '@/types/ipc';
 
 interface HelmViewProps {
   context: ContextInfo | null;
   generation: Generation;
   scope: NamespaceScope;
+  density?: 'comfortable' | 'compact';
   onOpenRbac: () => void;
   onFreshness?: (
     contextId: string,
@@ -28,11 +29,45 @@ interface HelmViewProps {
   ) => void;
 }
 
-export function HelmView({ context, generation, scope, onOpenRbac, onFreshness }: HelmViewProps) {
+function titleCaseStatus(raw: string): string {
+  if (!raw) return 'Unknown';
+  return raw
+    .split(/[-_\s]+/)
+    .map((part) => (part ? part[0]!.toUpperCase() + part.slice(1).toLowerCase() : ''))
+    .join(' ');
+}
+
+export function HelmView({
+  context,
+  generation,
+  scope,
+  density = 'comfortable',
+  onOpenRbac,
+  onFreshness,
+}: HelmViewProps) {
   const [state, setState] = useState<RequestState>('idle');
   const [result, setResult] = useState<HelmListResult | null>(null);
   const [error, setError] = useState<ErrorDetail | null>(null);
+  const [search, setSearch] = useState('');
   const [selected, setSelected] = useState<HelmReleaseSummary | null>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const inEditable =
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLTextAreaElement ||
+        e.target instanceof HTMLSelectElement;
+      if (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey && !inEditable) {
+        if (document.querySelector('dialog[open]')) return;
+        e.preventDefault();
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   const seqRef = useRef(0);
   const prevCtxRef = useRef<string | null>(null);
@@ -82,30 +117,47 @@ export function HelmView({ context, generation, scope, onOpenRbac, onFreshness }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [context?.id, generation, scope.kind, scope.kind === 'single' ? scope.namespace : '']);
 
+  const releases = useMemo(() => result?.releases ?? [], [result]);
+  const filteredReleases = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return releases;
+    return releases.filter((r) =>
+      `${r.name} ${r.namespace} ${r.chartName} ${r.chartVersion} ${r.appVersion} ${r.status}`
+        .toLowerCase()
+        .includes(q),
+    );
+  }, [releases, search]);
+
   const columns: ColumnDef<HelmReleaseSummary>[] = [
     {
       id: 'name',
       header: 'Release',
       sortable: true,
       sortValue: (r) => r.name,
-      render: (r) => <strong className="mono">{r.name}</strong>,
+      render: (r) => (
+        <strong className="mono" title={r.name}>
+          {r.name}
+        </strong>
+      ),
     },
     {
       id: 'namespace',
       header: 'Namespace',
       sortable: true,
+      width: '150px',
       sortValue: (r) => r.namespace,
-      render: (r) => <span className="mono">{r.namespace}</span>,
+      render: (r) => <span className="mono cell-secondary">{r.namespace}</span>,
     },
     {
       id: 'status',
       header: 'Status',
       sortable: true,
+      width: '124px',
       sortValue: (r) => r.status,
       render: (r) => (
         <HealthBadge
           health={r.status === 'deployed' ? 'healthy' : r.status === 'failed' ? 'danger' : 'warning'}
-          label={r.status}
+          label={titleCaseStatus(r.status)}
         />
       ),
     },
@@ -113,35 +165,53 @@ export function HelmView({ context, generation, scope, onOpenRbac, onFreshness }
       id: 'chart',
       header: 'Chart',
       sortable: true,
+      width: '230px',
       sortValue: (r) => `${r.chartName}-${r.chartVersion}`,
-      render: (r) => <span className="mono">{r.chartName}-{r.chartVersion}</span>,
+      render: (r) => (
+        <span className="mono" title={`${r.chartName}-${r.chartVersion}`}>
+          {r.chartName}-{r.chartVersion}
+        </span>
+      ),
     },
     {
       id: 'appVersion',
       header: 'App Version',
-      render: (r) => <span className="mono">{r.appVersion}</span>,
+      width: '126px',
+      render: (r) => <span className="mono cell-secondary">{r.appVersion || '-'}</span>,
     },
     {
       id: 'revision',
       header: 'Rev',
       sortable: true,
       type: 'number',
+      width: '72px',
       sortValue: (r) => r.revision,
       render: (r) => <span className="tabular">{r.revision}</span>,
     },
+    {
+      id: 'updated',
+      header: 'Updated',
+      sortable: true,
+      type: 'number',
+      width: '96px',
+      sortValue: (r) => (r.updatedAt ? Date.parse(r.updatedAt) || 0 : 0),
+      render: (r) => (
+        <span className="tabular cell-secondary" title={r.updatedAt ? formatUtcTimestamp(r.updatedAt) : undefined}>
+          {formatRelativeTime(r.updatedAt)}
+        </span>
+      ),
+    },
   ];
-
-  const releases = result?.releases ?? [];
 
   return (
     <>
       <div className="view-header">
         <div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
             <h1 className="view-title">
               Helm Releases{' '}
               <span className="tabular" style={{ color: 'var(--isakoso-ink-muted)', fontWeight: 500 }}>
-                ({allowsNumericCount(state) ? releases.length : '--'})
+                ({allowsNumericCount(state) ? filteredReleases.length : '--'})
               </span>
             </h1>
             <span className="status-pill info">{result?.modeLabel ?? 'View-only (Helm v3 Secrets)'}</span>
@@ -155,6 +225,19 @@ export function HelmView({ context, generation, scope, onOpenRbac, onFreshness }
           <RefreshCw size={14} aria-hidden="true" />
           Refresh
         </button>
+      </div>
+
+      <div className="toolbar-row">
+        <input
+          ref={searchInputRef}
+          type="search"
+          className="input"
+          style={{ minWidth: 260, flex: '0 1 360px' }}
+          aria-label="Filter Helm releases"
+          placeholder="Filter releases by name, namespace, or chart (/ to filter)..."
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+        />
       </div>
 
       <RequestStateBanner
@@ -177,25 +260,41 @@ export function HelmView({ context, generation, scope, onOpenRbac, onFreshness }
       {allowsNumericCount(state) && (
         <DataTable
           caption="Helm v3 Releases"
-          rows={releases}
+          rows={filteredReleases}
           columns={columns}
           getRowId={(r) => `${r.namespace}/${r.name}`}
           selectedRowId={selected ? `${selected.namespace}/${selected.name}` : null}
           onSelectRow={setSelected}
+          rowHeight={density === 'compact' ? 34 : 40}
+          tableLayout="fixed"
           emptyContent={
             <div className="empty-state">
               <h2>No Helm v3 releases in {scopeLabel(scope)}</h2>
-              <p>Verified against the API server: zero Secrets with label owner=helm exist in this scope.</p>
+              <p>
+                {search.trim()
+                  ? 'No Helm releases matched the active filter.'
+                  : 'Verified against the API server: zero Secrets with label owner=helm exist in this scope.'}
+              </p>
             </div>
           }
         />
       )}
 
       {selected && (
-        <section className="card" style={{ maxHeight: 280, overflow: 'auto' }}>
-          <h2 style={{ margin: '0 0 8px', fontSize: '0.94rem' }}>
-            Release detail: <span className="mono">{selected.namespace}/{selected.name}</span> (rev {selected.revision})
-          </h2>
+        <section className="card" style={{ maxHeight: 260, overflow: 'auto' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+            <h2 style={{ margin: 0, fontSize: '0.94rem' }}>
+              Release detail: <span className="mono">{selected.namespace}/{selected.name}</span> (rev {selected.revision})
+            </h2>
+            <button
+              type="button"
+              className="dialog-close-btn"
+              aria-label="Close release detail"
+              onClick={() => setSelected(null)}
+            >
+              <X size={15} aria-hidden="true" />
+            </button>
+          </div>
           {selected.notes && (
             <div style={{ marginBottom: 8 }}>
               <strong style={{ fontSize: '0.8rem' }}>Notes</strong>
