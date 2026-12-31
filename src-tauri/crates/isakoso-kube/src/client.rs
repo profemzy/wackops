@@ -1234,11 +1234,77 @@ fn is_ignored_k8s_diff_field(path: &str) -> bool {
     )
 }
 
+/// Secret fields whose values are safe to show in a diff. All others are masked.
+const VISIBLE_SECRET_DIFF_FIELDS: [&str; 7] = [
+    "apiVersion",
+    "kind",
+    "type",
+    "immutable",
+    "metadata.name",
+    "metadata.namespace",
+    "metadata.labels",
+];
+
 /// Computes a deterministic recursive field-level diff between two JSON/YAML Kubernetes manifests.
+/// Changed Secret fields are listed by path, with their values masked.
 pub fn diff_json_values(prefix: &str, old: &Value, new: &Value) -> Vec<SemanticDiffLine> {
     let mut out = Vec::new();
-    diff_json_inner(prefix, old, new, &mut out);
+    if is_secret_manifest(old) || is_secret_manifest(new) {
+        diff_json_inner(
+            prefix,
+            &with_secret_maps(old),
+            &with_secret_maps(new),
+            &mut out,
+        );
+        out.iter_mut().for_each(mask_secret_diff_line);
+    } else {
+        diff_json_inner(prefix, old, new, &mut out);
+    }
     out
+}
+
+fn is_secret_manifest(obj: &Value) -> bool {
+    obj["kind"]
+        .as_str()
+        .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("Secret"))
+}
+
+/// Adds missing maps as empty ones, so the diff names each added or removed key
+/// instead of collapsing the whole map into one masked line.
+fn with_secret_maps(obj: &Value) -> Value {
+    let mut obj = obj.clone();
+    if let Some(root) = obj.as_object_mut() {
+        for field in ["data", "stringData", "metadata"] {
+            root.entry(field).or_insert_with(|| json!({}));
+        }
+        if let Some(meta) = root["metadata"].as_object_mut() {
+            for field in ["labels", "annotations"] {
+                meta.entry(field).or_insert_with(|| json!({}));
+            }
+        }
+    }
+    obj
+}
+
+fn mask_secret_diff_line(line: &mut SemanticDiffLine) {
+    const MASK: &str = "<MASKED>";
+    let path = &line.path;
+    if VISIBLE_SECRET_DIFF_FIELDS.iter().any(|field| {
+        path.strip_prefix(field)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+    }) {
+        return;
+    }
+    line.display = match (&line.old_value, &line.new_value) {
+        (Some(_), Some(_)) => format!("~ {path}: {MASK} -> {MASK}"),
+        (Some(_), None) => format!("- {path} = {MASK}"),
+        _ => format!("+ {path} = {MASK}"),
+    };
+    for value in [&mut line.old_value, &mut line.new_value] {
+        if value.is_some() {
+            *value = Some(MASK.to_string());
+        }
+    }
 }
 
 fn join_path(prefix: &str, seg: &str) -> String {
@@ -1839,5 +1905,45 @@ mod tests {
         });
         let np_warnings = lint_k8s_security_risks("NetworkPolicy", None, &netpol);
         assert!(np_warnings.iter().any(|w| w.contains("unrestricted ingress")));
+    }
+
+    #[test]
+    fn secret_manifest_diff_never_shows_values() {
+        let live = json!({
+            "kind": "Secret",
+            "metadata": { "name": "db", "labels": { "tier": "old" }, "annotations": { "note": "hunter2" } },
+            "data": { "password": "hunter2", "removed": "hunter2" }
+        });
+        let edited = json!({
+            "kind": "Secret",
+            "metadata": { "name": "db", "labels": { "tier": "new" }, "annotations": { "note": "swordfish" } },
+            "data": { "password": "swordfish" },
+            "stringData": { "added": "swordfish" }
+        });
+        let shown = |old: &Value, new: &Value| {
+            serde_json::to_string(&diff_json_values("", old, new)).unwrap()
+        };
+
+        let apply = shown(&live, &edited);
+        let mut oddly_spelled = edited.clone();
+        oddly_spelled["kind"] = json!("secret ");
+        let create = shown(&json!({}), &oddly_spelled);
+        for diff in [&apply, &create] {
+            assert!(!diff.contains("hunter2"), "{diff}");
+            assert!(!diff.contains("swordfish"), "{diff}");
+        }
+        for path in [
+            "data.password",
+            "stringData.added",
+            "metadata.annotations.note",
+        ] {
+            assert!(apply.contains(path), "{path} missing from {apply}");
+            assert!(create.contains(path), "{path} missing from {create}");
+        }
+        assert!(apply.contains("- data.removed = <MASKED>"));
+        assert!(apply.contains("metadata.labels.tier: old -> new"));
+
+        let config = |v: &str| json!({ "kind": "ConfigMap", "data": { "mode": v } });
+        assert!(shown(&config("slow"), &config("fast")).contains("data.mode: slow -> fast"));
     }
 }
