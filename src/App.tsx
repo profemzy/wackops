@@ -38,6 +38,7 @@ import { ToastRegion, type ToastItem } from '@/components/ToastRegion';
 import { ShortcutsDialog } from '@/components/ShortcutsDialog';
 import {
   ResourceInspector,
+  type InspectorAiTrigger,
   type InspectorDock,
   type InspectorTab,
 } from '@/components/inspector/ResourceInspector';
@@ -45,7 +46,7 @@ import { HomeView } from '@/views/HomeView';
 import { ResourceListView, type ResourceSection, type WorkloadsTabCounts } from '@/views/ResourceListView';
 import { EventsView } from '@/views/EventsView';
 import { HelmView } from '@/views/HelmView';
-import { RbacView } from '@/views/RbacView';
+import { RbacView, type ExternalRbacDenialTrigger } from '@/views/RbacView';
 import { IncidentLensView } from '@/views/IncidentLensView';
 import { DependencyMapView } from '@/views/DependencyMapView';
 import { ProjectsView } from '@/views/ProjectsView';
@@ -55,16 +56,22 @@ import { SettingsView } from '@/views/SettingsView';
 import { HelpView } from '@/views/HelpView';
 import type {
   ActionPreview,
+  AiAvailability,
+  AiContextPolicyEntry,
+  AiProviderProfile,
+  AiSettings,
   AppRoute,
   ContextInfo,
   ErrorDetail,
   Generation,
   HomeOverview,
+  IncidentFinding,
   MutationRequest,
   NamespaceScope,
   RequestState,
   ResourceRef,
   SearchResultItem,
+  TypedEdge,
   UserPreferences,
   WriteModeState,
 } from '@/types/ipc';
@@ -167,6 +174,7 @@ export function App() {
   const [contexts, setContexts] = useState<ContextInfo[]>([]);
   const [activeContextId, setActiveContextId] = useState<string | null>(null);
   const [generation, setGeneration] = useState<Generation>(1);
+  const [engineGeneration, setEngineGeneration] = useState<Generation>(1);
   const [scope, setScope] = useState<NamespaceScope>({ kind: 'allNamespaces' });
   const [namespaces, setNamespaces] = useState<string[]>([]);
   const [recentNamespaces, setRecentNamespaces] = useState<string[]>([]);
@@ -224,6 +232,54 @@ export function App() {
   const [pendingPreview, setPendingPreview] = useState<ActionPreview | null>(null);
   const [executingMutation, setExecutingMutation] = useState(false);
   const [mutationError, setMutationError] = useState<string | null>(null);
+
+  // Optional AI Assistant state (strictly local SQLite metadata on startup; zero AI network calls)
+  const [aiSettings, setAiSettings] = useState<AiSettings>({
+    enabled: false,
+    defaultProfileId: null,
+    includeEventsByDefault: true,
+    includeLogsByDefault: true,
+    includeYamlByDefault: true,
+    includeTopologyByDefault: true,
+    maxContextTokens: 8192,
+    defaultLogTailLines: 80,
+    defaultMaxEvents: 20,
+    defaultContextPolicy: 'ask',
+    scrubNetworkAndPii: false,
+    extraRedactedPrefixes: [],
+  });
+  const [aiProfiles, setAiProfiles] = useState<AiProviderProfile[]>([]);
+  const [aiContextPolicies, setAiContextPolicies] = useState<AiContextPolicyEntry[]>([]);
+  const [inspectorAiTrigger, setInspectorAiTrigger] = useState<InspectorAiTrigger | null>(null);
+  const [externalRbacDenial, setExternalRbacDenial] = useState<ExternalRbacDenialTrigger | null>(null);
+  const aiTriggerSeqRef = useRef(0);
+  const aiStreamCtrlRef = useRef<{ streaming: boolean; stop: () => void }>({
+    streaming: false,
+    stop: () => {},
+  });
+
+  const aiAvailability: AiAvailability = useMemo(() => {
+    if (aiProfiles.length === 0) return 'unconfigured';
+    if (!aiSettings.enabled) return 'disabled';
+    return 'ready';
+  }, [aiProfiles.length, aiSettings.enabled]);
+
+  const refreshAiState = useCallback(async () => {
+    try {
+      const api = getApi();
+      if (typeof api.getAiSettings !== 'function') return;
+      const [s, p, c] = await Promise.all([
+        api.getAiSettings(),
+        api.listAiProfiles(),
+        api.listAiContextPolicies(),
+      ]);
+      setAiSettings(s);
+      setAiProfiles(p);
+      setAiContextPolicies(c);
+    } catch {
+      // Keep default unconfigured/disabled state on error
+    }
+  }, []);
 
   const activeContext = useMemo(
     () => contexts.find((c) => c.id === activeContextId) ?? null,
@@ -516,6 +572,9 @@ export function App() {
         if (res.state === 'live' && res.data) {
           setContexts((prev) => prev.map((c) => (c.id === ctxId ? res.data! : c)));
           if (activeContextIdRef.current !== ctxId || syncSeqRef.current !== seq) return;
+          if (typeof res.generation === 'number') {
+            setEngineGeneration(res.generation);
+          }
           const nsRes = await getApi().listNamespaces(ctxId, res.generation);
           if (activeContextIdRef.current !== ctxId || syncSeqRef.current !== seq) return;
           if (nsRes.data) setNamespaces(nsRes.data);
@@ -593,6 +652,7 @@ export function App() {
       if (contextSwitchSeqRef.current !== switchSeq) return;
       setActiveContextId(ctxId);
       setGeneration(nextGen);
+      setEngineGeneration(nextGen);
       setWriteMode(wm);
       if (info) {
         setContexts((prev) =>
@@ -623,6 +683,7 @@ export function App() {
           getApi().loadPreferences(),
           getApi().listContexts(),
         ]);
+        void refreshAiState();
         const normalizedPrefs: UserPreferences = {
           ...prefs,
           theme: normalizeTheme(prefs.theme),
@@ -649,7 +710,7 @@ export function App() {
         // Stay truthful in empty/offline state
       }
     })();
-  }, [handleSelectContext]);
+  }, [handleSelectContext, refreshAiState]);
 
   const handleChangeScope = useCallback(
     async (nextScope: NamespaceScope) => {
@@ -658,6 +719,7 @@ export function App() {
       setNavCounts(null);
       const nextGen = await getApi().setNamespaceScope(nextScope);
       setGeneration(nextGen);
+      setEngineGeneration(nextGen);
       if (nextScope.kind === 'single') {
         setRecentNamespaces((prev) => [nextScope.namespace, ...prev.filter((n) => n !== nextScope.namespace)].slice(0, 5));
       }
@@ -756,6 +818,12 @@ export function App() {
           setInspectorMaximized((m) => !m);
           return;
         }
+        if (lower === 'a' && e.shiftKey && aiAvailability === 'ready' && selectedResource) {
+          e.preventDefault();
+          setRequestedInspectorTab('ai');
+          setTabRequestSeq((s) => s + 1);
+          return;
+        }
         if (e.key === '+' || e.key === '=' || e.code === 'Equal' || e.code === 'NumpadAdd') {
           e.preventDefault();
           void applyZoom(normalizeZoom(preferencesRef.current.zoomPercent) + 10, true);
@@ -794,7 +862,10 @@ export function App() {
           ) {
             return;
           }
-          if (inspectorMaximized) {
+          if (aiStreamCtrlRef.current.streaming) {
+            // Layered Esc: stop active AI stream first, preserving partial output
+            aiStreamCtrlRef.current.stop();
+          } else if (inspectorMaximized) {
             setInspectorMaximized(false);
           } else {
             setSelectedResource(null);
@@ -820,6 +891,7 @@ export function App() {
     applyZoom,
     handleToggleRail,
     handleToggleInspectorDock,
+    aiAvailability,
     contextMenuOpen,
     nsMenuOpen,
     selectedResource,
@@ -850,7 +922,11 @@ export function App() {
     setExecutingMutation(true);
     setMutationError(null);
     try {
-      const res = await getApi().executeMutation(pendingMutationReq, confirmationText);
+      const boundReq: MutationRequest = {
+        ...pendingMutationReq,
+        previewId: pendingPreview?.previewId ?? pendingMutationReq.previewId ?? null,
+      };
+      const res = await getApi().executeMutation(boundReq, confirmationText);
       if (res.succeeded) {
         const refTag = (res.correlationId || res.activityId).slice(0, 8);
         addToast('healthy', res.message, `Recorded in Session Activity (Ref ${refTag}).`);
@@ -948,6 +1024,61 @@ export function App() {
   const filteredNamespaces = namespaces.filter((n) =>
     n.toLowerCase().includes(nsFilter.trim().toLowerCase()),
   );
+
+  const triggerExplainIncident = useCallback((finding: IncidentFinding) => {
+    setSelectedResource(finding.target);
+    setRequestedInspectorTab('ai');
+    setTabRequestSeq((s) => s + 1);
+    setInspectorAiTrigger({
+      seq: ++aiTriggerSeqRef.current,
+      taskKind: 'diagnoseIncident',
+      prompt: `Explain active incident "${finding.title}" on ${finding.target.kind}/${finding.target.name} and suggest safe verification steps.`,
+      extraAttachments: [{ kind: 'incidents', findings: [finding] }],
+    });
+  }, []);
+
+  const triggerAnalyzeBlastRadius = useCallback(
+    (
+      ref: ResourceRef,
+      upstream: TypedEdge[],
+      downstream: TypedEdge[],
+      neighborSummaries: string[],
+    ) => {
+      setSelectedResource(ref);
+      setRequestedInspectorTab('ai');
+      setTabRequestSeq((s) => s + 1);
+      setInspectorAiTrigger({
+        seq: ++aiTriggerSeqRef.current,
+        taskKind: 'analyzeBlastRadius',
+        prompt: `Analyze the blast radius and root cause for unhealthy ${ref.kind}/${ref.name} using its upstream dependents and outgoing references.`,
+        extraAttachments: [
+          {
+            kind: 'topologyNeighborhood',
+            focus: ref,
+            upstream,
+            downstream,
+            neighborSummaries,
+          },
+        ],
+      });
+    },
+    [],
+  );
+
+  const triggerExplainRbacDenial = useCallback(
+    (info: { verb: string; group: string; resource: string; namespace: string | null; reason: string }) => {
+      setRoute('rbac');
+      setExternalRbacDenial({
+        seq: ++aiTriggerSeqRef.current,
+        ...info,
+      });
+    },
+    [],
+  );
+
+  const handleAiStreamController = useCallback((streaming: boolean, stop: () => void) => {
+    aiStreamCtrlRef.current = { streaming, stop };
+  }, []);
 
   const isResourceSection = (r: AppRoute): r is Exclude<ResourceSection, 'access'> =>
     ['nodes', 'pods', 'workloads', 'network', 'configuration', 'storage', 'crds'].includes(r);
@@ -1427,6 +1558,9 @@ export function App() {
                 onPreviewMutation={(req) => void handlePreviewMutation(req)}
                 onOpenDiagnostics={() => handleNavigate('diagnostics')}
                 onOpenRbac={() => handleNavigate('rbac')}
+                onExplainRbacDenial={
+                  aiAvailability === 'ready' ? triggerExplainRbacDenial : undefined
+                }
                 onFreshness={reportContextFreshness}
               />
             )}
@@ -1445,9 +1579,12 @@ export function App() {
               <HelmView
                 context={activeContext}
                 generation={generation}
+                aiGeneration={engineGeneration}
                 scope={scope}
                 density={preferences.density}
+                aiAvailability={aiAvailability}
                 onOpenRbac={() => handleNavigate('rbac')}
+                onOpenAiSettings={() => handleNavigate('settings')}
                 onFreshness={reportContextFreshness}
               />
             )}
@@ -1456,15 +1593,19 @@ export function App() {
               <RbacView
                 context={activeContext}
                 generation={generation}
+                aiGeneration={engineGeneration}
                 scope={scope}
                 writeModeActive={Boolean(writeMode?.enabled)}
                 selectedUid={selectedResource?.uid ?? null}
                 inspectorOpen={Boolean(selectedResource)}
                 density={preferences.density}
+                aiAvailability={aiAvailability}
+                externalDenial={externalRbacDenial}
                 onSelectResource={handleOpenResource}
                 onVisibleResourcesChange={setSiblingRefs}
                 onPreviewMutation={(req) => void handlePreviewMutation(req)}
                 onOpenDiagnostics={() => handleNavigate('diagnostics')}
+                onOpenAiSettings={() => handleNavigate('settings')}
                 onFreshness={reportContextFreshness}
               />
             )}
@@ -1473,9 +1614,14 @@ export function App() {
               <IncidentLensView
                 context={activeContext}
                 generation={generation}
+                aiGeneration={engineGeneration}
                 scope={scope}
                 selectedUid={selectedResource?.uid ?? null}
+                aiAvailability={aiAvailability}
                 onSelectResource={setSelectedResource}
+                onExplainIncident={triggerExplainIncident}
+                onPreviewMutation={(req) => void handlePreviewMutation(req)}
+                onOpenAiSettings={() => handleNavigate('settings')}
                 onFreshness={reportContextFreshness}
               />
             )}
@@ -1485,7 +1631,9 @@ export function App() {
                 context={activeContext}
                 generation={generation}
                 scope={scope}
+                aiAvailability={aiAvailability}
                 onSelectResource={setSelectedResource}
+                onAnalyzeBlastRadius={triggerAnalyzeBlastRadius}
                 onFreshness={reportContextFreshness}
               />
             )}
@@ -1514,7 +1662,13 @@ export function App() {
             {route === 'settings' && (
               <SettingsView
                 preferences={preferences}
+                contexts={contexts}
                 activeContext={activeContext}
+                aiSettings={aiSettings}
+                aiProfiles={aiProfiles}
+                aiContextPolicies={aiContextPolicies}
+                onRefreshAiState={refreshAiState}
+                onToast={addToast}
                 onChangeTheme={setThemeMode}
                 onSavePreferences={async (updated) => {
                   const normalized: UserPreferences = {
@@ -1546,8 +1700,11 @@ export function App() {
           <ResourceInspector
             target={selectedResource}
             generation={generation}
+            aiGeneration={engineGeneration}
             writeModeActive={Boolean(writeMode?.enabled)}
             isOffline={activeContext?.connectionState === 'offline'}
+            aiAvailability={aiAvailability}
+            aiTrigger={inspectorAiTrigger}
             dock={inspectorDock}
             maximized={inspectorMaximized}
             width={inspectorWidth}
@@ -1567,6 +1724,22 @@ export function App() {
               setSelectedResource(null);
             }}
             onPreviewMutation={(req) => void handlePreviewMutation(req)}
+            onAiStreamController={handleAiStreamController}
+            onOpenAiSettings={() => handleNavigate('settings')}
+            onExplainRbacDenial={
+              aiAvailability === 'ready' && selectedResource
+                ? (reason) =>
+                    triggerExplainRbacDenial({
+                      verb: 'get',
+                      group: selectedResource.apiVersion.includes('/')
+                        ? selectedResource.apiVersion.split('/')[0]!
+                        : '',
+                      resource: selectedResource.plural,
+                      namespace: selectedResource.namespace,
+                      reason,
+                    })
+                : undefined
+            }
           />
         </div>
       </div>
@@ -1600,6 +1773,7 @@ export function App() {
 
       <MutationPreviewDialog
         preview={pendingPreview}
+        aiAttribution={pendingMutationReq?.aiAttribution ?? null}
         executing={executingMutation}
         executionError={mutationError}
         onCancel={() => {
@@ -1608,6 +1782,25 @@ export function App() {
           setMutationError(null);
         }}
         onConfirm={handleConfirmMutation}
+        onExplainRbacDenial={
+          aiAvailability === 'ready' && pendingPreview
+            ? (reason) =>
+                triggerExplainRbacDenial({
+                  verb:
+                    pendingPreview.mutationKind === 'createYaml'
+                      ? 'create'
+                      : pendingPreview.mutationKind === 'delete'
+                        ? 'delete'
+                        : 'patch',
+                  group: pendingPreview.target.apiVersion.includes('/')
+                    ? pendingPreview.target.apiVersion.split('/')[0]!
+                    : '',
+                  resource: pendingPreview.target.plural,
+                  namespace: pendingPreview.target.namespace,
+                  reason,
+                })
+            : undefined
+        }
       />
 
       <ShortcutsDialog open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />

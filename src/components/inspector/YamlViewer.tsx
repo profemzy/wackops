@@ -1,10 +1,13 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { Check, Copy, Edit3, Eye } from 'lucide-react';
+import { BrainCircuit, Check, Copy, Edit3, Eye } from 'lucide-react';
 
 interface YamlViewerProps {
   yaml: string;
   writeModeActive: boolean;
-  onPreviewApplyYaml: (editedYaml: string) => void;
+  highlightPath?: string | null;
+  externalDraft?: { yaml: string; seq: number; attribution: string } | null;
+  onPreviewApplyYaml: (editedYaml: string, aiAttribution?: string | null) => void;
+  onExplainYaml?: () => void;
 }
 
 // Requires whitespace or EOL after ':' so URLs (https://...) and image tags (nginx:1.27) are never treated as keys
@@ -113,18 +116,86 @@ function renderYamlTokens(parsed: ParsedYamlLine, query: string): ReactNode {
   );
 }
 
-export function YamlViewer({ yaml, writeModeActive, onPreviewApplyYaml }: YamlViewerProps) {
+function findCitedYamlLine(parsedLines: ParsedYamlLine[], highlightPath: string | null): number {
+  if (!highlightPath) return -1;
+  const segments = highlightPath
+    .split('.')
+    .map((s) => s.replace(/\[.*\]$/, '').trim().toLowerCase())
+    .filter(Boolean);
+  if (segments.length === 0) return -1;
+
+  // Walk YAML indentation stack to match the exact nested dot-path (e.g. metadata.name -> line 3)
+  const stack: Array<{ indent: number; key: string }> = [];
+  let fallbackIdx = -1;
+  const leaf = segments[segments.length - 1]!;
+
+  for (let i = 0; i < parsedLines.length; i += 1) {
+    const parsed = parsedLines[i]!;
+    if (parsed.inBlockScalar) continue;
+    const m = YAML_KV_RE.exec(parsed.raw);
+    if (!m) continue;
+    const leading = m[1] ?? '';
+    const indent = leading.replace('-', ' ').length;
+    const key = (m[2] ?? '').replace(/^['"]|['"]$/g, '').toLowerCase();
+
+    while (stack.length > 0 && stack[stack.length - 1]!.indent >= indent) {
+      stack.pop();
+    }
+    stack.push({ indent, key });
+
+    if (key === leaf && fallbackIdx === -1) {
+      fallbackIdx = i;
+    }
+
+    if (stack.length >= segments.length) {
+      const tail = stack.slice(stack.length - segments.length);
+      if (tail.every((entry, idx) => entry.key === segments[idx])) {
+        return i;
+      }
+    }
+  }
+  return fallbackIdx;
+}
+
+export function YamlViewer({
+  yaml,
+  writeModeActive,
+  highlightPath = null,
+  externalDraft = null,
+  onPreviewApplyYaml,
+  onExplainYaml,
+}: YamlViewerProps) {
   const [search, setSearch] = useState('');
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(yaml);
+  const [draftAttribution, setDraftAttribution] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const handledDraftSeqRef = useRef(0);
+  const highlightLineRef = useRef<HTMLDivElement>(null);
 
   // Sync draft and exit edit mode whenever live YAML updates (e.g. after apply or refresh)
   useEffect(() => {
     setDraft(yaml);
     setEditing(false);
+    setDraftAttribution(null);
   }, [yaml]);
+
+  // Accept AI-proposed YAML draft into editor with explicit untrusted-draft banner
+  useEffect(() => {
+    if (externalDraft && externalDraft.seq > handledDraftSeqRef.current) {
+      handledDraftSeqRef.current = externalDraft.seq;
+      setDraft(externalDraft.yaml);
+      setDraftAttribution(externalDraft.attribution);
+      setEditing(true);
+    }
+  }, [externalDraft]);
+
+  useEffect(() => {
+    if (highlightPath && highlightLineRef.current) {
+      highlightLineRef.current.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    }
+  }, [highlightPath]);
 
   // Support Ctrl+F inside YamlViewer to focus manifest search directly
   useEffect(() => {
@@ -145,6 +216,10 @@ export function YamlViewer({ yaml, writeModeActive, onPreviewApplyYaml }: YamlVi
   }, [editing]);
 
   const parsedLines = useMemo(() => parseYamlLines(yaml), [yaml]);
+  const citedLineIndex = useMemo(
+    () => findCitedYamlLine(parsedLines, highlightPath),
+    [parsedLines, highlightPath],
+  );
   const query = search.trim();
   const qLower = query.toLowerCase();
 
@@ -194,6 +269,12 @@ export function YamlViewer({ yaml, writeModeActive, onPreviewApplyYaml }: YamlVi
             Editing manifest draft (dry-run previewed before apply)
           </span>
         )}
+        {onExplainYaml && !editing && (
+          <button type="button" className="btn btn-ai" onClick={onExplainYaml}>
+            <BrainCircuit size={14} aria-hidden="true" />
+            Explain
+          </button>
+        )}
         <button type="button" className="btn" onClick={handleCopy}>
           {copied ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
           {copied ? 'Copied' : 'Copy'}
@@ -210,6 +291,15 @@ export function YamlViewer({ yaml, writeModeActive, onPreviewApplyYaml }: YamlVi
         </button>
       </div>
 
+      {editing && draftAttribution && (
+        <div className="state-banner warning" role="status" style={{ fontSize: '0.78rem' }}>
+          <span>
+            <strong>Untrusted AI draft ({draftAttribution}).</strong> Review every line carefully and verify via
+            server-side dry-run preview before applying.
+          </span>
+        </div>
+      )}
+
       {editing ? (
         <>
           <textarea
@@ -220,7 +310,14 @@ export function YamlViewer({ yaml, writeModeActive, onPreviewApplyYaml }: YamlVi
             onChange={(e) => setDraft(e.target.value)}
           />
           <div className="toolbar-row" style={{ justifyContent: 'flex-end' }}>
-            <button type="button" className="btn" onClick={() => setEditing(false)}>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => {
+                setEditing(false);
+                setDraftAttribution(null);
+              }}
+            >
               Cancel edit
             </button>
             <button
@@ -228,7 +325,7 @@ export function YamlViewer({ yaml, writeModeActive, onPreviewApplyYaml }: YamlVi
               className="btn btn-primary"
               disabled={!writeModeActive || draft === yaml}
               title={!writeModeActive ? 'Enable Write Mode to apply YAML changes' : undefined}
-              onClick={() => onPreviewApplyYaml(draft)}
+              onClick={() => onPreviewApplyYaml(draft, draftAttribution)}
             >
               Preview YAML apply
             </button>
@@ -238,8 +335,13 @@ export function YamlViewer({ yaml, writeModeActive, onPreviewApplyYaml }: YamlVi
         <div className="code-box" style={{ flex: 1, margin: 0, minHeight: 240 }}>
           {parsedLines.map((parsed, i) => {
             const isMatch = Boolean(qLower && parsed.raw.toLowerCase().includes(qLower));
+            const isCited = i === citedLineIndex;
             return (
-              <div key={i} className={`yaml-line${isMatch ? ' match' : ''}`}>
+              <div
+                key={i}
+                ref={isCited ? highlightLineRef : undefined}
+                className={`yaml-line${isMatch ? ' match' : ''}${isCited ? ' ai-citation-highlight' : ''}`}
+              >
                 <span className="yaml-lineno" aria-hidden="true">
                   {i + 1}
                 </span>

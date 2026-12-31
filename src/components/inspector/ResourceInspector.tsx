@@ -6,9 +6,12 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from 'react';
 import {
+  ArrowLeft,
+  BrainCircuit,
   Check,
   ChevronDown,
   ChevronUp,
+  Columns2,
   Copy,
   Eye,
   EyeOff,
@@ -26,27 +29,45 @@ import {
 import { getApi } from '@/api/client';
 import { HealthBadge } from '@/components/StatusBadge';
 import { RequestStateBanner } from '@/components/RequestStateBanner';
+import { AiContextManifest } from '@/components/ai/AiContextManifest';
+import { AiAnalysisCard, formatShellCommand } from '@/components/ai/AiAnalysisCard';
+import { useAiSession } from '@/components/ai/useAiSession';
 import { YamlViewer } from './YamlViewer';
 import { LogViewer } from './LogViewer';
 import { TerminalPane } from './TerminalPane';
 import type {
+  AiAttachmentSpec,
+  AiAvailability,
+  AiCitation,
+  AiTaskKind,
   ErrorDetail,
   Generation,
+  LogLine,
   MutationRequest,
   RequestState,
   ResourceDetail,
   ResourceRef,
 } from '@/types/ipc';
-import { formatAge } from '@/types/ipc';
+import { detectGitOpsOwner, formatAge } from '@/types/ipc';
 
-export type InspectorTab = 'overview' | 'yaml' | 'events' | 'logs' | 'debug' | 'actions';
+export type InspectorTab = 'overview' | 'yaml' | 'events' | 'logs' | 'debug' | 'actions' | 'ai';
 export type InspectorDock = 'right' | 'bottom';
+
+export interface InspectorAiTrigger {
+  seq: number;
+  taskKind: AiTaskKind;
+  prompt: string;
+  extraAttachments?: AiAttachmentSpec[];
+}
 
 interface ResourceInspectorProps {
   target: ResourceRef | null;
   generation: Generation;
+  aiGeneration?: Generation;
   writeModeActive: boolean;
   isOffline?: boolean;
+  aiAvailability?: AiAvailability;
+  aiTrigger?: InspectorAiTrigger | null;
   dock: InspectorDock;
   maximized: boolean;
   width: number;
@@ -63,6 +84,9 @@ interface ResourceInspectorProps {
   onResizeHeight: (nextHeight: number, commit?: boolean) => void;
   onClose: () => void;
   onPreviewMutation: (req: MutationRequest) => void;
+  onAiStreamController?: (streaming: boolean, stop: () => void) => void;
+  onOpenAiSettings?: () => void;
+  onExplainRbacDenial?: (reason: string) => void;
 }
 
 const DEFAULT_WIDTH = 540;
@@ -75,8 +99,11 @@ const MAIN_MIN_HEIGHT_AND_SPLITTER = 170;
 export function ResourceInspector({
   target,
   generation,
+  aiGeneration,
   writeModeActive,
   isOffline = false,
+  aiAvailability = 'unconfigured',
+  aiTrigger = null,
   dock,
   maximized,
   width,
@@ -93,6 +120,9 @@ export function ResourceInspector({
   onResizeHeight,
   onClose,
   onPreviewMutation,
+  onAiStreamController,
+  onOpenAiSettings,
+  onExplainRbacDenial,
 }: ResourceInspectorProps) {
   const [tab, setTab] = useState<InspectorTab>('overview');
   const [state, setState] = useState<RequestState>('idle');
@@ -104,6 +134,47 @@ export function ResourceInspector({
   const [copiedName, setCopiedName] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [dragBadgeText, setDragBadgeText] = useState<string | null>(null);
+
+  // Optional AI session & evidence-jump state (zero work when aiAvailability !== 'ready')
+  const aiReady = aiAvailability === 'ready';
+  const effectiveAiGen = aiGeneration ?? generation;
+  const aiSession = useAiSession(target?.contextId ?? null, effectiveAiGen);
+  const [aiPromptInput, setAiPromptInput] = useState('');
+  const [aiTaskKind, setAiTaskKind] = useState<AiTaskKind>('diagnoseIncident');
+  const [splitEvidence, setSplitEvidence] = useState(false);
+  const [splitEvidenceTab, setSplitEvidenceTab] = useState<'logs' | 'yaml' | 'events'>('yaml');
+  const [citationReturn, setCitationReturn] = useState<{ label: string } | null>(null);
+  const [highlightLogSeq, setHighlightLogSeq] = useState<number | null>(null);
+  const [highlightYamlPath, setHighlightYamlPath] = useState<string | null>(null);
+  const [highlightEventReason, setHighlightEventReason] = useState<string | null>(null);
+  const [yamlExternalDraft, setYamlExternalDraft] = useState<{
+    yaml: string;
+    seq: number;
+    attribution: string;
+  } | null>(null);
+  const [execPrefill, setExecPrefill] = useState<{
+    command: string;
+    container?: string | null;
+    seq: number;
+  } | null>(null);
+  const handledAiTriggerSeqRef = useRef(0);
+  const localDraftSeqRef = useRef(0);
+  const aiTabBtnRef = useRef<HTMLButtonElement>(null);
+
+  const { stopStream: stopAiStream, clear: clearAiSession } = aiSession;
+  const aiStreaming = aiSession.state.streaming;
+  useEffect(() => {
+    onAiStreamController?.(aiStreaming, () => {
+      void stopAiStream();
+    });
+  }, [aiStreaming, stopAiStream, onAiStreamController]);
+
+  useEffect(() => {
+    if (!aiReady && tab === 'ai') {
+      setTab('overview');
+      void clearAiSession();
+    }
+  }, [aiReady, tab, clearAiSession]);
 
   const splitterRef = useRef<HTMLDivElement>(null);
   const asideRef = useRef<HTMLElement>(null);
@@ -187,6 +258,11 @@ export function ResourceInspector({
     const identityChanged = prevTargetIdentityRef.current !== targetIdentity;
     if (identityChanged) {
       prevTargetIdentityRef.current = targetIdentity;
+      void aiSession.clear();
+      setCitationReturn(null);
+      setHighlightLogSeq(null);
+      setHighlightYamlPath(null);
+      setHighlightEventReason(null);
       // P0-2: Never carry Actions or Exec & Ports across resource transitions; reset to Overview
       // unless this exact selection came with a fresh explicit tab jump (handled right below).
       const hasFreshTabRequest =
@@ -210,11 +286,36 @@ export function ResourceInspector({
       handledTabReqSeqRef.current = tabRequestSeq;
       if ((requestedTab === 'logs' || requestedTab === 'debug') && target.kind !== 'Pod') {
         setTab('overview');
+      } else if (requestedTab === 'ai' && !aiReady) {
+        setTab('overview');
       } else {
         setTab(requestedTab);
       }
     }
-  }, [target, targetIdentity, requestedTab, tabRequestSeq]);
+  }, [target, targetIdentity, requestedTab, tabRequestSeq, aiReady]);
+
+  // Handle external AI triggers (from Incident Lens / Dependency Map / Ctrl+Shift+A)
+  useEffect(() => {
+    if (!aiReady || !target || !aiTrigger) return;
+    if (aiTrigger.seq <= handledAiTriggerSeqRef.current) return;
+    handledAiTriggerSeqRef.current = aiTrigger.seq;
+    setTab('ai');
+    setAiTaskKind(aiTrigger.taskKind);
+    setAiPromptInput(aiTrigger.prompt);
+    const attachments: AiAttachmentSpec[] = [
+      { kind: 'resourceSummary', target },
+      { kind: 'resourceEvents', target },
+      ...(target.kind !== 'Secret' ? [{ kind: 'resourceYaml' as const, target }] : []),
+      ...(aiTrigger.extraAttachments ?? []),
+    ];
+    void aiSession.prepare({
+      contextId: target.contextId,
+      generation: effectiveAiGen,
+      taskKind: aiTrigger.taskKind,
+      userPrompt: aiTrigger.prompt,
+      attachments,
+    });
+  }, [aiReady, target, aiTrigger, effectiveAiGen, aiSession]);
 
   if (!target) return null;
 
@@ -243,7 +344,73 @@ export function ResourceInspector({
         ]
       : []),
     { id: 'actions', label: 'Actions' },
+    ...(aiReady ? [{ id: 'ai' as const, label: 'AI' }] : []),
   ];
+
+  const triggerResourceAi = (
+    taskKind: AiTaskKind,
+    prompt: string,
+    extraAttachments: AiAttachmentSpec[] = [],
+    includeYaml = effectiveKind !== 'Secret',
+  ) => {
+    if (!aiReady) return;
+    setTab('ai');
+    setAiTaskKind(taskKind);
+    setAiPromptInput(prompt);
+    const attachments: AiAttachmentSpec[] = [
+      { kind: 'resourceSummary', target: resolvedRef },
+      { kind: 'resourceEvents', target: resolvedRef },
+      ...(includeYaml ? [{ kind: 'resourceYaml' as const, target: resolvedRef }] : []),
+      ...extraAttachments,
+    ];
+    void aiSession.prepare({
+      contextId: resolvedRef.contextId,
+      generation: effectiveAiGen,
+      taskKind,
+      userPrompt: prompt,
+      attachments,
+    });
+  };
+
+  const handleCitationJump = (cite: AiCitation) => {
+    if (!cite.verified) return;
+    setCitationReturn({ label: cite.targetLabel });
+    if (cite.kind === 'log' && cite.logSeq != null && isPod) {
+      setHighlightLogSeq(cite.logSeq);
+      if (maximized && splitEvidence) {
+        setSplitEvidenceTab('logs');
+      } else {
+        setTab('logs');
+      }
+    } else if (cite.kind === 'yaml' && cite.yamlPath) {
+      setHighlightYamlPath(cite.yamlPath);
+      if (maximized && splitEvidence) {
+        setSplitEvidenceTab('yaml');
+      } else {
+        setTab('yaml');
+      }
+    } else if (cite.kind === 'event' && cite.eventReason) {
+      setHighlightEventReason(cite.eventReason);
+      if (maximized && splitEvidence) {
+        setSplitEvidenceTab('events');
+      } else {
+        setTab('events');
+      }
+    } else if (cite.kind === 'resource' && cite.resourceKind && cite.resourceName && onSelectSibling) {
+      const matched = siblingRefs.find(
+        (r) =>
+          r.kind.toLowerCase() === cite.resourceKind?.toLowerCase() &&
+          r.name.toLowerCase() === cite.resourceName?.toLowerCase(),
+      );
+      if (matched) {
+        onSelectSibling(matched);
+      }
+    }
+  };
+
+  const gitOpsOwner = detail
+    ? detectGitOpsOwner(detail.summary.labels, detail.summary.annotations)
+    : null;
 
   const getMaxDimension = (): number => {
     const parent = splitterRef.current?.parentElement;
@@ -605,6 +772,7 @@ export function ResourceInspector({
           {tabs.map((t) => (
             <button
               key={t.id}
+              ref={t.id === 'ai' ? aiTabBtnRef : undefined}
               id={`inspector-tab-${t.id}`}
               type="button"
               role="tab"
@@ -613,10 +781,38 @@ export function ResourceInspector({
               className="tab-btn"
               onClick={() => setTab(t.id)}
             >
-              {t.label}
+              {t.id === 'ai' ? (
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                  <BrainCircuit size={13} aria-hidden="true" style={{ color: 'var(--isakoso-ai-icon)' }} />
+                  {t.label}
+                </span>
+              ) : (
+                t.label
+              )}
             </button>
           ))}
         </div>
+
+        {aiReady && citationReturn && tab !== 'ai' && (
+          <div className="ai-return-breadcrumb" style={{ margin: '8px 14px 0', flexShrink: 0 }}>
+            <span>
+              Jumped from AI citation: <strong className="mono">{citationReturn.label}</strong>
+            </span>
+            <button
+              type="button"
+              className="btn btn-ai"
+              style={{ padding: '2px 8px', minHeight: 24, fontSize: '0.75rem' }}
+              onClick={() => {
+                setTab('ai');
+                setCitationReturn(null);
+                window.setTimeout(() => aiTabBtnRef.current?.focus(), 0);
+              }}
+            >
+              <ArrowLeft size={12} aria-hidden="true" />
+              Back to AI Analysis
+            </button>
+          </div>
+        )}
 
         <div
           id="inspector-tabpanel"
@@ -630,10 +826,35 @@ export function ResourceInspector({
             scopeText={target.namespace ? `namespace ${target.namespace}` : 'cluster scope'}
             error={error}
             onRetry={() => void loadDetail()}
+            onExplainRbac={
+              aiReady && state === 'unauthorized' && onExplainRbacDenial
+                ? () =>
+                    onExplainRbacDenial(
+                      error?.message ?? `403 Forbidden reading ${effectiveKind}/${target.name}`,
+                    )
+                : undefined
+            }
           />
 
           {detail && tab === 'overview' && (
             <>
+              {aiReady && (detail.summary.health === 'danger' || detail.summary.health === 'warning') && (
+                <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                  <button
+                    type="button"
+                    className="btn btn-ai"
+                    onClick={() =>
+                      triggerResourceAi(
+                        'diagnoseIncident',
+                        `Diagnose why ${effectiveKind} '${target.name}' is in state '${detail.summary.statusLabel}' and propose safe next checks.`,
+                      )
+                    }
+                  >
+                    <BrainCircuit size={14} aria-hidden="true" />
+                    Diagnose {effectiveKind}
+                  </button>
+                </div>
+              )}
               <div className="card" style={{ padding: 12 }}>
                 <div className="kv-grid-2col">
                   <div className="kv-pair">
@@ -871,7 +1092,20 @@ export function ResourceInspector({
               key={targetInstanceKey}
               yaml={detail.yaml}
               writeModeActive={writeModeActive && effectiveKind !== 'Secret' && !isOffline}
-              onPreviewApplyYaml={(editedYaml) =>
+              highlightPath={highlightYamlPath}
+              externalDraft={yamlExternalDraft}
+              onExplainYaml={
+                aiReady && effectiveKind !== 'Secret'
+                  ? () =>
+                      triggerResourceAi(
+                        'explainResource',
+                        `Explain this ${effectiveKind} '${target.name}' YAML spec, operational risks, and any misconfigurations.`,
+                        [],
+                        true,
+                      )
+                  : undefined
+              }
+              onPreviewApplyYaml={(editedYaml, aiAttribution) =>
                 onPreviewMutation({
                   contextId: resolvedRef.contextId,
                   target: resolvedRef,
@@ -880,6 +1114,7 @@ export function ResourceInspector({
                   yamlContent: editedYaml,
                   configMapData: null,
                   targetRevision: null,
+                  aiAttribution: aiAttribution ?? null,
                 })
               }
             />
@@ -887,25 +1122,53 @@ export function ResourceInspector({
 
           {detail && tab === 'events' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              {aiReady && detail.events.length > 0 && (
+                <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                  <button
+                    type="button"
+                    className="btn btn-ai"
+                    onClick={() =>
+                      triggerResourceAi(
+                        'diagnoseIncident',
+                        `Explain the Kubernetes Events for ${effectiveKind} '${target.name}' and identify the root cause.`,
+                        [],
+                        false,
+                      )
+                    }
+                  >
+                    <BrainCircuit size={14} aria-hidden="true" />
+                    Explain Events
+                  </button>
+                </div>
+              )}
               {detail.events.length === 0 ? (
                 <div className="empty-state" style={{ padding: 16 }}>
                   <p>No Kubernetes events recorded for this resource.</p>
                 </div>
               ) : (
-                detail.events.map((ev) => (
-                  <div key={ev.uid} className="card" style={{ padding: 10, fontSize: '0.8rem' }}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                      <HealthBadge
-                        health={ev.eventType === 'Warning' ? 'warning' : 'info'}
-                        label={`${ev.eventType}: ${ev.reason}`}
-                      />
-                      <span className="tabular" style={{ color: 'var(--isakoso-ink-muted)' }}>
-                        x{ev.count}
-                      </span>
+                detail.events.map((ev) => {
+                  const isCited =
+                    highlightEventReason !== null &&
+                    ev.reason.toLowerCase() === highlightEventReason.toLowerCase();
+                  return (
+                    <div
+                      key={ev.uid}
+                      className={`card${isCited ? ' ai-citation-highlight' : ''}`}
+                      style={{ padding: 10, fontSize: '0.8rem' }}
+                    >
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                        <HealthBadge
+                          health={ev.eventType === 'Warning' ? 'warning' : 'info'}
+                          label={`${ev.eventType}: ${ev.reason}`}
+                        />
+                        <span className="tabular" style={{ color: 'var(--isakoso-ink-muted)' }}>
+                          x{ev.count}
+                        </span>
+                      </div>
+                      <p style={{ margin: '6px 0 0' }}>{ev.message}</p>
                     </div>
-                    <p style={{ margin: '6px 0 0' }}>{ev.message}</p>
-                  </div>
-                ))
+                  );
+                })
               )}
             </div>
           )}
@@ -918,6 +1181,27 @@ export function ResourceInspector({
               namespace={resolvedRef.namespace}
               podName={resolvedRef.name}
               containers={detail.summary.containers}
+              highlightSeq={highlightLogSeq}
+              onExplainLogs={
+                aiReady
+                  ? (payload: { container: string | null; previous: boolean; lines: LogLine[] }) =>
+                      triggerResourceAi(
+                        'analyzeLogs',
+                        `Analyze these ${payload.previous ? 'previous ' : ''}container logs from Pod '${resolvedRef.name}' and isolate the primary error chain with [Log L<seq>] citations.`,
+                        [
+                          {
+                            kind: 'podLogs',
+                            namespace: resolvedRef.namespace!,
+                            podName: resolvedRef.name,
+                            container: payload.container,
+                            previous: payload.previous,
+                            lines: payload.lines,
+                          },
+                        ],
+                        false,
+                      )
+                  : undefined
+              }
             />
           )}
 
@@ -930,6 +1214,7 @@ export function ResourceInspector({
               containers={detail.summary.containers}
               writeModeActive={writeModeActive}
               isOffline={isOffline}
+              prefillCommand={execPrefill}
             />
           )}
 
@@ -1088,6 +1373,223 @@ export function ResourceInspector({
                   Preview delete {target.name}
                 </button>
               </section>
+            </div>
+          )}
+
+          {aiReady && tab === 'ai' && (
+            <div className={`ai-split-evidence${maximized && splitEvidence ? ' active' : ''}`}>
+              <div className="ai-split-col">
+                <div className="toolbar-row" style={{ justifyContent: 'space-between' }}>
+                  <div className="toolbar-row">
+                    <button
+                      type="button"
+                      className="btn btn-ai"
+                      disabled={aiSession.state.preparing || aiSession.state.streaming}
+                      onClick={() =>
+                        triggerResourceAi(
+                          'diagnoseIncident',
+                          `Diagnose ${effectiveKind} '${target.name}' status, conditions, and Warning events.`,
+                        )
+                      }
+                    >
+                      <BrainCircuit size={13} aria-hidden="true" />
+                      Diagnose {effectiveKind}
+                    </button>
+                    {effectiveKind !== 'Secret' && (
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={aiSession.state.preparing || aiSession.state.streaming}
+                        onClick={() =>
+                          triggerResourceAi(
+                            'explainResource',
+                            `Explain the YAML spec and configuration of ${effectiveKind} '${target.name}'.`,
+                            [],
+                            true,
+                          )
+                        }
+                      >
+                        Explain YAML
+                      </button>
+                    )}
+                  </div>
+
+                  {maximized && (
+                    <button
+                      type="button"
+                      className={splitEvidence ? 'btn btn-toggle-active' : 'btn'}
+                      aria-pressed={splitEvidence}
+                      onClick={() => setSplitEvidence((v) => !v)}
+                    >
+                      <Columns2 size={13} aria-hidden="true" />
+                      Split with Evidence
+                    </button>
+                  )}
+                </div>
+
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <textarea
+                    className="input"
+                    rows={2}
+                    style={{ flex: 1, resize: 'vertical', fontSize: '0.8rem' }}
+                    aria-label="Ask AI about this resource"
+                    placeholder={`Ask about ${effectiveKind}/${target.name} (Ctrl+Enter to prepare context)...`}
+                    value={aiPromptInput}
+                    onChange={(e) => setAiPromptInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && aiPromptInput.trim()) {
+                        e.preventDefault();
+                        triggerResourceAi(aiTaskKind, aiPromptInput.trim());
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-ai"
+                    style={{ alignSelf: 'flex-end' }}
+                    disabled={
+                      !aiPromptInput.trim() ||
+                      aiSession.state.preparing ||
+                      aiSession.state.streaming
+                    }
+                    onClick={() => triggerResourceAi(aiTaskKind, aiPromptInput.trim())}
+                  >
+                    <BrainCircuit size={13} aria-hidden="true" />
+                    {aiSession.state.preparing ? 'Preparing...' : 'Prepare'}
+                  </button>
+                </div>
+
+                {aiSession.state.manifest &&
+                  !aiSession.state.manifestConsumed &&
+                  !aiSession.state.streaming &&
+                  !aiSession.state.result && (
+                  <AiContextManifest
+                    manifest={aiSession.state.manifest}
+                    sending={aiSession.state.streaming}
+                    onToggleAttachment={(id, enabled) => void aiSession.toggleAttachment(id, enabled)}
+                    onToggleScrubPii={(enabled) => void aiSession.toggleScrubPii(enabled)}
+                    onSend={() =>
+                      aiSession.state.manifest && void aiSession.sendManifest(aiSession.state.manifest)
+                    }
+                    onCancel={() => void aiSession.clear()}
+                  />
+                )}
+
+                {(aiSession.state.streaming ||
+                  aiSession.state.result ||
+                  aiSession.state.streamText ||
+                  aiSession.state.errorDetail) && (
+                  <AiAnalysisCard
+                    title={`${effectiveKind}/${target.name}`}
+                    modelLabel={aiSession.state.manifest?.model}
+                    endpointHost={aiSession.state.manifest?.endpointHost}
+                    streaming={aiSession.state.streaming}
+                    streamText={aiSession.state.streamText}
+                    streamReasoning={aiSession.state.streamReasoning}
+                    result={aiSession.state.result}
+                    errorState={aiSession.state.errorState}
+                    errorDetail={aiSession.state.errorDetail}
+                    usage={aiSession.state.usage}
+                    durationMs={aiSession.state.durationMs}
+                    truncated={aiSession.state.truncated}
+                    isStaleGeneration={
+                      aiSession.state.startedGeneration !== null &&
+                      aiSession.state.startedGeneration !== effectiveAiGen
+                    }
+                    gitOpsOwner={gitOpsOwner}
+                    onStop={() => void aiSession.stopStream()}
+                    onRegenerate={() => void aiSession.regenerate()}
+                    onClear={() => void aiSession.clear()}
+                    onClickCitation={handleCitationJump}
+                    onOpenYamlDraft={
+                      effectiveKind !== 'Secret'
+                        ? (yamlText) => {
+                            const attr = [
+                              aiSession.state.manifest?.endpointHost,
+                              aiSession.state.manifest?.model,
+                            ]
+                              .filter(Boolean)
+                              .join('/');
+                            setYamlExternalDraft({
+                              yaml: yamlText,
+                              seq: ++localDraftSeqRef.current,
+                              attribution: attr || 'AI Assistant',
+                            });
+                            setTab('yaml');
+                          }
+                        : undefined
+                    }
+                    onPreviewDraftMutation={(req) => onPreviewMutation(req)}
+                    onLoadDiagnosticExec={
+                      isPod
+                        ? (_ns, _pod, container, command) => {
+                            setExecPrefill({
+                              command: formatShellCommand(command),
+                              container,
+                              seq: ++localDraftSeqRef.current,
+                            });
+                            setTab('debug');
+                          }
+                        : undefined
+                    }
+                    onOpenSettings={onOpenAiSettings}
+                  />
+                )}
+              </div>
+
+              {maximized && splitEvidence && detail && (
+                <div
+                  className="ai-split-col"
+                  style={{ borderLeft: '1px solid var(--isakoso-border-subtle)', paddingLeft: 12 }}
+                >
+                  <div className="segmented-group" role="group" aria-label="Evidence panel view">
+                    {(['yaml', 'events', ...(isPod ? (['logs'] as const) : [])] as const).map((evTab) => (
+                      <button
+                        key={evTab}
+                        type="button"
+                        className="segmented-btn"
+                        aria-pressed={splitEvidenceTab === evTab}
+                        onClick={() => setSplitEvidenceTab(evTab)}
+                      >
+                        {evTab === 'yaml' ? 'YAML' : evTab === 'events' ? 'Events' : 'Logs'}
+                      </button>
+                    ))}
+                  </div>
+                  {splitEvidenceTab === 'yaml' && (
+                    <YamlViewer
+                      key={`split-yaml-${targetInstanceKey}`}
+                      yaml={detail.yaml}
+                      writeModeActive={false}
+                      highlightPath={highlightYamlPath}
+                      onPreviewApplyYaml={() => {}}
+                    />
+                  )}
+                  {splitEvidenceTab === 'events' && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                      {detail.events.map((ev) => (
+                        <div key={ev.uid} className="card" style={{ padding: 8, fontSize: '0.78rem' }}>
+                          <HealthBadge
+                            health={ev.eventType === 'Warning' ? 'warning' : 'info'}
+                            label={`${ev.eventType}: ${ev.reason}`}
+                          />
+                          <p style={{ margin: '4px 0 0' }}>{ev.message}</p>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  {splitEvidenceTab === 'logs' && isPod && resolvedRef.namespace && (
+                    <LogViewer
+                      key={`split-logs-${targetInstanceKey}`}
+                      contextId={resolvedRef.contextId}
+                      generation={generation}
+                      namespace={resolvedRef.namespace}
+                      podName={resolvedRef.name}
+                      containers={detail.summary.containers}
+                      highlightSeq={highlightLogSeq}
+                    />
+                  )}
+                </div>
+              )}
             </div>
           )}
         </div>

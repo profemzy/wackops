@@ -793,6 +793,45 @@ impl DemoCluster {
             mode_label: "View-only (Demo fixture Helm v3 releases)".into(),
         })
     }
+
+    pub fn helm_revisions(
+        &self,
+        namespace: &str,
+        release_name: &str,
+    ) -> Result<Vec<HelmReleaseSummary>, String> {
+        if self.rbac_restricted {
+            return Err("403 Forbidden: Restricted ServiceAccount cannot list Secrets for Helm v3 release revisions.".into());
+        }
+        let Some(latest) = self
+            .helm_releases
+            .iter()
+            .find(|r| r.namespace == namespace && r.name == release_name)
+            .cloned()
+        else {
+            return Ok(Vec::new());
+        };
+        let mut out = vec![latest.clone()];
+        if latest.revision > 1 {
+            let mut prev = latest.clone();
+            prev.revision = latest.revision - 1;
+            prev.status = "superseded".into();
+            prev.description = "Previous revision (demo fixture)".into();
+            prev.chart_version = format!("{}-prev", latest.chart_version);
+            prev.values_json = Some(
+                serde_json::json!({
+                    "replicaCount": 1,
+                    "image": { "tag": "1.13.0" }
+                })
+                .to_string(),
+            );
+            prev.manifest_yaml = Some(format!(
+                "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: {}\n  namespace: {}\nspec:\n  replicas: 1\n",
+                latest.name, latest.namespace
+            ));
+            out.push(prev);
+        }
+        Ok(out)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

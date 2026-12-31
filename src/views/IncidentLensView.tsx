@@ -1,13 +1,19 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowRight, ChevronDown, ChevronRight, Eye, RefreshCw, ShieldAlert, Sparkles } from 'lucide-react';
+import { ArrowRight, BrainCircuit, ChevronDown, ChevronRight, Eye, RefreshCw, ShieldAlert, Sparkles } from 'lucide-react';
 import { getApi } from '@/api/client';
 import { HealthBadge } from '@/components/StatusBadge';
 import { RequestStateBanner } from '@/components/RequestStateBanner';
+import { AiContextManifest } from '@/components/ai/AiContextManifest';
+import { AiAnalysisCard } from '@/components/ai/AiAnalysisCard';
+import { useAiSession } from '@/components/ai/useAiSession';
 import type {
+  AiAvailability,
+  AiCitation,
   ContextInfo,
   ErrorDetail,
   Generation,
   IncidentFinding,
+  MutationRequest,
   NamespaceScope,
   RequestState,
   ResourceRef,
@@ -17,9 +23,14 @@ import { allowsNumericCount, scopeLabel } from '@/types/ipc';
 interface IncidentLensViewProps {
   context: ContextInfo | null;
   generation: Generation;
+  aiGeneration?: Generation;
   scope: NamespaceScope;
   selectedUid?: string | null;
+  aiAvailability?: AiAvailability;
   onSelectResource: (ref: ResourceRef) => void;
+  onExplainIncident?: (finding: IncidentFinding) => void;
+  onPreviewMutation?: (req: MutationRequest) => void;
+  onOpenAiSettings?: () => void;
   onFreshness?: (
     contextId: string,
     state: RequestState,
@@ -56,11 +67,19 @@ function hygieneItemTarget(f: IncidentFinding): string {
 export function IncidentLensView({
   context,
   generation,
+  aiGeneration,
   scope,
   selectedUid = null,
+  aiAvailability = 'unconfigured',
   onSelectResource,
+  onExplainIncident,
+  onPreviewMutation,
+  onOpenAiSettings,
   onFreshness,
 }: IncidentLensViewProps) {
+  const aiReady = aiAvailability === 'ready';
+  const effectiveAiGen = aiGeneration ?? generation;
+  const aiSession = useAiSession(context?.id ?? null, effectiveAiGen);
   const [state, setState] = useState<RequestState>('idle');
   const [findings, setFindings] = useState<IncidentFinding[]>([]);
   const [error, setError] = useState<ErrorDetail | null>(null);
@@ -192,10 +211,31 @@ export function IncidentLensView({
             <strong>{scopeLabel(scope)}</strong>.
           </p>
         </div>
-        <button type="button" className="btn" onClick={() => void load()} disabled={!context}>
-          <RefreshCw size={14} aria-hidden="true" />
-          Re-analyze
-        </button>
+        <div className="toolbar-row">
+          {aiReady && totalIncidents > 0 && context && (
+            <button
+              type="button"
+              className="btn btn-ai"
+              disabled={aiSession.state.preparing || aiSession.state.streaming}
+              onClick={() =>
+                void aiSession.prepare({
+                  contextId: context.id,
+                  generation: effectiveAiGen,
+                  taskKind: 'diagnoseIncident',
+                  userPrompt: `Synthesize the ${incidents.length} active runtime incident(s) in ${scopeLabel(scope)}, group correlated failures, and prioritize safe investigation steps.`,
+                  attachments: [{ kind: 'incidents', findings: incidents }],
+                })
+              }
+            >
+              <BrainCircuit size={14} aria-hidden="true" />
+              Synthesize Incidents
+            </button>
+          )}
+          <button type="button" className="btn" onClick={() => void load()} disabled={!context}>
+            <RefreshCw size={14} aria-hidden="true" />
+            Re-analyze
+          </button>
+        </div>
       </div>
 
       <div className="toolbar-row">
@@ -257,6 +297,78 @@ export function IncidentLensView({
         onRetry={() => void load()}
       />
 
+      {aiReady &&
+        aiSession.state.manifest &&
+        !aiSession.state.manifestConsumed &&
+        !aiSession.state.streaming &&
+        !aiSession.state.result && (
+          <AiContextManifest
+            manifest={aiSession.state.manifest}
+            sending={aiSession.state.streaming}
+            onToggleAttachment={(id, enabled) => void aiSession.toggleAttachment(id, enabled)}
+            onToggleScrubPii={(enabled) => void aiSession.toggleScrubPii(enabled)}
+            onSend={() =>
+              aiSession.state.manifest && void aiSession.sendManifest(aiSession.state.manifest)
+            }
+            onCancel={() => void aiSession.clear()}
+          />
+        )}
+
+      {aiReady &&
+        (aiSession.state.streaming ||
+          aiSession.state.result ||
+          aiSession.state.streamText ||
+          aiSession.state.errorDetail) && (
+          <AiAnalysisCard
+            title={`Incident Synthesis (${scopeLabel(scope)})`}
+            modelLabel={aiSession.state.manifest?.model}
+            endpointHost={aiSession.state.manifest?.endpointHost}
+            streaming={aiSession.state.streaming}
+            streamText={aiSession.state.streamText}
+            streamReasoning={aiSession.state.streamReasoning}
+            result={aiSession.state.result}
+            errorState={aiSession.state.errorState}
+            errorDetail={aiSession.state.errorDetail}
+            usage={aiSession.state.usage}
+            durationMs={aiSession.state.durationMs}
+            truncated={aiSession.state.truncated}
+            isStaleGeneration={
+              aiSession.state.startedGeneration !== null &&
+              aiSession.state.startedGeneration !== effectiveAiGen
+            }
+            onStop={() => void aiSession.stopStream()}
+            onRegenerate={() => void aiSession.regenerate()}
+            onClear={() => void aiSession.clear()}
+            onClickCitation={(cite: AiCitation) => {
+              if (cite.kind === 'resource' && cite.resourceKind && cite.resourceName) {
+                const match = findings.find(
+                  (f) =>
+                    f.target.kind.toLowerCase() === cite.resourceKind?.toLowerCase() &&
+                    f.target.name.toLowerCase() === cite.resourceName?.toLowerCase(),
+                );
+                if (match) onSelectResource(match.target);
+              }
+            }}
+            onPreviewDraftMutation={
+              onPreviewMutation
+                ? (req) => {
+                    const ctxId = req.contextId || context?.id || '';
+                    if (!ctxId) return;
+                    onPreviewMutation({
+                      ...req,
+                      contextId: ctxId,
+                      target: {
+                        ...req.target,
+                        contextId: req.target.contextId || ctxId,
+                      },
+                    });
+                  }
+                : undefined
+            }
+            onOpenSettings={onOpenAiSettings}
+          />
+        )}
+
       {allowsNumericCount(state) && (
         <>
           {(categoryFilter === 'all' || categoryFilter === 'incident') && (
@@ -302,15 +414,28 @@ export function IncidentLensView({
                             x{f.occurrenceCount}
                           </span>
                         </div>
-                        <button
-                          type="button"
-                          className="btn"
-                          aria-label={`Inspect ${f.target.kind} ${f.target.name}`}
-                          onClick={() => onSelectResource(f.target)}
-                        >
-                          <Eye size={13} aria-hidden="true" />
-                          Inspect {f.target.kind}/{f.target.name}
-                        </button>
+                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                          {aiReady && onExplainIncident && (
+                            <button
+                              type="button"
+                              className="btn btn-ai"
+                              aria-label={`Explain ${f.target.kind} ${f.target.name} with AI`}
+                              onClick={() => onExplainIncident(f)}
+                            >
+                              <BrainCircuit size={13} aria-hidden="true" />
+                              Explain
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="btn"
+                            aria-label={`Inspect ${f.target.kind} ${f.target.name}`}
+                            onClick={() => onSelectResource(f.target)}
+                          >
+                            <Eye size={13} aria-hidden="true" />
+                            Inspect {f.target.kind}/{f.target.name}
+                          </button>
+                        </div>
                       </div>
                       <p style={{ margin: 0, fontSize: '0.84rem' }}>{f.summary}</p>
                       <div className="code-box wrap" style={{ fontSize: '0.75rem' }}>

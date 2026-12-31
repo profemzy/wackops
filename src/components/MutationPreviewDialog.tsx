@@ -1,21 +1,25 @@
 import { useEffect, useRef, useState } from 'react';
-import { AlertTriangle, CheckCircle2, Lock, ShieldBan, X } from 'lucide-react';
+import { AlertTriangle, BrainCircuit, CheckCircle2, Lock, ShieldBan, X } from 'lucide-react';
 import type { ActionExecutionResult, ActionPreview } from '@/types/ipc';
 
 interface MutationPreviewDialogProps {
   preview: ActionPreview | null;
+  aiAttribution?: string | null;
   executing: boolean;
   executionError: string | null;
   onCancel: () => void;
   onConfirm: (confirmationText: string | null) => Promise<ActionExecutionResult | void>;
+  onExplainRbacDenial?: (reason: string) => void;
 }
 
 export function MutationPreviewDialog({
   preview,
+  aiAttribution = null,
   executing,
   executionError,
   onCancel,
   onConfirm,
+  onExplainRbacDenial,
 }: MutationPreviewDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [confirmInput, setConfirmInput] = useState('');
@@ -49,7 +53,15 @@ export function MutationPreviewDialog({
     >
       <div className="dialog-inner">
         <div className="dialog-header">
-          <h1 id="preview-dialog-title">Preview change</h1>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <h1 id="preview-dialog-title">Preview change</h1>
+            {aiAttribution && (
+              <span className="status-pill ai" title={`Drafted by ${aiAttribution}`}>
+                <BrainCircuit size={12} aria-hidden="true" />
+                Source: AI Draft ({aiAttribution})
+              </span>
+            )}
+          </div>
           <button
             type="button"
             className="btn btn-quiet"
@@ -107,9 +119,43 @@ export function MutationPreviewDialog({
             </span>
           </div>
 
+          {preview.securityWarnings && preview.securityWarnings.length > 0 && (
+            <div className="state-banner danger" role="alert">
+              <div style={{ display: 'flex', alignItems: 'flex-start', gap: 8 }}>
+                <AlertTriangle size={15} aria-hidden="true" style={{ flexShrink: 0, marginTop: 2 }} />
+                <div>
+                  <strong>Security risk warnings detected (typed confirmation required):</strong>
+                  <ul style={{ margin: '4px 0 0', paddingLeft: 18 }}>
+                    {preview.securityWarnings.map((w, i) => (
+                      <li key={i}>{w}</li>
+                    ))}
+                  </ul>
+                </div>
+              </div>
+            </div>
+          )}
+
           {preview.blockedReason && (
             <div className="state-banner warning" role="alert">
               <span>{preview.blockedReason}</span>
+              {preview.rbacVerdict.status === 'denied' && onExplainRbacDenial && (
+                <button
+                  type="button"
+                  className="btn btn-ai"
+                  style={{ flexShrink: 0 }}
+                  onClick={() => {
+                    const reason =
+                      preview.rbacVerdict.status === 'denied'
+                        ? preview.rbacVerdict.reason
+                        : preview.blockedReason ?? 'RBAC denied';
+                    onCancel();
+                    onExplainRbacDenial(reason);
+                  }}
+                >
+                  <BrainCircuit size={13} aria-hidden="true" />
+                  Explain &amp; Draft Least-Privilege Role
+                </button>
+              )}
             </div>
           )}
 

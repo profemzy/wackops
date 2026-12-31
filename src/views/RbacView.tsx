@@ -1,10 +1,14 @@
-import { useEffect, useState } from 'react';
-import { ChevronDown, ChevronRight, ShieldCheck } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { BrainCircuit, ChevronDown, ChevronRight, ShieldCheck } from 'lucide-react';
 import { getApi } from '@/api/client';
 import { HealthBadge } from '@/components/StatusBadge';
+import { AiContextManifest } from '@/components/ai/AiContextManifest';
+import { AiAnalysisCard } from '@/components/ai/AiAnalysisCard';
+import { useAiSession } from '@/components/ai/useAiSession';
 import { ResourceListView } from './ResourceListView';
 import type { InspectorTab } from '@/components/inspector/ResourceInspector';
 import type {
+  AiAvailability,
   ContextInfo,
   ErrorDetail,
   Generation,
@@ -15,18 +19,31 @@ import type {
   ResourceRef,
 } from '@/types/ipc';
 
+export interface ExternalRbacDenialTrigger {
+  seq: number;
+  verb: string;
+  group: string;
+  resource: string;
+  namespace: string | null;
+  reason: string;
+}
+
 interface RbacViewProps {
   context: ContextInfo | null;
   generation: Generation;
+  aiGeneration?: Generation;
   scope: NamespaceScope;
   writeModeActive: boolean;
   selectedUid: string | null;
   inspectorOpen?: boolean;
   density: 'comfortable' | 'compact';
+  aiAvailability?: AiAvailability;
+  externalDenial?: ExternalRbacDenialTrigger | null;
   onSelectResource: (ref: ResourceRef, initialTab?: InspectorTab) => void;
   onVisibleResourcesChange?: (refs: ResourceRef[]) => void;
   onPreviewMutation: (req: MutationRequest) => void;
   onOpenDiagnostics: () => void;
+  onOpenAiSettings?: () => void;
   onFreshness?: (
     contextId: string,
     state: RequestState,
@@ -38,17 +55,24 @@ interface RbacViewProps {
 export function RbacView({
   context,
   generation,
+  aiGeneration,
   scope,
   writeModeActive,
   selectedUid,
   inspectorOpen = false,
   density,
+  aiAvailability = 'unconfigured',
+  externalDenial = null,
   onSelectResource,
   onVisibleResourcesChange,
   onPreviewMutation,
   onOpenDiagnostics,
+  onOpenAiSettings,
   onFreshness,
 }: RbacViewProps) {
+  const aiReady = aiAvailability === 'ready';
+  const effectiveAiGen = aiGeneration ?? generation;
+  const aiSession = useAiSession(context?.id ?? null, effectiveAiGen);
   const [verb, setVerb] = useState('delete');
   const [resource, setResource] = useState('pods');
   const [group, setGroup] = useState('');
@@ -56,6 +80,50 @@ export function RbacView({
   const [checking, setChecking] = useState(false);
   const [result, setResult] = useState<RbacCheckResult | null>(null);
   const [checkerExpanded, setCheckerExpanded] = useState(true);
+  const handledExternalSeqRef = useRef(0);
+
+  const triggerRbacAi = (denial: {
+    verb: string;
+    group: string;
+    resource: string;
+    subresource?: string | null;
+    namespace?: string | null;
+    name?: string | null;
+    reason: string;
+  }) => {
+    if (!aiReady || !context) return;
+    void aiSession.prepare({
+      contextId: context.id,
+      generation: effectiveAiGen,
+      taskKind: 'diagnoseRbac',
+      userPrompt: `Explain why '${denial.verb}' on '${denial.resource}' was denied and draft a minimal least-privilege Kubernetes Role (or ClusterRole if cluster-scoped) YAML block.`,
+      attachments: [
+        {
+          kind: 'rbacDenial',
+          verb: denial.verb,
+          group: denial.group,
+          resource: denial.resource,
+          subresource: denial.subresource ?? null,
+          namespace: denial.namespace ?? null,
+          name: denial.name ?? null,
+          reason: denial.reason,
+        },
+      ],
+    });
+  };
+
+  useEffect(() => {
+    if (aiReady && context && externalDenial && externalDenial.seq > handledExternalSeqRef.current) {
+      handledExternalSeqRef.current = externalDenial.seq;
+      setVerb(externalDenial.verb);
+      setGroup(externalDenial.group);
+      setResource(externalDenial.resource);
+      setNs(externalDenial.namespace ?? '');
+      setCheckerExpanded(true);
+      triggerRbacAi(externalDenial);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [aiReady, context?.id, externalDenial]);
 
   useEffect(() => {
     setResult(null);
@@ -177,8 +245,85 @@ export function RbacView({
                       ? result.verdict.reason
                       : result.verdict.error}
                 </span>
+                {aiReady && result.verdict.status === 'denied' && (
+                  <button
+                    type="button"
+                    className="btn btn-ai"
+                    onClick={() =>
+                      triggerRbacAi({
+                        verb: result.request.verb,
+                        group: result.request.group,
+                        resource: result.request.resource,
+                        subresource: result.request.subresource,
+                        namespace: result.request.namespace,
+                        name: result.request.name,
+                        reason: result.verdict.status === 'denied' ? result.verdict.reason : '',
+                      })
+                    }
+                  >
+                    <BrainCircuit size={13} aria-hidden="true" />
+                    Explain &amp; Draft Least-Privilege Role
+                  </button>
+                )}
               </div>
             )}
+
+            {aiReady &&
+              aiSession.state.manifest &&
+              !aiSession.state.manifestConsumed &&
+              !aiSession.state.streaming &&
+              !aiSession.state.result && (
+                <AiContextManifest
+                  manifest={aiSession.state.manifest}
+                  sending={aiSession.state.streaming}
+                  onToggleAttachment={(id, enabled) => void aiSession.toggleAttachment(id, enabled)}
+                  onToggleScrubPii={(enabled) => void aiSession.toggleScrubPii(enabled)}
+                  onSend={() =>
+                    aiSession.state.manifest && void aiSession.sendManifest(aiSession.state.manifest)
+                  }
+                  onCancel={() => void aiSession.clear()}
+                />
+              )}
+
+            {aiReady &&
+              (aiSession.state.streaming ||
+                aiSession.state.result ||
+                aiSession.state.streamText ||
+                aiSession.state.errorDetail) && (
+                <AiAnalysisCard
+                  title="RBAC Least-Privilege Diagnosis"
+                  modelLabel={aiSession.state.manifest?.model}
+                  endpointHost={aiSession.state.manifest?.endpointHost}
+                  streaming={aiSession.state.streaming}
+                  streamText={aiSession.state.streamText}
+                  streamReasoning={aiSession.state.streamReasoning}
+                  result={aiSession.state.result}
+                  errorState={aiSession.state.errorState}
+                  errorDetail={aiSession.state.errorDetail}
+                  usage={aiSession.state.usage}
+                  durationMs={aiSession.state.durationMs}
+                  truncated={aiSession.state.truncated}
+                  isStaleGeneration={
+                    aiSession.state.startedGeneration !== null &&
+                    aiSession.state.startedGeneration !== effectiveAiGen
+                  }
+                  onStop={() => void aiSession.stopStream()}
+                  onRegenerate={() => void aiSession.regenerate()}
+                  onClear={() => void aiSession.clear()}
+                  onPreviewDraftMutation={(req) => {
+                    if (!context) return;
+                    onPreviewMutation({
+                      ...req,
+                      contextId: req.contextId || context.id,
+                      target: {
+                        ...req.target,
+                        contextId: req.target.contextId || context.id,
+                      },
+                    });
+                  }}
+                  onOpenSettings={onOpenAiSettings}
+                />
+              )}
           </div>
         )}
       </section>

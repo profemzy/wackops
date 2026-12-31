@@ -1,10 +1,15 @@
+use crate::client::diff_json_values;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use flate2::read::GzDecoder;
-use isakoso_diagnostics::{redact_json_value, redact_text};
-use isakoso_domain::HelmReleaseSummary;
+use isakoso_diagnostics::{
+    Pseudonymizer, RedactionOptions, redact_json_value_with_stats, redact_text,
+};
+use isakoso_domain::{HelmReleaseSummary, HelmResourceDiff, HelmRevisionDiff};
 use k8s_openapi::api::core::v1::Secret;
 use serde::Deserialize;
+use serde_json::Value;
+use std::collections::BTreeMap;
 use std::io::Read;
 
 #[derive(Debug, Deserialize)]
@@ -14,7 +19,7 @@ struct HelmReleasePayload {
     version: Option<i32>,
     info: Option<HelmInfo>,
     chart: Option<HelmChart>,
-    config: Option<serde_json::Value>,
+    config: Option<Value>,
     manifest: Option<String>,
 }
 
@@ -65,7 +70,6 @@ pub fn decode_helm_release_bytes(
     fallback_namespace: &str,
     secret_name: &str,
 ) -> Result<HelmReleaseSummary, String> {
-    // Helm v3 driver base64-encodes the gzipped JSON before storing it in Kubernetes Secret data.
     let trimmed = std::str::from_utf8(raw_secret_value)
         .map_err(|e| format!("Invalid UTF-8 in Helm release '{secret_name}': {e}"))?
         .trim();
@@ -89,8 +93,13 @@ pub fn decode_helm_release_bytes(
 
     let chart_meta = payload.chart.and_then(|c| c.metadata);
     let info = payload.info;
+    let opts = RedactionOptions {
+        strip_k8s_metadata_bloat: true,
+        ..Default::default()
+    };
+    let mut pseudo = Pseudonymizer::new();
     let safe_values = payload.config.map(|cfg| {
-        let redacted = redact_json_value(&cfg);
+        let redacted = redact_json_value_with_stats(&cfg, &opts, &mut pseudo).sanitized;
         serde_json::to_string_pretty(&redacted).unwrap_or_default()
     });
 
@@ -127,19 +136,211 @@ pub fn decode_helm_release_bytes(
     })
 }
 
-fn redact_helm_manifest(manifest: &str) -> String {
-    let mut out_docs = Vec::new();
-    for doc in manifest.split("\n---") {
-        let is_secret_doc = doc
-            .lines()
-            .any(|l| l.trim().eq_ignore_ascii_case("kind: Secret"));
-        if is_secret_doc {
-            out_docs.push("# [Secret manifest redacted in Helm release preview]".to_string());
-        } else {
-            out_docs.push(redact_text(doc));
+/// Structurally parses multi-document Helm manifests via `serde_yaml_ng`.
+/// Drops any `Secret` or `SecretList` document (regardless of quoting, spacing, or inline comments),
+/// drops `Secret` items nested inside `kind: List`, and runs the strengthened JSON/YAML redactor
+/// on all remaining documents.
+pub fn redact_helm_manifest(manifest: &str) -> String {
+    let opts = RedactionOptions {
+        strip_k8s_metadata_bloat: true,
+        ..Default::default()
+    };
+    let mut pseudo = Pseudonymizer::new();
+    let mut out_docs: Vec<String> = Vec::new();
+    let mut parsed_any = false;
+
+    for doc_de in serde_yaml_ng::Deserializer::from_str(manifest) {
+        match Value::deserialize(doc_de) {
+            Ok(Value::Null) => continue,
+            Ok(mut val) => {
+                parsed_any = true;
+                let kind = val
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if kind.eq_ignore_ascii_case("Secret") || kind.eq_ignore_ascii_case("SecretList") {
+                    out_docs.push("# [Secret manifest redacted in Helm release preview]".to_string());
+                    continue;
+                }
+                if kind.eq_ignore_ascii_case("List")
+                    && let Some(items) = val.get_mut("items").and_then(Value::as_array_mut)
+                {
+                    let mut secret_dropped = 0usize;
+                    items.retain(|item| {
+                        let ik = item
+                            .get("kind")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim();
+                        if ik.eq_ignore_ascii_case("Secret")
+                            || ik.eq_ignore_ascii_case("SecretList")
+                        {
+                            secret_dropped += 1;
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    let redacted = redact_json_value_with_stats(&val, &opts, &mut pseudo).sanitized;
+                    let mut rendered =
+                        serde_yaml_ng::to_string(&redacted).unwrap_or_else(|_| String::new());
+                    if secret_dropped > 0 {
+                        rendered = format!(
+                            "# [{secret_dropped} Secret item(s) redacted from List]\n{rendered}"
+                        );
+                    }
+                    out_docs.push(rendered.trim().to_string());
+                    continue;
+                }
+
+                let redacted = redact_json_value_with_stats(&val, &opts, &mut pseudo).sanitized;
+                if let Ok(yaml_str) = serde_yaml_ng::to_string(&redacted) {
+                    out_docs.push(yaml_str.trim().to_string());
+                }
+            }
+            Err(_) => {
+                // Fail-closed fallback on malformed YAML document chunk
+                parsed_any = true;
+                out_docs.push("# [Unparseable Helm manifest document omitted for safety]".into());
+            }
         }
     }
-    out_docs.join("\n---")
+
+    if !parsed_any && !manifest.trim().is_empty() {
+        // Fallback when raw text contains only comments or unparseable fragments
+        let has_secret_hint = manifest.to_ascii_lowercase().contains("secret");
+        if has_secret_hint {
+            return "# [Secret manifest redacted in Helm release preview]".to_string();
+        }
+        return redact_text(manifest);
+    }
+
+    out_docs.join("\n---\n")
+}
+
+type ManifestResourceKey = (String, Option<String>, String);
+
+fn parse_manifest_resources(manifest: &str) -> (BTreeMap<ManifestResourceKey, Value>, usize) {
+    let mut map = BTreeMap::new();
+    let redacted_secret_markers = manifest
+        .lines()
+        .filter(|l| l.contains("[Secret manifest redacted") || l.contains("Secret item(s) redacted"))
+        .count();
+
+    for doc_de in serde_yaml_ng::Deserializer::from_str(manifest) {
+        if let Ok(val) = Value::deserialize(doc_de) {
+            if val.is_null() {
+                continue;
+            }
+            let kind = val
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if kind.is_empty()
+                || kind.eq_ignore_ascii_case("Secret")
+                || kind.eq_ignore_ascii_case("SecretList")
+            {
+                continue;
+            }
+            let name = val
+                .pointer("/metadata/name")
+                .and_then(Value::as_str)
+                .unwrap_or("unnamed")
+                .to_string();
+            let namespace = val
+                .pointer("/metadata/namespace")
+                .and_then(Value::as_str)
+                .map(String::from);
+            map.insert((kind, namespace, name), val);
+        }
+    }
+
+    (map, redacted_secret_markers)
+}
+
+/// Computes a deterministic, redacted diff between two Helm revisions of the same release.
+pub fn diff_helm_revisions(
+    rev_a: &HelmReleaseSummary,
+    rev_b: &HelmReleaseSummary,
+) -> HelmRevisionDiff {
+    let old_vals: Value = rev_a
+        .values_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+    let new_vals: Value = rev_b
+        .values_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+
+    let values_diff = diff_json_values("values", &old_vals, &new_vals);
+
+    let (old_res, old_sec) = rev_a
+        .manifest_yaml
+        .as_deref()
+        .map(parse_manifest_resources)
+        .unwrap_or_default();
+    let (new_res, new_sec) = rev_b
+        .manifest_yaml
+        .as_deref()
+        .map(parse_manifest_resources)
+        .unwrap_or_default();
+
+    let mut resource_diffs = Vec::new();
+    for (key, old_doc) in &old_res {
+        match new_res.get(key) {
+            None => {
+                resource_diffs.push(HelmResourceDiff {
+                    kind: key.0.clone(),
+                    namespace: key.1.clone(),
+                    name: key.2.clone(),
+                    change_type: "removed".to_string(),
+                    diff_lines: diff_json_values("", old_doc, &Value::Null),
+                });
+            }
+            Some(new_doc) => {
+                let lines = diff_json_values("", old_doc, new_doc);
+                if !lines.is_empty() {
+                    resource_diffs.push(HelmResourceDiff {
+                        kind: key.0.clone(),
+                        namespace: key.1.clone(),
+                        name: key.2.clone(),
+                        change_type: "modified".to_string(),
+                        diff_lines: lines,
+                    });
+                }
+            }
+        }
+    }
+    for (key, new_doc) in &new_res {
+        if !old_res.contains_key(key) {
+            resource_diffs.push(HelmResourceDiff {
+                kind: key.0.clone(),
+                namespace: key.1.clone(),
+                name: key.2.clone(),
+                change_type: "added".to_string(),
+                diff_lines: diff_json_values("", &Value::Null, new_doc),
+            });
+        }
+    }
+
+    HelmRevisionDiff {
+        release_name: rev_b.name.clone(),
+        namespace: rev_b.namespace.clone(),
+        from_revision: rev_a.revision,
+        to_revision: rev_b.revision,
+        from_chart_version: rev_a.chart_version.clone(),
+        to_chart_version: rev_b.chart_version.clone(),
+        from_app_version: rev_a.app_version.clone(),
+        to_app_version: rev_b.app_version.clone(),
+        values_diff,
+        resource_diffs,
+        secrets_redacted_count: old_sec.max(new_sec),
+    }
 }
 
 #[cfg(test)]
@@ -148,7 +349,6 @@ mod tests {
     use flate2::Compression;
     use flate2::write::GzEncoder;
     use k8s_openapi::ByteString;
-    use std::collections::BTreeMap;
     use std::io::Write;
 
     #[test]
@@ -202,6 +402,104 @@ mod tests {
                 .values_json
                 .unwrap()
                 .contains("very-secret-password")
+        );
+    }
+
+    #[test]
+    fn structurally_redacts_quoted_secret_secretlist_and_nested_list_secrets() {
+        let manifest = r#"
+apiVersion: v1
+kind: "Secret" # inline comment
+metadata:
+  name: db-pass
+data:
+  password: c3VwZXItc2VjcmV0LWJhc2U2NA==
+---
+apiVersion: v1
+kind: SecretList
+items:
+  - apiVersion: v1
+    kind: Secret
+    metadata:
+      name: nested-sec
+    data:
+      token: c2VjcmV0LXRva2Vu
+---
+apiVersion: v1
+kind: List
+items:
+  - apiVersion: v1
+    kind: Secret
+    metadata:
+      name: sneaky-in-list
+    stringData:
+      apiKey: live-secret-xyz
+  - apiVersion: v1
+    kind: ConfigMap
+    metadata:
+      name: public-cfg
+    data:
+      MODE: active
+      DB_PASSWORD: raw-cm-password
+"#;
+        let redacted = redact_helm_manifest(manifest);
+        assert!(!redacted.contains("c3VwZXItc2VjcmV0LWJhc2U2NA=="));
+        assert!(!redacted.contains("c2VjcmV0LXRva2Vu"));
+        assert!(!redacted.contains("live-secret-xyz"));
+        assert!(!redacted.contains("raw-cm-password"));
+        assert!(redacted.contains("public-cfg"));
+        assert!(redacted.contains("MODE: active"));
+        assert!(redacted.contains("[Secret manifest redacted"));
+        assert!(redacted.contains("Secret item(s) redacted from List"));
+    }
+
+    #[test]
+    fn diffs_two_helm_revisions_deterministically() {
+        let rev1 = HelmReleaseSummary {
+            name: "payments".into(),
+            namespace: "prod".into(),
+            revision: 1,
+            status: "superseded".into(),
+            chart_name: "payments".into(),
+            chart_version: "1.2.0".into(),
+            app_version: "1.2.0".into(),
+            updated_at: None,
+            description: "Install".into(),
+            notes: None,
+            values_json: Some(r#"{"replicaCount": 2, "image": {"tag": "v1.2.0"}}"#.into()),
+            manifest_yaml: Some(
+                "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: payments\n  namespace: prod\nspec:\n  replicas: 2\n"
+                    .into(),
+            ),
+        };
+        let rev2 = HelmReleaseSummary {
+            name: "payments".into(),
+            namespace: "prod".into(),
+            revision: 2,
+            status: "deployed".into(),
+            chart_name: "payments".into(),
+            chart_version: "1.3.0".into(),
+            app_version: "1.3.0".into(),
+            updated_at: None,
+            description: "Upgrade".into(),
+            notes: None,
+            values_json: Some(r#"{"replicaCount": 4, "image": {"tag": "v1.3.0"}}"#.into()),
+            manifest_yaml: Some(
+                "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: payments\n  namespace: prod\nspec:\n  replicas: 4\n"
+                    .into(),
+            ),
+        };
+        let diff = diff_helm_revisions(&rev1, &rev2);
+        assert_eq!(diff.from_revision, 1);
+        assert_eq!(diff.to_revision, 2);
+        assert_eq!(diff.values_diff.len(), 2);
+        assert_eq!(diff.resource_diffs.len(), 1);
+        assert_eq!(diff.resource_diffs[0].change_type, "modified");
+        assert!(
+            diff.resource_diffs[0]
+                .diff_lines
+                .iter()
+                .any(|l| l.path == "spec.replicas")
         );
     }
 }

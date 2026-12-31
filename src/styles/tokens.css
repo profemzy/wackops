@@ -94,6 +94,13 @@
   --isakoso-hygiene-bg: #f5f3ff;
   --isakoso-hygiene-icon: #8b5cf6;
 
+  /* Optional AI Assistant (Petrol Cyan - distinct from Advisory Hygiene Violet & Brand Crimson) */
+  --isakoso-ai-bg: #f2f9fb;
+  --isakoso-ai-text: #0e5a6d;
+  --isakoso-ai-border: #0891b2;
+  --isakoso-ai-icon: #0891b2;
+  --isakoso-ai-bg-hover: #e0f2f7;
+
   --isakoso-stale-text: #475569;
   --isakoso-stale-bg: #f1f5f9;
   --isakoso-stale-icon: #64748b;
@@ -216,6 +223,13 @@
   --isakoso-hygiene-bg: #1e1833;
   --isakoso-hygiene-icon: #a78bfa;
 
+  /* Optional AI Assistant (Petrol Cyan - WCAG AA/AAA on Obsidian Crimson Dark) */
+  --isakoso-ai-bg: #0f1f26;
+  --isakoso-ai-text: #67e8f9;
+  --isakoso-ai-border: #22d3ee;
+  --isakoso-ai-icon: #22d3ee;
+  --isakoso-ai-bg-hover: #142c36;
+
   --isakoso-stale-text: #cbd5e1;
   --isakoso-stale-bg: #1a2130;
   --isakoso-stale-icon: #94a3b8;
@@ -334,5 +348,19 @@
 
   .safety-pill.writemode {
     border: 2px solid Highlight !important;
+  }
+
+  .ai-card {
+    border: 1px solid CanvasText !important;
+    border-left: 3px dashed CanvasText !important;
+  }
+
+  .ai-citation-chip,
+  .status-pill.ai {
+    border: 1px solid CanvasText !important;
+  }
+
+  .ai-citation-highlight {
+    outline: 2px solid Highlight !important;
   }
 }

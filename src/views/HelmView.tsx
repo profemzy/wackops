@@ -1,15 +1,20 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { RefreshCw, X } from 'lucide-react';
+import { BrainCircuit, GitCompare, RefreshCw, X } from 'lucide-react';
 import { getApi } from '@/api/client';
 import { DataTable, type ColumnDef } from '@/components/DataTable';
 import { HealthBadge } from '@/components/StatusBadge';
 import { RequestStateBanner } from '@/components/RequestStateBanner';
+import { AiContextManifest } from '@/components/ai/AiContextManifest';
+import { AiAnalysisCard } from '@/components/ai/AiAnalysisCard';
+import { useAiSession } from '@/components/ai/useAiSession';
 import type {
+  AiAvailability,
   ContextInfo,
   ErrorDetail,
   Generation,
   HelmListResult,
   HelmReleaseSummary,
+  HelmRevisionDiff,
   NamespaceScope,
   RequestState,
 } from '@/types/ipc';
@@ -24,9 +29,12 @@ import {
 interface HelmViewProps {
   context: ContextInfo | null;
   generation: Generation;
+  aiGeneration?: Generation;
   scope: NamespaceScope;
   density?: 'comfortable' | 'compact';
+  aiAvailability?: AiAvailability;
   onOpenRbac: () => void;
+  onOpenAiSettings?: () => void;
   onFreshness?: (
     contextId: string,
     state: RequestState,
@@ -38,17 +46,88 @@ interface HelmViewProps {
 export function HelmView({
   context,
   generation,
+  aiGeneration,
   scope,
   density = 'comfortable',
+  aiAvailability = 'unconfigured',
   onOpenRbac,
+  onOpenAiSettings,
   onFreshness,
 }: HelmViewProps) {
+  const aiReady = aiAvailability === 'ready';
+  const effectiveAiGen = aiGeneration ?? generation;
+  const aiSession = useAiSession(context?.id ?? null, effectiveAiGen);
   const [state, setState] = useState<RequestState>('idle');
   const [result, setResult] = useState<HelmListResult | null>(null);
   const [error, setError] = useState<ErrorDetail | null>(null);
   const [search, setSearch] = useState('');
   const [selected, setSelected] = useState<HelmReleaseSummary | null>(null);
+  const [revisions, setRevisions] = useState<HelmReleaseSummary[]>([]);
+  const [fromRev, setFromRev] = useState<number | null>(null);
+  const [toRev, setToRev] = useState<number | null>(null);
+  const [revDiff, setRevDiff] = useState<HelmRevisionDiff | null>(null);
+  const [loadingDiff, setLoadingDiff] = useState(false);
   const searchInputRef = useRef<HTMLInputElement>(null);
+
+  // Load revision history when a Helm release is selected
+  useEffect(() => {
+    void aiSession.clear();
+    setRevisions([]);
+    setFromRev(null);
+    setToRev(null);
+    setRevDiff(null);
+    if (!selected || !context) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const list = await getApi().listHelmRevisions(context.id, selected.namespace, selected.name);
+        if (cancelled) return;
+        setRevisions(list);
+        if (list.length >= 2) {
+          setToRev(list[0]!.revision);
+          setFromRev(list[1]!.revision);
+        } else if (list.length === 1) {
+          setToRev(list[0]!.revision);
+          setFromRev(list[0]!.revision);
+        }
+      } catch {
+        if (!cancelled) setRevisions([]);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [context?.id, selected?.namespace, selected?.name, selected?.revision]);
+
+  // Compute deterministic redacted revision diff when From/To revisions change
+  useEffect(() => {
+    if (!selected || !context || fromRev === null || toRev === null || fromRev === toRev) {
+      setRevDiff(null);
+      return;
+    }
+    let cancelled = false;
+    setLoadingDiff(true);
+    (async () => {
+      try {
+        const d = await getApi().diffHelmRevisions(
+          context.id,
+          selected.namespace,
+          selected.name,
+          fromRev,
+          toRev,
+        );
+        if (!cancelled) setRevDiff(d);
+      } catch {
+        if (!cancelled) setRevDiff(null);
+      } finally {
+        if (!cancelled) setLoadingDiff(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [context, selected, fromRev, toRev]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -289,8 +368,8 @@ export function HelmView({
       )}
 
       {selected && (
-        <section className="card" style={{ maxHeight: 260, overflow: 'auto' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+        <section className="card" style={{ maxHeight: 380, overflow: 'auto', display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
             <h2 style={{ margin: 0, fontSize: '0.94rem' }}>
               Release detail: <span className="mono">{selected.namespace}/{selected.name}</span> (rev {selected.revision})
             </h2>
@@ -303,8 +382,175 @@ export function HelmView({
               <X size={15} aria-hidden="true" />
             </button>
           </div>
+
+          {revisions.length > 1 && (
+            <div
+              style={{
+                padding: 10,
+                borderRadius: 6,
+                background: 'var(--isakoso-bg-sunken)',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 8,
+              }}
+            >
+              <div className="toolbar-row" style={{ justifyContent: 'space-between' }}>
+                <div className="toolbar-row">
+                  <GitCompare size={14} aria-hidden="true" />
+                  <strong style={{ fontSize: '0.8rem' }}>Revision Diff (Secrets redacted)</strong>
+                  <label style={{ fontSize: '0.76rem' }}>
+                    From
+                    <select
+                      className="select tabular"
+                      style={{ marginLeft: 5 }}
+                      value={fromRev ?? ''}
+                      onChange={(e) => setFromRev(Number(e.target.value))}
+                    >
+                      {revisions.map((r) => (
+                        <option key={r.revision} value={r.revision}>
+                          rev {r.revision} ({r.chartVersion})
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label style={{ fontSize: '0.76rem' }}>
+                    To
+                    <select
+                      className="select tabular"
+                      style={{ marginLeft: 5 }}
+                      value={toRev ?? ''}
+                      onChange={(e) => setToRev(Number(e.target.value))}
+                    >
+                      {revisions.map((r) => (
+                        <option key={r.revision} value={r.revision}>
+                          rev {r.revision} ({r.chartVersion})
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+
+                {aiReady && revDiff && context && (
+                  <button
+                    type="button"
+                    className="btn btn-ai"
+                    disabled={aiSession.state.preparing || aiSession.state.streaming}
+                    onClick={() =>
+                      void aiSession.prepare({
+                        contextId: context.id,
+                        generation: effectiveAiGen,
+                        taskKind: 'analyzeHelmDiff',
+                        userPrompt: `Analyze upgrade risk for Helm release '${selected.name}' from revision ${revDiff.fromRevision} to ${revDiff.toRevision}. Highlight breaking changes, rollout risks, and rollback cautions.`,
+                        attachments: [
+                          {
+                            kind: 'helmDiff',
+                            namespace: selected.namespace,
+                            releaseName: selected.name,
+                            fromRevision: revDiff.fromRevision,
+                            toRevision: revDiff.toRevision,
+                            diff: revDiff,
+                          },
+                        ],
+                      })
+                    }
+                  >
+                    <BrainCircuit size={13} aria-hidden="true" />
+                    Explain Upgrade Risk
+                  </button>
+                )}
+              </div>
+
+              {loadingDiff && (
+                <div style={{ fontSize: '0.77rem', color: 'var(--isakoso-ink-muted)' }}>
+                  Computing redacted revision diff...
+                </div>
+              )}
+
+              {revDiff && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  <div style={{ fontSize: '0.76rem', color: 'var(--isakoso-ink-muted)' }}>
+                    Chart: <span className="mono">{revDiff.fromChartVersion} -&gt; {revDiff.toChartVersion}</span> · Values changes:{' '}
+                    <strong className="tabular">{revDiff.valuesDiff.length}</strong> · Resource diffs:{' '}
+                    <strong className="tabular">{revDiff.resourceDiffs.length}</strong>
+                    {revDiff.secretsRedactedCount > 0
+                      ? ` · ${revDiff.secretsRedactedCount} Secret manifest(s) redacted`
+                      : ''}
+                  </div>
+                  {revDiff.valuesDiff.length > 0 && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+                      {revDiff.valuesDiff.slice(0, 20).map((d, i) => (
+                        <div key={i} className={`diff-line ${d.kind}`}>
+                          {d.display}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  {revDiff.resourceDiffs.length > 0 && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                      {revDiff.resourceDiffs.slice(0, 12).map((rd, idx) => (
+                        <div key={idx} style={{ fontSize: '0.76rem' }}>
+                          <span className="status-pill stale mono">{rd.changeType}</span>{' '}
+                          <strong className="mono">
+                            {rd.kind}/{rd.name}
+                          </strong>{' '}
+                          ({rd.diffLines.length} field change{rd.diffLines.length === 1 ? '' : 's'})
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {aiReady &&
+            aiSession.state.manifest &&
+            !aiSession.state.manifestConsumed &&
+            !aiSession.state.streaming &&
+            !aiSession.state.result && (
+              <AiContextManifest
+                manifest={aiSession.state.manifest}
+                sending={aiSession.state.streaming}
+                onToggleAttachment={(id, enabled) => void aiSession.toggleAttachment(id, enabled)}
+                onToggleScrubPii={(enabled) => void aiSession.toggleScrubPii(enabled)}
+                onSend={() =>
+                  aiSession.state.manifest && void aiSession.sendManifest(aiSession.state.manifest)
+                }
+                onCancel={() => void aiSession.clear()}
+              />
+            )}
+
+          {aiReady &&
+            (aiSession.state.streaming ||
+              aiSession.state.result ||
+              aiSession.state.streamText ||
+              aiSession.state.errorDetail) && (
+              <AiAnalysisCard
+                title={`Helm Upgrade Risk (${selected.name})`}
+                modelLabel={aiSession.state.manifest?.model}
+                endpointHost={aiSession.state.manifest?.endpointHost}
+                streaming={aiSession.state.streaming}
+                streamText={aiSession.state.streamText}
+                streamReasoning={aiSession.state.streamReasoning}
+                result={aiSession.state.result}
+                errorState={aiSession.state.errorState}
+                errorDetail={aiSession.state.errorDetail}
+                usage={aiSession.state.usage}
+                durationMs={aiSession.state.durationMs}
+                truncated={aiSession.state.truncated}
+                isStaleGeneration={
+                  aiSession.state.startedGeneration !== null &&
+                  aiSession.state.startedGeneration !== effectiveAiGen
+                }
+                onStop={() => void aiSession.stopStream()}
+                onRegenerate={() => void aiSession.regenerate()}
+                onClear={() => void aiSession.clear()}
+                onOpenSettings={onOpenAiSettings}
+              />
+            )}
+
           {selected.notes && (
-            <div style={{ marginBottom: 8 }}>
+            <div>
               <strong style={{ fontSize: '0.8rem' }}>Notes</strong>
               <pre className="code-box wrap" style={{ marginTop: 4 }}>{selected.notes}</pre>
             </div>

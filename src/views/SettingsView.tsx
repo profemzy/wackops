@@ -1,10 +1,23 @@
 import { useEffect, useState } from 'react';
 import { Check, Save, Sparkles, WifiOff } from 'lucide-react';
-import type { ContextInfo, UserPreferences } from '@/types/ipc';
+import { AiSettingsSection } from '@/components/ai/AiSettingsSection';
+import type {
+  AiContextPolicyEntry,
+  AiProviderProfile,
+  AiSettings,
+  ContextInfo,
+  UserPreferences,
+} from '@/types/ipc';
 
 interface SettingsViewProps {
   preferences: UserPreferences;
+  contexts: ContextInfo[];
   activeContext: ContextInfo | null;
+  aiSettings: AiSettings;
+  aiProfiles: AiProviderProfile[];
+  aiContextPolicies: AiContextPolicyEntry[];
+  onRefreshAiState: () => Promise<void>;
+  onToast?: (tone: 'healthy' | 'warning' | 'danger' | 'info', title: string, detail?: string) => void;
   onSavePreferences: (prefs: UserPreferences) => Promise<void>;
   onChangeTheme?: (theme: UserPreferences['theme']) => Promise<void>;
   onEnableDemo: () => Promise<void>;
@@ -13,7 +26,13 @@ interface SettingsViewProps {
 
 export function SettingsView({
   preferences,
+  contexts,
   activeContext,
+  aiSettings,
+  aiProfiles,
+  aiContextPolicies,
+  onRefreshAiState,
+  onToast,
   onSavePreferences,
   onChangeTheme,
   onEnableDemo,
@@ -193,6 +212,15 @@ export function SettingsView({
           />
         </label>
       </section>
+
+      <AiSettingsSection
+        contexts={contexts}
+        settings={aiSettings}
+        profiles={aiProfiles}
+        contextPolicies={aiContextPolicies}
+        onRefreshAiState={onRefreshAiState}
+        onToast={onToast}
+      />
 
       <section className="card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
         <h2 style={{ margin: 0, fontSize: '0.96rem' }}>Opt-in Local Demo Sandbox</h2>

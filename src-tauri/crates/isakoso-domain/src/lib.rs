@@ -1,3 +1,6 @@
+pub mod ai;
+pub use ai::*;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -319,6 +322,62 @@ pub struct ResourceSummary {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct GitOpsOwnership {
+    pub tool: String,
+    pub indicator: String,
+}
+
+pub fn detect_gitops_owner(
+    labels: &BTreeMap<String, String>,
+    annotations: &BTreeMap<String, String>,
+) -> Option<GitOpsOwnership> {
+    for (k, v) in annotations.iter().chain(labels.iter()) {
+        if k.starts_with("argocd.argoproj.io/") {
+            return Some(GitOpsOwnership {
+                tool: "Argo CD".to_string(),
+                indicator: format!("{k}={v}"),
+            });
+        }
+        if k.starts_with("kustomize.toolkit.fluxcd.io/") || k.starts_with("helm.toolkit.fluxcd.io/")
+        {
+            return Some(GitOpsOwnership {
+                tool: "Flux".to_string(),
+                indicator: format!("{k}={v}"),
+            });
+        }
+        if k == "objectset.rio.cattle.io/id" {
+            return Some(GitOpsOwnership {
+                tool: "Fleet / Rancher".to_string(),
+                indicator: format!("{k}={v}"),
+            });
+        }
+    }
+    if let Some(release) = annotations.get("meta.helm.sh/release-name") {
+        return Some(GitOpsOwnership {
+            tool: "Helm".to_string(),
+            indicator: format!("meta.helm.sh/release-name={release}"),
+        });
+    }
+    if labels
+        .get("app.kubernetes.io/managed-by")
+        .is_some_and(|v| v.eq_ignore_ascii_case("helm"))
+    {
+        return Some(GitOpsOwnership {
+            tool: "Helm".to_string(),
+            indicator: "app.kubernetes.io/managed-by=Helm".to_string(),
+        });
+    }
+    None
+}
+
+impl ResourceSummary {
+    pub fn gitops_owner(&self) -> Option<GitOpsOwnership> {
+        detect_gitops_owner(&self.labels, &self.annotations)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ConfigRefTarget {
     pub kind: String,
     pub name: String,
@@ -394,6 +453,32 @@ pub struct HelmListResult {
     pub releases: Vec<HelmReleaseSummary>,
     pub decode_warnings: Vec<String>,
     pub mode_label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HelmResourceDiff {
+    pub kind: String,
+    pub namespace: Option<String>,
+    pub name: String,
+    pub change_type: String,
+    pub diff_lines: Vec<SemanticDiffLine>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HelmRevisionDiff {
+    pub release_name: String,
+    pub namespace: String,
+    pub from_revision: i32,
+    pub to_revision: i32,
+    pub from_chart_version: String,
+    pub to_chart_version: String,
+    pub from_app_version: String,
+    pub to_app_version: String,
+    pub values_diff: Vec<SemanticDiffLine>,
+    pub resource_diffs: Vec<HelmResourceDiff>,
+    pub secrets_redacted_count: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -507,6 +592,10 @@ pub struct MutationRequest {
     pub yaml_content: Option<String>,
     pub config_map_data: Option<BTreeMap<String, String>>,
     pub target_revision: Option<i64>,
+    #[serde(default)]
+    pub preview_id: Option<String>,
+    #[serde(default)]
+    pub ai_attribution: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -519,6 +608,8 @@ pub struct ActionPreview {
     pub summary: String,
     pub impact_lines: Vec<String>,
     pub diff_lines: Vec<SemanticDiffLine>,
+    #[serde(default)]
+    pub security_warnings: Vec<String>,
     pub dry_run_passed: bool,
     pub dry_run_message: String,
     pub rbac_verdict: RbacVerdict,
@@ -809,6 +900,8 @@ pub struct DiagnosticsReport {
     pub log_dir: String,
     pub data_dir: String,
     pub recent_logs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_summary: Option<String>,
 }
 
 #[cfg(test)]

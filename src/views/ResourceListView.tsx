@@ -194,6 +194,13 @@ interface ResourceListViewProps {
   onPreviewMutation: (req: MutationRequest) => void;
   onOpenDiagnostics: () => void;
   onOpenRbac: () => void;
+  onExplainRbacDenial?: (info: {
+    verb: string;
+    group: string;
+    resource: string;
+    namespace: string | null;
+    reason: string;
+  }) => void;
   onFreshness?: (
     contextId: string,
     state: RequestState,
@@ -218,6 +225,7 @@ export function ResourceListView({
   onPreviewMutation,
   onOpenDiagnostics,
   onOpenRbac,
+  onExplainRbacDenial,
   onFreshness,
 }: ResourceListViewProps) {
   const [tabIdx, setTabIdx] = useState(0);
@@ -1405,6 +1413,22 @@ export function ResourceListView({
         onRetry={() => void loadList()}
         onOpenDiagnostics={onOpenDiagnostics}
         onOpenRbac={onOpenRbac}
+        onExplainRbac={
+          state === 'unauthorized' && onExplainRbacDenial && activeSpec
+            ? () => {
+                const grp = activeSpec.apiVersion.includes('/')
+                  ? activeSpec.apiVersion.split('/')[0]!
+                  : '';
+                onExplainRbacDenial({
+                  verb: 'list',
+                  group: grp,
+                  resource: activeSpec.plural,
+                  namespace: effectiveScope.kind === 'single' ? effectiveScope.namespace : null,
+                  reason: error?.message ?? `403 Forbidden listing ${activeSpec.plural}`,
+                });
+              }
+            : undefined
+        }
       />
 
       {allowsNumericCount(state) && (

@@ -10,6 +10,7 @@ interface TerminalPaneProps {
   containers: ContainerSummary[];
   writeModeActive: boolean;
   isOffline?: boolean;
+  prefillCommand?: { command: string; container?: string | null; seq: number } | null;
 }
 
 /** Splits a command line into argv tokens while preserving single- and double-quoted segments. */
@@ -52,13 +53,16 @@ export function TerminalPane({
   containers,
   writeModeActive,
   isOffline = false,
+  prefillCommand = null,
 }: TerminalPaneProps) {
   const [container, setContainer] = useState(containers[0]?.name ?? '');
   const [commandText, setCommandText] = useState('id');
   const [confirmedExec, setConfirmedExec] = useState(false);
+  const [aiPrefilledNotice, setAiPrefilledNotice] = useState(false);
   const [running, setRunning] = useState(false);
   const [transcript, setTranscript] = useState('');
   const [execError, setExecError] = useState<string | null>(null);
+  const handledPrefillSeqRef = useRef(0);
 
   const [remotePort, setRemotePort] = useState(8080);
   const [localPort, setLocalPort] = useState(0);
@@ -86,6 +90,7 @@ export function TerminalPane({
     execSeqRef.current += 1;
     setContainer(containers[0]?.name ?? '');
     setConfirmedExec(false);
+    setAiPrefilledNotice(false);
     setTranscript('');
     setExecError(null);
     setRunning(false);
@@ -96,6 +101,18 @@ export function TerminalPane({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [contextId, namespace, podName]);
+
+  useEffect(() => {
+    if (prefillCommand && prefillCommand.seq > handledPrefillSeqRef.current) {
+      handledPrefillSeqRef.current = prefillCommand.seq;
+      setCommandText(prefillCommand.command);
+      if (prefillCommand.container) {
+        setContainer(prefillCommand.container);
+      }
+      setConfirmedExec(false);
+      setAiPrefilledNotice(true);
+    }
+  }, [prefillCommand]);
 
   useEffect(() => {
     if (!writeModeActive || isOffline) {
@@ -197,6 +214,15 @@ export function TerminalPane({
           <div className="state-banner warning" style={{ marginBottom: 8 }}>
             <span>
               Target: <strong className="mono">{targetSummary}</strong>. Every command is recorded in Session Activity.
+            </span>
+          </div>
+        )}
+
+        {aiPrefilledNotice && (
+          <div className="state-banner warning" style={{ marginBottom: 8, fontSize: '0.78rem' }}>
+            <span>
+              <strong>AI-suggested command loaded (not executed).</strong> Review every argument carefully and
+              explicitly check confirmation before running.
             </span>
           </div>
         )}

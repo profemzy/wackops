@@ -1,11 +1,14 @@
 use isakoso_diagnostics::AppPaths;
 use isakoso_domain::{
-    ActionExecutionResult, ActionPreview, ActivityEntry, ApiResourceDescriptor, ContextId,
+    ActionExecutionResult, ActionPreview, ActivityEntry, AiConnectionTestResult,
+    AiContextEgressPolicy, AiContextPolicyEntry, AiModelsResult, AiProviderProfile,
+    AiProviderProfileInput, AiSettings, AiStreamEnvelope, ApiResourceDescriptor, ContextId,
     ContextInfo, DependencyGraph, DiagnosticsReport, ErrorDetail, EventSummary, Generation,
-    HelmListResult, HomeOverview, IncidentFinding, LogBatch, LogLine, MutationRequest,
-    NamespaceScope, PortForwardInfo, ProjectDefinition, RbacCheckRequest, RbacCheckResult,
-    ResourceDetail, ResourceRef, ResourceSummary, ScopedResponse, SearchResultItem,
-    UserPreferences, WriteModeState,
+    HelmListResult, HelmReleaseSummary, HelmRevisionDiff, HomeOverview, IncidentFinding, LogBatch,
+    LogLine, MutationRequest, NamespaceScope, PortForwardInfo, PrepareAiPromptRequest,
+    PreparedPromptManifest, ProjectDefinition, RbacCheckRequest, RbacCheckResult, ResourceDetail,
+    ResourceRef, ResourceSummary, ScopedResponse, SearchResultItem, UserPreferences,
+    WriteModeState,
 };
 use isakoso_engine::IsakosoEngine;
 use std::sync::Arc;
@@ -167,6 +170,34 @@ async fn list_helm_releases(
         .engine
         .list_helm_scoped(&context_id, generation, &scope)
         .await)
+}
+
+#[tauri::command]
+async fn list_helm_revisions(
+    state: State<'_, AppState>,
+    context_id: ContextId,
+    namespace: String,
+    release_name: String,
+) -> Result<Vec<HelmReleaseSummary>, ErrorDetail> {
+    state
+        .engine
+        .list_helm_revisions(&context_id, &namespace, &release_name)
+        .await
+}
+
+#[tauri::command]
+async fn diff_helm_revisions(
+    state: State<'_, AppState>,
+    context_id: ContextId,
+    namespace: String,
+    release_name: String,
+    from_revision: i32,
+    to_revision: i32,
+) -> Result<HelmRevisionDiff, ErrorDetail> {
+    state
+        .engine
+        .diff_helm_release_revisions(&context_id, &namespace, &release_name, from_revision, to_revision)
+        .await
 }
 
 #[tauri::command]
@@ -426,8 +457,130 @@ async fn export_diagnostics_bundle(state: State<'_, AppState>) -> Result<String,
     state.engine.export_diagnostics_bundle(None).await
 }
 
+// ============================================================================
+// Optional OpenAI-Compatible AI Assistant Commands (ADR 0003)
+// ============================================================================
+
+#[tauri::command]
+async fn get_ai_settings(state: State<'_, AppState>) -> Result<AiSettings, String> {
+    Ok(state.engine.get_ai_settings())
+}
+
+#[tauri::command]
+async fn save_ai_settings(
+    state: State<'_, AppState>,
+    settings: AiSettings,
+) -> Result<AiSettings, String> {
+    state.engine.save_ai_settings(settings)
+}
+
+#[tauri::command]
+async fn list_ai_profiles(state: State<'_, AppState>) -> Result<Vec<AiProviderProfile>, String> {
+    Ok(state.engine.list_ai_profiles())
+}
+
+#[tauri::command]
+async fn save_ai_profile(
+    state: State<'_, AppState>,
+    profile: AiProviderProfileInput,
+) -> Result<AiProviderProfile, ErrorDetail> {
+    state.engine.save_ai_profile(profile)
+}
+
+#[tauri::command]
+async fn delete_ai_profile(
+    state: State<'_, AppState>,
+    profile_id: String,
+) -> Result<(), ErrorDetail> {
+    state.engine.delete_ai_profile(&profile_id).await
+}
+
+#[tauri::command]
+async fn set_ai_profile_secret(
+    state: State<'_, AppState>,
+    profile_id: String,
+    api_key: String,
+) -> Result<AiProviderProfile, ErrorDetail> {
+    state
+        .engine
+        .set_ai_profile_secret(&profile_id, api_key)
+        .await
+}
+
+#[tauri::command]
+async fn clear_ai_profile_secret(
+    state: State<'_, AppState>,
+    profile_id: String,
+) -> Result<AiProviderProfile, ErrorDetail> {
+    state.engine.clear_ai_profile_secret(&profile_id).await
+}
+
+#[tauri::command]
+async fn list_ai_context_policies(
+    state: State<'_, AppState>,
+) -> Result<Vec<AiContextPolicyEntry>, String> {
+    Ok(state.engine.list_ai_context_policies())
+}
+
+#[tauri::command]
+async fn set_ai_context_policy(
+    state: State<'_, AppState>,
+    context_id: ContextId,
+    policy: AiContextEgressPolicy,
+    scrub_network_and_pii_override: Option<bool>,
+) -> Result<AiContextPolicyEntry, String> {
+    state
+        .engine
+        .set_ai_context_policy(context_id, policy, scrub_network_and_pii_override)
+}
+
+#[tauri::command]
+async fn test_ai_connection(
+    state: State<'_, AppState>,
+    profile_id: String,
+) -> Result<AiConnectionTestResult, ErrorDetail> {
+    state.engine.test_ai_connection(&profile_id).await
+}
+
+#[tauri::command]
+async fn list_ai_models(
+    state: State<'_, AppState>,
+    profile_id: String,
+) -> Result<AiModelsResult, ErrorDetail> {
+    state.engine.list_ai_models(&profile_id).await
+}
+
+#[tauri::command]
+async fn prepare_ai_prompt(
+    state: State<'_, AppState>,
+    request: PrepareAiPromptRequest,
+) -> Result<PreparedPromptManifest, ErrorDetail> {
+    state.engine.prepare_ai_prompt(request).await
+}
+
+#[tauri::command]
+async fn send_ai_prompt(
+    state: State<'_, AppState>,
+    manifest_id: String,
+    on_event: Channel<AiStreamEnvelope>,
+) -> Result<String, ErrorDetail> {
+    state
+        .engine
+        .send_ai_prompt(&manifest_id, move |env| {
+            let _ = on_event.send(env);
+        })
+        .await
+}
+
+#[tauri::command]
+async fn cancel_ai_analysis(state: State<'_, AppState>, stream_id: String) -> Result<(), String> {
+    state.engine.cancel_ai_analysis(&stream_id).await;
+    Ok(())
+}
+
 pub fn run() {
     let started_at = Instant::now();
+    isakoso_ai::ensure_rustls_ring_provider();
     tracing_subscriber::fmt()
         .with_env_filter("isakoso=info,warn")
         .init();
@@ -458,6 +611,8 @@ pub fn run() {
             reveal_secret,
             list_events,
             list_helm_releases,
+            list_helm_revisions,
+            diff_helm_revisions,
             get_home_overview,
             get_dependency_graph,
             get_incidents,
@@ -482,6 +637,20 @@ pub fn run() {
             save_preferences,
             get_diagnostics_report,
             export_diagnostics_bundle,
+            get_ai_settings,
+            save_ai_settings,
+            list_ai_profiles,
+            save_ai_profile,
+            delete_ai_profile,
+            set_ai_profile_secret,
+            clear_ai_profile_secret,
+            list_ai_context_policies,
+            set_ai_context_policy,
+            test_ai_connection,
+            list_ai_models,
+            prepare_ai_prompt,
+            send_ai_prompt,
+            cancel_ai_analysis,
         ])
         .on_window_event(move |window, event| {
             if let tauri::WindowEvent::Destroyed = event

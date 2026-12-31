@@ -1,4 +1,5 @@
 import {
+  BrainCircuit,
   ClockAlert,
   FileQuestion,
   Loader2,
@@ -18,6 +19,7 @@ interface RequestStateBannerProps {
   onRetry?: () => void;
   onOpenDiagnostics?: () => void;
   onOpenRbac?: () => void;
+  onExplainRbac?: () => void;
 }
 
 export function RequestStateBanner({
@@ -29,6 +31,7 @@ export function RequestStateBanner({
   onRetry,
   onOpenDiagnostics,
   onOpenRbac,
+  onExplainRbac,
 }: RequestStateBannerProps) {
   if (state === 'live' || state === 'idle') return null;
 
@@ -116,6 +119,12 @@ export function RequestStateBanner({
           </div>
         </div>
         <div className="toolbar-row" style={{ flexShrink: 0 }}>
+          {onExplainRbac && (
+            <button type="button" className="btn btn-ai" onClick={onExplainRbac}>
+              <BrainCircuit size={13} aria-hidden="true" />
+              Explain &amp; Draft Least-Privilege Role
+            </button>
+          )}
           {onOpenRbac && (
             <button type="button" className="btn" onClick={onOpenRbac}>
               Inspect Access/RBAC

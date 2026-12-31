@@ -3,6 +3,14 @@ import type {
   ActionExecutionResult,
   ActionPreview,
   ActivityEntry,
+  AiConnectionTestResult,
+  AiContextEgressPolicy,
+  AiContextPolicyEntry,
+  AiModelsResult,
+  AiProviderProfile,
+  AiProviderProfileInput,
+  AiSettings,
+  AiStreamEnvelope,
   ApiResourceDescriptor,
   ContextId,
   ContextInfo,
@@ -11,6 +19,8 @@ import type {
   EventSummary,
   Generation,
   HelmListResult,
+  HelmReleaseSummary,
+  HelmRevisionDiff,
   HomeOverview,
   IncidentFinding,
   LogBatch,
@@ -18,6 +28,8 @@ import type {
   MutationRequest,
   NamespaceScope,
   PortForwardInfo,
+  PrepareAiPromptRequest,
+  PreparedPromptManifest,
   ProjectDefinition,
   RbacCheckRequest,
   RbacCheckResult,
@@ -72,6 +84,18 @@ export interface IsakosoApi {
     generation: Generation,
     scope: NamespaceScope,
   ): Promise<ScopedResponse<HelmListResult>>;
+  listHelmRevisions(
+    contextId: ContextId,
+    namespace: string,
+    releaseName: string,
+  ): Promise<HelmReleaseSummary[]>;
+  diffHelmRevisions(
+    contextId: ContextId,
+    namespace: string,
+    releaseName: string,
+    fromRevision: number,
+    toRevision: number,
+  ): Promise<HelmRevisionDiff>;
   getHomeOverview(
     contextId: ContextId,
     generation: Generation,
@@ -150,6 +174,28 @@ export interface IsakosoApi {
   savePreferences(preferences: UserPreferences): Promise<UserPreferences>;
   getDiagnosticsReport(): Promise<DiagnosticsReport>;
   exportDiagnosticsBundle(): Promise<string>;
+  // Optional AI Assistant (ADR 0003)
+  getAiSettings(): Promise<AiSettings>;
+  saveAiSettings(settings: AiSettings): Promise<AiSettings>;
+  listAiProfiles(): Promise<AiProviderProfile[]>;
+  saveAiProfile(profile: AiProviderProfileInput): Promise<AiProviderProfile>;
+  deleteAiProfile(profileId: string): Promise<void>;
+  setAiProfileSecret(profileId: string, apiKey: string): Promise<AiProviderProfile>;
+  clearAiProfileSecret(profileId: string): Promise<AiProviderProfile>;
+  listAiContextPolicies(): Promise<AiContextPolicyEntry[]>;
+  setAiContextPolicy(
+    contextId: ContextId,
+    policy: AiContextEgressPolicy,
+    scrubNetworkAndPiiOverride: boolean | null,
+  ): Promise<AiContextPolicyEntry>;
+  testAiConnection(profileId: string): Promise<AiConnectionTestResult>;
+  listAiModels(profileId: string): Promise<AiModelsResult>;
+  prepareAiPrompt(request: PrepareAiPromptRequest): Promise<PreparedPromptManifest>;
+  sendAiPrompt(
+    manifestId: string,
+    onEvent: (envelope: AiStreamEnvelope) => void,
+  ): Promise<string>;
+  cancelAiAnalysis(streamId: string): Promise<void>;
 }
 
 const tauriApi: IsakosoApi = {
@@ -182,6 +228,16 @@ const tauriApi: IsakosoApi = {
     invoke<ScopedResponse<EventSummary[]>>('list_events', { contextId, generation, scope }),
   listHelmReleases: (contextId, generation, scope) =>
     invoke<ScopedResponse<HelmListResult>>('list_helm_releases', { contextId, generation, scope }),
+  listHelmRevisions: (contextId, namespace, releaseName) =>
+    invoke<HelmReleaseSummary[]>('list_helm_revisions', { contextId, namespace, releaseName }),
+  diffHelmRevisions: (contextId, namespace, releaseName, fromRevision, toRevision) =>
+    invoke<HelmRevisionDiff>('diff_helm_revisions', {
+      contextId,
+      namespace,
+      releaseName,
+      fromRevision,
+      toRevision,
+    }),
   getHomeOverview: (contextId, generation, scope) =>
     invoke<HomeOverview>('get_home_overview', { contextId, generation, scope }),
   getDependencyGraph: (contextId, generation, scope) =>
@@ -253,6 +309,31 @@ const tauriApi: IsakosoApi = {
   savePreferences: (preferences) => invoke<UserPreferences>('save_preferences', { preferences }),
   getDiagnosticsReport: () => invoke<DiagnosticsReport>('get_diagnostics_report'),
   exportDiagnosticsBundle: () => invoke<string>('export_diagnostics_bundle'),
+  getAiSettings: () => invoke<AiSettings>('get_ai_settings'),
+  saveAiSettings: (settings) => invoke<AiSettings>('save_ai_settings', { settings }),
+  listAiProfiles: () => invoke<AiProviderProfile[]>('list_ai_profiles'),
+  saveAiProfile: (profile) => invoke<AiProviderProfile>('save_ai_profile', { profile }),
+  deleteAiProfile: (profileId) => invoke<void>('delete_ai_profile', { profileId }),
+  setAiProfileSecret: (profileId, apiKey) =>
+    invoke<AiProviderProfile>('set_ai_profile_secret', { profileId, apiKey }),
+  clearAiProfileSecret: (profileId) =>
+    invoke<AiProviderProfile>('clear_ai_profile_secret', { profileId }),
+  listAiContextPolicies: () => invoke<AiContextPolicyEntry[]>('list_ai_context_policies'),
+  setAiContextPolicy: (contextId, policy, scrubNetworkAndPiiOverride) =>
+    invoke<AiContextPolicyEntry>('set_ai_context_policy', {
+      contextId,
+      policy,
+      scrubNetworkAndPiiOverride,
+    }),
+  testAiConnection: (profileId) => invoke<AiConnectionTestResult>('test_ai_connection', { profileId }),
+  listAiModels: (profileId) => invoke<AiModelsResult>('list_ai_models', { profileId }),
+  prepareAiPrompt: (request) => invoke<PreparedPromptManifest>('prepare_ai_prompt', { request }),
+  sendAiPrompt: (manifestId, onEvent) => {
+    const channel = new Channel<AiStreamEnvelope>();
+    channel.onmessage = onEvent;
+    return invoke<string>('send_ai_prompt', { manifestId, onEvent: channel });
+  },
+  cancelAiAnalysis: (streamId) => invoke<void>('cancel_ai_analysis', { streamId }),
 };
 
 let activeClient: IsakosoApi = tauriApi;

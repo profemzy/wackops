@@ -158,6 +158,11 @@ pub fn search_palette(
             "settings",
         ),
         (
+            "Configure AI Assistant...",
+            "Optional local or cloud OpenAI-compatible AI settings",
+            "settings",
+        ),
+        (
             "Help & Shortcuts",
             "Keyboard navigation and safe operations guide",
             "help",

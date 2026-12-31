@@ -1,32 +1,39 @@
+pub mod ai_orchestrator;
 pub mod demo;
 pub mod search;
 
+use crate::ai_orchestrator::StagedManifestRecord;
 use crate::demo::{DEMO_CTX_PRIMARY, DEMO_CTX_RESTRICTED, DemoCluster};
 use chrono::{Duration as ChronoDuration, Utc};
+use isakoso_ai::client::OpenAiCompatProvider;
+use isakoso_ai::credentials::{InMemorySecretStore, SecretStore, default_secret_store};
 use isakoso_diagnostics::{AppPaths, DiagnosticsStore};
 use isakoso_domain::{
     ActionExecutionResult, ActionPreview, ActivityEntry, ApiResourceDescriptor, ContextId,
     ContextInfo, DependencyGraph, DiagnosticsReport, DiffLineKind, ErrorDetail, EventSummary,
-    FindingCategory, Generation, HelmListResult, HomeOverview, IncidentFinding, LogBatch, LogLine,
-    MutationKind, MutationRequest, NamespaceScope, PortForwardInfo, ProjectDefinition,
-    RbacCheckRequest, RbacCheckResult, RbacVerdict, RequestState, ResourceDetail, ResourceRef,
-    ResourceSummary, ScopedResponse, SearchResultItem, SemanticDiffLine, UserPreferences,
-    WriteModeState,
+    FindingCategory, Generation, HelmListResult, HelmReleaseSummary, HelmRevisionDiff,
+    HomeOverview, IncidentFinding, LogBatch, LogLine, MutationKind, MutationRequest,
+    NamespaceScope, PortForwardInfo, ProjectDefinition, RbacCheckRequest, RbacCheckResult,
+    RbacVerdict, RequestState, ResourceDetail, ResourceRef, ResourceSummary, ScopedResponse,
+    SearchResultItem, SemanticDiffLine, UserPreferences, WriteModeState,
 };
 use isakoso_graph::{analyze_incidents, build_dependency_graph};
 use isakoso_kube::KubeError;
 use isakoso_kube::client::{
-    check_rbac, discover_api_resources, execute_mutation, fetch_kubernetes_version,
-    fetch_pod_logs_once, get_resource_detail, list_dynamic_resources, list_events,
-    list_helm_releases, list_namespaces, open_pod_log_stream, preview_mutation, read_next_log_line,
-    reveal_secret_key, standard_descriptors,
+    check_rbac, diff_json_values, discover_api_resources, execute_mutation,
+    fetch_kubernetes_version, fetch_pod_logs_once, get_resource_detail, lint_k8s_security_risks,
+    list_dynamic_resources, list_events, list_helm_release_revisions, list_helm_releases,
+    list_namespaces, open_pod_log_stream, parse_single_yaml_document, preview_mutation,
+    read_next_log_line, reveal_secret_key, standard_descriptors, validate_manifest_target_identity,
 };
+use isakoso_kube::helm::diff_helm_revisions;
 use isakoso_kube::kubeconfig::{build_client_for_context, load_kubeconfigs};
 use isakoso_storage::AppStorage;
 use k8s_openapi::api::core::v1::Pod;
 use kube::Client;
 use kube::api::{Api, AttachParams};
 use kube::config::Kubeconfig;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -49,9 +56,9 @@ struct ContextRuntime {
     write_mode: WriteModeState,
 }
 
-struct ActiveStream {
-    cancel: CancellationToken,
-    context_id: ContextId,
+pub(crate) struct ActiveStream {
+    pub(crate) cancel: CancellationToken,
+    pub(crate) context_id: ContextId,
 }
 
 struct ActivePortForward {
@@ -59,23 +66,45 @@ struct ActivePortForward {
     cancel: CancellationToken,
 }
 
+const PREVIEW_TTL: Duration = Duration::from_secs(600);
+
+struct CachedPreviewEntry {
+    context_id: ContextId,
+    payload_hash: String,
+    requires_typed_confirmation: bool,
+    created_at: Instant,
+}
+
 pub struct IsakosoEngine {
     app_version: String,
-    storage: Arc<AppStorage>,
-    diagnostics: Arc<DiagnosticsStore>,
+    pub(crate) storage: Arc<AppStorage>,
+    pub(crate) diagnostics: Arc<DiagnosticsStore>,
     kubeconfig: RwLock<Option<Kubeconfig>>,
     kubeconfig_sources: RwLock<Vec<String>>,
-    contexts: RwLock<HashMap<ContextId, ContextRuntime>>,
+    pub(crate) contexts: RwLock<HashMap<ContextId, ContextRuntime>>,
     demo_clusters: RwLock<HashMap<ContextId, DemoCluster>>,
-    active_context: RwLock<Option<ContextId>>,
+    pub(crate) active_context: RwLock<Option<ContextId>>,
     active_scope: RwLock<NamespaceScope>,
     generation: RwLock<Generation>,
     log_streams: RwLock<HashMap<String, ActiveStream>>,
-    port_forwards: RwLock<HashMap<String, ActivePortForward>>,
+    pub(crate) port_forwards: RwLock<HashMap<String, ActivePortForward>>,
+    pending_previews: RwLock<HashMap<String, CachedPreviewEntry>>,
+    pub(crate) ai_provider: Arc<OpenAiCompatProvider>,
+    pub(crate) ai_secrets: Arc<dyn SecretStore>,
+    pub(crate) staged_manifests: RwLock<HashMap<String, StagedManifestRecord>>,
+    pub(crate) ai_streams: Arc<RwLock<HashMap<String, ActiveStream>>>,
 }
 
 impl IsakosoEngine {
     pub fn new(app_version: impl Into<String>, paths: AppPaths) -> Self {
+        Self::new_with_secret_store(app_version, paths, default_secret_store())
+    }
+
+    pub fn new_with_secret_store(
+        app_version: impl Into<String>,
+        paths: AppPaths,
+        ai_secrets: Arc<dyn SecretStore>,
+    ) -> Self {
         let storage = AppStorage::open(&paths.data_dir)
             .unwrap_or_else(|_| AppStorage::open_in_memory().expect("in-memory SQLite"));
         let diagnostics = DiagnosticsStore::new(paths);
@@ -97,12 +126,21 @@ impl IsakosoEngine {
             generation: RwLock::new(Generation(1)),
             log_streams: RwLock::new(HashMap::new()),
             port_forwards: RwLock::new(HashMap::new()),
+            pending_previews: RwLock::new(HashMap::new()),
+            ai_provider: Arc::new(OpenAiCompatProvider::new()),
+            ai_secrets,
+            staged_manifests: RwLock::new(HashMap::new()),
+            ai_streams: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
     pub fn new_for_test() -> Self {
         let tmp = std::env::temp_dir().join(format!("isakoso-test-{}", Uuid::new_v4()));
-        Self::new("0.1.0-test", AppPaths::from_root(&tmp))
+        Self::new_with_secret_store(
+            "0.1.0-test",
+            AppPaths::from_root(&tmp),
+            Arc::new(InMemorySecretStore::new()),
+        )
     }
 
     pub async fn current_generation(&self) -> Generation {
@@ -271,9 +309,14 @@ impl IsakosoEngine {
                 rt.write_mode.expires_at = None;
                 rt.write_mode.reason = Some("Auto-locked on context switch".into());
             }
-            // Cancel log streams and port forwards bound to previous context
+            // Cancel log streams, AI streams, staged manifests, and port forwards bound to previous context
             self.cancel_streams_for_context(prev_id).await;
+            self.cancel_ai_for_context(prev_id).await;
             self.stop_port_forwards_for_context(prev_id).await;
+            self.pending_previews
+                .write()
+                .await
+                .retain(|_, p| &p.context_id != prev_id);
         }
 
         *self.active_context.write().await = Some(context_id.clone());
@@ -300,6 +343,7 @@ impl IsakosoEngine {
 
     pub async fn set_namespace_scope(&self, scope: NamespaceScope) -> Generation {
         *self.active_scope.write().await = scope;
+        self.cancel_all_ai().await;
         self.bump_generation().await
     }
 
@@ -1233,6 +1277,73 @@ impl IsakosoEngine {
         }
     }
 
+    pub async fn list_helm_revisions(
+        &self,
+        context_id: &ContextId,
+        namespace: &str,
+        release_name: &str,
+    ) -> Result<Vec<HelmReleaseSummary>, ErrorDetail> {
+        if let Some(demo) = self.demo_clusters.read().await.get(context_id).cloned() {
+            if demo.simulated_offline {
+                return Err(ErrorDetail::new(
+                    "CLUSTER_OFFLINE",
+                    "Cluster unreachable (simulated).",
+                    None,
+                    true,
+                    None,
+                ));
+            }
+            return demo
+                .helm_revisions(namespace, release_name)
+                .map_err(|msg| ErrorDetail::new("FORBIDDEN", msg, Some(403), false, None));
+        }
+        let client = self
+            .get_or_build_client(context_id)
+            .await
+            .map_err(|e| e.to_error_detail())?;
+        list_helm_release_revisions(&client, namespace, release_name)
+            .await
+            .map_err(|e| e.to_error_detail())
+    }
+
+    pub async fn diff_helm_release_revisions(
+        &self,
+        context_id: &ContextId,
+        namespace: &str,
+        release_name: &str,
+        from_revision: i32,
+        to_revision: i32,
+    ) -> Result<HelmRevisionDiff, ErrorDetail> {
+        let revisions = self
+            .list_helm_revisions(context_id, namespace, release_name)
+            .await?;
+        let rev_a = revisions
+            .iter()
+            .find(|r| r.revision == from_revision)
+            .ok_or_else(|| {
+                ErrorDetail::new(
+                    "NOT_FOUND",
+                    format!("Helm revision {from_revision} not found for '{release_name}'."),
+                    Some(404),
+                    false,
+                    None,
+                )
+            })?;
+        let rev_b = revisions
+            .iter()
+            .find(|r| r.revision == to_revision)
+            .ok_or_else(|| {
+                ErrorDetail::new(
+                    "NOT_FOUND",
+                    format!("Helm revision {to_revision} not found for '{release_name}'."),
+                    Some(404),
+                    false,
+                    None,
+                )
+            })?;
+        Ok(diff_helm_revisions(rev_a, rev_b))
+    }
+
     pub async fn check_rbac_access(&self, req: RbacCheckRequest) -> RbacCheckResult {
         let verdict = if let Some(demo) = self
             .demo_clusters
@@ -2017,6 +2128,22 @@ impl IsakosoEngine {
         }
     }
 
+    async fn cache_preview(&self, req: &MutationRequest, preview: &ActionPreview) {
+        let now = Instant::now();
+        let hash = mutation_payload_hash(req);
+        let mut guard = self.pending_previews.write().await;
+        guard.retain(|_, v| now.duration_since(v.created_at) < PREVIEW_TTL);
+        guard.insert(
+            preview.preview_id.clone(),
+            CachedPreviewEntry {
+                context_id: req.context_id.clone(),
+                payload_hash: hash,
+                requires_typed_confirmation: preview.requires_typed_confirmation,
+                created_at: now,
+            },
+        );
+    }
+
     pub async fn preview_action(&self, req: MutationRequest) -> Result<ActionPreview, ErrorDetail> {
         let wm = self.get_write_mode(&req.context_id).await;
         if let Some(demo) = self
@@ -2038,6 +2165,7 @@ impl IsakosoEngine {
             let rbac = demo.rbac_for(req.mutation_kind.k8s_verb(), &req.target.plural);
             let mut diff_lines = Vec::new();
             let mut impact_lines = Vec::new();
+            let mut security_warnings = Vec::new();
             let mut is_noop = false;
             let summary = match req.mutation_kind {
                 MutationKind::Scale => {
@@ -2114,6 +2242,50 @@ impl IsakosoEngine {
                         diff_lines.len()
                     )
                 }
+                MutationKind::ApplyYaml | MutationKind::CreateYaml => {
+                    let yaml_str = req.yaml_content.as_deref().ok_or_else(|| {
+                        ErrorDetail::new(
+                            "INVALID_INPUT",
+                            "YAML payload is required.",
+                            Some(422),
+                            false,
+                            None,
+                        )
+                    })?;
+                    let parsed = parse_single_yaml_document(yaml_str)
+                        .map_err(|e| e.to_error_detail())?;
+                    let namespaced = req.target.namespace.is_some();
+                    validate_manifest_target_identity(&parsed, &req.target, namespaced)
+                        .map_err(|e| e.to_error_detail())?;
+                    let existing_val = if req.mutation_kind == MutationKind::ApplyYaml {
+                        demo.detail_for(&req.target)
+                            .and_then(|d| serde_yaml_ng::from_str::<serde_json::Value>(&d.yaml).ok())
+                    } else {
+                        None
+                    };
+                    let base = existing_val
+                        .clone()
+                        .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new()));
+                    diff_lines = diff_json_values("", &base, &parsed);
+                    is_noop =
+                        req.mutation_kind == MutationKind::ApplyYaml && diff_lines.is_empty();
+                    security_warnings = lint_k8s_security_risks(
+                        &req.target.kind,
+                        existing_val.as_ref(),
+                        &parsed,
+                    );
+                    impact_lines.push("Validated manifest change in demo sandbox.".into());
+                    format!(
+                        "{} YAML for {} '{}'",
+                        if req.mutation_kind == MutationKind::CreateYaml {
+                            "Create"
+                        } else {
+                            "Apply"
+                        },
+                        req.target.kind,
+                        req.target.name
+                    )
+                }
                 _ => {
                     impact_lines.push("Validated manifest change in demo sandbox.".into());
                     format!(
@@ -2125,7 +2297,8 @@ impl IsakosoEngine {
 
             let requires_typed_confirmation = req
                 .mutation_kind
-                .requires_typed_confirmation(&req.target.kind, req.desired_replicas);
+                .requires_typed_confirmation(&req.target.kind, req.desired_replicas)
+                || !security_warnings.is_empty();
             let blocked_reason = if is_noop {
                 Some("No-op change: target already matches requested state.".into())
             } else if !wm.enabled {
@@ -2138,14 +2311,15 @@ impl IsakosoEngine {
             } else {
                 None
             };
-            return Ok(ActionPreview {
+            let preview = ActionPreview {
                 preview_id: Uuid::new_v4().to_string(),
-                context_id: req.context_id,
-                target: req.target,
+                context_id: req.context_id.clone(),
+                target: req.target.clone(),
                 mutation_kind: req.mutation_kind,
                 summary,
                 impact_lines,
                 diff_lines,
+                security_warnings,
                 dry_run_passed: true,
                 dry_run_message: "Demo sandbox dry-run validation passed.".into(),
                 rbac_verdict: rbac,
@@ -2154,7 +2328,9 @@ impl IsakosoEngine {
                 requires_typed_confirmation,
                 can_execute: blocked_reason.is_none(),
                 blocked_reason,
-            });
+            };
+            self.cache_preview(&req, &preview).await;
+            return Ok(preview);
         }
 
         let (resolved_target, namespaced) = self.resolve_target_ref(&req.target).await;
@@ -2167,9 +2343,11 @@ impl IsakosoEngine {
             .get_or_build_client(&resolved_req.context_id)
             .await
             .map_err(|e| e.to_error_detail())?;
-        preview_mutation(&client, &resolved_req, wm.enabled, namespaced)
+        let preview = preview_mutation(&client, &resolved_req, wm.enabled, namespaced)
             .await
-            .map_err(|e| e.to_error_detail())
+            .map_err(|e| e.to_error_detail())?;
+        self.cache_preview(&resolved_req, &preview).await;
+        Ok(preview)
     }
 
     pub async fn execute_action(
@@ -2207,15 +2385,99 @@ impl IsakosoEngine {
             };
         }
 
-        if req
+        // Verify preview binding so the executed payload cannot drift from the previewed manifest
+        let mut requires_typed_from_preview = false;
+        let mut preview_check_req = req.clone();
+        if !self.demo_clusters.read().await.contains_key(&req.context_id) {
+            let (resolved_target, namespaced) = self.resolve_target_ref(&req.target).await;
+            preview_check_req.target = resolved_target;
+            if !namespaced {
+                preview_check_req.target.namespace = None;
+            }
+        }
+        if let Some(ref pid) = req.preview_id {
+            let expected_hash = mutation_payload_hash(&preview_check_req);
+            let matched = {
+                let previews = self.pending_previews.read().await;
+                previews.get(pid).and_then(|entry| {
+                    if entry.context_id == req.context_id
+                        && entry.created_at.elapsed() < PREVIEW_TTL
+                        && entry.payload_hash == expected_hash
+                    {
+                        Some(entry.requires_typed_confirmation)
+                    } else {
+                        None
+                    }
+                })
+            };
+            match matched {
+                Some(req_typed) => {
+                    requires_typed_from_preview = req_typed;
+                }
+                None => {
+                    self.pending_previews.write().await.remove(pid);
+                    let err = ErrorDetail::new(
+                        "PREVIEW_MISMATCH",
+                        "Execution rejected: preview expired, context changed, or payload drifted from the previewed diff. Re-run Preview before applying.",
+                        Some(409),
+                        false,
+                        Some("Click Refresh Preview to verify the exact manifest diff before executing.".into()),
+                    );
+                    self.record_activity(
+                        &req,
+                        &activity_id,
+                        &correlation_id,
+                        "blocked",
+                        Some(&err.message),
+                    );
+                    return ActionExecutionResult {
+                        activity_id,
+                        correlation_id,
+                        succeeded: false,
+                        message: err.message.clone(),
+                        error: Some(err),
+                        updated_resource_version: None,
+                    };
+                }
+            }
+        } else if matches!(
+            req.mutation_kind,
+            MutationKind::ApplyYaml | MutationKind::CreateYaml
+        ) {
+            let err = ErrorDetail::new(
+                "PREVIEW_REQUIRED",
+                "YAML Apply/Create execution requires a verified preview_id from preview_mutation.",
+                Some(422),
+                false,
+                Some("Run Preview first so the manifest diff and security checks are verified.".into()),
+            );
+            self.record_activity(
+                &req,
+                &activity_id,
+                &correlation_id,
+                "blocked",
+                Some(&err.message),
+            );
+            return ActionExecutionResult {
+                activity_id,
+                correlation_id,
+                succeeded: false,
+                message: err.message.clone(),
+                error: Some(err),
+                updated_resource_version: None,
+            };
+        }
+
+        if (req
             .mutation_kind
             .requires_typed_confirmation(&req.target.kind, req.desired_replicas)
+            || requires_typed_from_preview)
             && confirmation_text.as_deref() != Some(req.target.name.as_str())
         {
             let err = ErrorDetail::new(
                 "CONFIRMATION_REQUIRED",
                 format!(
-                    "Destructive action requires typing the exact resource name '{}'.",
+                    "This action requires typing the exact resource name '{}'.",
                     req.target.name
                 ),
                 None,
@@ -2237,6 +2499,11 @@ impl IsakosoEngine {
                 error: Some(err),
                 updated_resource_version: None,
             };
+        }
+
+        // Consume verified preview_id only after typed confirmation succeeds so typos can be corrected
+        if let Some(ref pid) = req.preview_id {
+            self.pending_previews.write().await.remove(pid);
         }
 
         // Demo execution
@@ -3060,8 +3327,30 @@ impl IsakosoEngine {
     pub async fn diagnostics_report(&self) -> DiagnosticsReport {
         let sources = self.kubeconfig_sources.read().await.clone();
         let active = self.contexts.read().await.len();
-        self.diagnostics
-            .build_report(&self.app_version, sources, active)
+        let mut report = self
+            .diagnostics
+            .build_report(&self.app_version, sources, active);
+        let ai_settings = self.get_ai_settings();
+        let profiles = self.list_ai_profiles();
+        let mut loopback = 0usize;
+        let mut private = 0usize;
+        let mut cloud = 0usize;
+        for p in &profiles {
+            match p.endpoint_class {
+                isakoso_domain::AiEndpointClass::Loopback => loopback += 1,
+                isakoso_domain::AiEndpointClass::PrivateNetwork => private += 1,
+                isakoso_domain::AiEndpointClass::PublicCloud => cloud += 1,
+            }
+        }
+        report.ai_summary = Some(format!(
+            "enabled={}, profiles={} (loopback={}, private={}, cloud={})",
+            ai_settings.enabled,
+            profiles.len(),
+            loopback,
+            private,
+            cloud
+        ));
+        report
     }
 
     pub async fn export_diagnostics_bundle(
@@ -3134,10 +3423,35 @@ impl IsakosoEngine {
         for (_, s) in self.log_streams.write().await.drain() {
             s.cancel.cancel();
         }
+        self.cancel_all_ai().await;
         for (_, pf) in self.port_forwards.write().await.drain() {
             pf.cancel.cancel();
         }
+        self.pending_previews.write().await.clear();
     }
+}
+
+fn mutation_payload_hash(req: &MutationRequest) -> String {
+    let mut hasher = Sha256::new();
+    let canonical = serde_json::json!({
+        "contextId": req.context_id,
+        "target": {
+            "apiVersion": req.target.api_version,
+            "kind": req.target.kind,
+            "plural": req.target.plural,
+            "namespace": req.target.namespace,
+            "name": req.target.name,
+        },
+        "mutationKind": req.mutation_kind,
+        "desiredReplicas": req.desired_replicas,
+        "yamlContent": req.yaml_content,
+        "configMapData": req.config_map_data,
+        "targetRevision": req.target_revision,
+    });
+    let bytes = serde_json::to_vec(&canonical).unwrap_or_default();
+    hasher.update(&bytes);
+    let digest = hasher.finalize();
+    digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn format_mutation_action_name(kind: MutationKind) -> &'static str {
@@ -3155,7 +3469,7 @@ fn format_mutation_action_name(kind: MutationKind) -> &'static str {
 }
 
 fn format_mutation_summary(req: &MutationRequest) -> String {
-    match req.mutation_kind {
+    let base = match req.mutation_kind {
         MutationKind::Scale => format!(
             "Scale {} '{}' to {} replicas",
             req.target.kind,
@@ -3179,6 +3493,13 @@ fn format_mutation_summary(req: &MutationRequest) -> String {
         MutationKind::RolloutUndo => {
             format!("Rollout undo {} '{}'", req.target.kind, req.target.name)
         }
+    };
+    if let Some(ref attr) = req.ai_attribution
+        && !attr.trim().is_empty()
+    {
+        format!("{base} [AI-drafted, human-approved; {}]", attr.trim())
+    } else {
+        base
     }
 }
 
@@ -3307,6 +3628,8 @@ mod tests {
                 yaml_content: None,
                 config_map_data: None,
                 target_revision: None,
+                preview_id: None,
+                ai_attribution: None,
             })
             .await
             .unwrap();
@@ -3326,6 +3649,8 @@ mod tests {
                 yaml_content: None,
                 config_map_data: None,
                 target_revision: None,
+                preview_id: None,
+                ai_attribution: None,
             })
             .await
             .unwrap();
@@ -3371,6 +3696,8 @@ mod tests {
                 yaml_content: None,
                 config_map_data: None,
                 target_revision: None,
+                preview_id: None,
+                ai_attribution: None,
             })
             .await
             .unwrap();
@@ -3378,7 +3705,7 @@ mod tests {
         assert!(!noop.can_execute);
 
         // Real scale 2 -> 4 succeeds and writes Session Activity
-        let req = MutationRequest {
+        let mut req = MutationRequest {
             context_id: ctx_a.clone(),
             target: dep.resource_ref.clone(),
             mutation_kind: MutationKind::Scale,
@@ -3386,9 +3713,12 @@ mod tests {
             yaml_content: None,
             config_map_data: None,
             target_revision: None,
+            preview_id: None,
+            ai_attribution: None,
         };
         let preview = engine.preview_action(req.clone()).await.unwrap();
         assert!(preview.can_execute);
+        req.preview_id = Some(preview.preview_id);
         let exec = engine.execute_action(req, None).await;
         assert!(exec.succeeded);
 
@@ -3473,5 +3803,193 @@ mod tests {
         assert_eq!(overview.pods_running, Some(3));
         assert_eq!(overview.pods_succeeded, Some(1));
         assert_eq!(overview.pods_failing, Some(1));
+    }
+
+    #[tokio::test]
+    async fn apply_yaml_enforces_preview_hash_security_linter_and_ai_attribution() {
+        let engine = IsakosoEngine::new_for_test();
+        engine.enable_demo_mode().await;
+        let ctx_a = ContextId::new(DEMO_CTX_PRIMARY);
+        let (cur_gen, _, _) = engine.select_context(ctx_a.clone()).await;
+        engine.set_write_mode(ctx_a.clone(), true, None).await;
+
+        let dep = engine
+            .list_resources(
+                &ctx_a,
+                cur_gen,
+                "deployments",
+                Some("apps/v1"),
+                &NamespaceScope::Single {
+                    namespace: "payments".into(),
+                },
+            )
+            .await
+            .data
+            .unwrap()
+            .into_iter()
+            .find(|d| d.resource_ref.name == "checkout-api")
+            .unwrap();
+
+        let risky_yaml = "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: checkout-api\n  namespace: payments\nspec:\n  replicas: 3\n  template:\n    spec:\n      containers:\n        - name: api\n          image: ghcr.io/org/api:v2\n          securityContext:\n            privileged: true\n";
+        let req = MutationRequest {
+            context_id: ctx_a.clone(),
+            target: dep.resource_ref.clone(),
+            mutation_kind: MutationKind::ApplyYaml,
+            desired_replicas: None,
+            yaml_content: Some(risky_yaml.into()),
+            config_map_data: None,
+            target_revision: None,
+            preview_id: None,
+            ai_attribution: Some("ollama/qwen2.5".into()),
+        };
+        let preview = engine.preview_action(req.clone()).await.unwrap();
+        assert!(!preview.security_warnings.is_empty());
+        assert!(preview.requires_typed_confirmation);
+
+        // Tampered payload with original preview_id MUST be rejected
+        let mut tampered = req.clone();
+        tampered.preview_id = Some(preview.preview_id.clone());
+        tampered.yaml_content = Some(risky_yaml.replace("replicas: 3", "replicas: 9"));
+        let drift_res = engine
+            .execute_action(tampered, Some("checkout-api".into()))
+            .await;
+        assert!(!drift_res.succeeded);
+        assert_eq!(drift_res.error.unwrap().code, "PREVIEW_MISMATCH");
+
+        // Fresh preview + missing typed confirmation MUST be rejected
+        let preview2 = engine.preview_action(req.clone()).await.unwrap();
+        let mut exec_req = req.clone();
+        exec_req.preview_id = Some(preview2.preview_id);
+        let no_confirm = engine.execute_action(exec_req.clone(), None).await;
+        assert!(!no_confirm.succeeded);
+        assert_eq!(no_confirm.error.unwrap().code, "CONFIRMATION_REQUIRED");
+
+        // Fresh preview + exact typed confirmation succeeds and logs AI attribution
+        let preview3 = engine.preview_action(req.clone()).await.unwrap();
+        let mut ok_req = req;
+        ok_req.preview_id = Some(preview3.preview_id);
+        let ok = engine
+            .execute_action(ok_req, Some("checkout-api".into()))
+            .await;
+        assert!(ok.succeeded);
+        let act = engine.list_activity(Some(ctx_a.as_str()), 5);
+        assert!(
+            act[0]
+                .summary
+                .contains("[AI-drafted, human-approved; ollama/qwen2.5]")
+        );
+    }
+
+    #[tokio::test]
+    async fn ai_orchestrator_enforces_opt_in_secret_block_context_policy_and_generation_purge() {
+        use isakoso_domain::{
+            AiAttachmentSpec, AiAuthMode, AiContextEgressPolicy, AiProviderPreset,
+            AiProviderProfileInput, AiProxyMode, AiStructuredOutputMode, AiTaskKind,
+            PrepareAiPromptRequest,
+        };
+
+        let engine = IsakosoEngine::new_for_test();
+        engine.enable_demo_mode().await;
+        let ctx_a = ContextId::new(DEMO_CTX_PRIMARY);
+        let ctx_b = ContextId::new(DEMO_CTX_RESTRICTED);
+        let (gen1, _, _) = engine.select_context(ctx_a.clone()).await;
+
+        // 1. Disabled by default -> prepare_ai_prompt MUST fail
+        assert!(!engine.get_ai_settings().enabled);
+        let err_disabled = engine
+            .prepare_ai_prompt(PrepareAiPromptRequest {
+                context_id: ctx_a.clone(),
+                generation: gen1,
+                task_kind: AiTaskKind::DiagnoseIncident,
+                profile_id: None,
+                user_prompt: "Explain crash".into(),
+                attachments: Vec::new(),
+                disabled_attachment_ids: Vec::new(),
+                scrub_network_and_pii: None,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err_disabled.code, "AI_DISABLED");
+
+        // 2. Configure local profile + enable AI
+        let prof = engine
+            .save_ai_profile(AiProviderProfileInput {
+                id: None,
+                name: "Local Ollama".into(),
+                preset: AiProviderPreset::Ollama,
+                base_url: "http://127.0.0.1:11434".into(),
+                model: "qwen2.5:14b".into(),
+                auth_mode: AiAuthMode::None,
+                proxy_mode: AiProxyMode::Direct,
+                structured_output_mode: AiStructuredOutputMode::Auto,
+                ca_cert_path: None,
+                allow_insecure_lan_http: false,
+                first_byte_timeout_secs: 30,
+                max_output_tokens: 1024,
+                temperature: 0.15,
+                is_default: true,
+            })
+            .unwrap();
+        let mut settings = engine.get_ai_settings();
+        settings.enabled = true;
+        engine.save_ai_settings(settings).unwrap();
+
+        // 3. Secret YAML attachment MUST NEVER leak secret values
+        let secret_ref = ResourceRef {
+            context_id: ctx_a.clone(),
+            api_version: "v1".into(),
+            kind: "Secret".into(),
+            plural: "secrets".into(),
+            namespace: Some("payments".into()),
+            name: "checkout-signing".into(),
+            uid: "demo-secret-1".into(),
+            resource_version: Some("1001".into()),
+        };
+        let manifest = engine
+            .prepare_ai_prompt(PrepareAiPromptRequest {
+                context_id: ctx_a.clone(),
+                generation: gen1,
+                task_kind: AiTaskKind::ExplainResource,
+                profile_id: Some(prof.id.clone()),
+                user_prompt: "Explain this resource".into(),
+                attachments: vec![AiAttachmentSpec::ResourceYaml { target: secret_ref }],
+                disabled_attachment_ids: Vec::new(),
+                scrub_network_and_pii: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(manifest.attachments.len(), 1);
+        assert!(manifest.attachments[0]
+            .redacted_preview
+            .contains("hard-blocked from AI egress"));
+        assert!(!manifest.attachments[0].redacted_preview.contains("whsec_"));
+
+        // 4. Context switch purges staged manifests immediately
+        let _ = engine.select_context(ctx_b.clone()).await;
+        let send_after_switch = engine
+            .send_ai_prompt(&manifest.manifest_id, |_| {})
+            .await
+            .unwrap_err();
+        assert_eq!(send_after_switch.code, "MANIFEST_EXPIRED");
+
+        // 5. Block policy rejects prepare_ai_prompt
+        let (gen3, _, _) = engine.select_context(ctx_a.clone()).await;
+        engine
+            .set_ai_context_policy(ctx_a.clone(), AiContextEgressPolicy::Block, None)
+            .unwrap();
+        let blocked = engine
+            .prepare_ai_prompt(PrepareAiPromptRequest {
+                context_id: ctx_a.clone(),
+                generation: gen3,
+                task_kind: AiTaskKind::DiagnoseIncident,
+                profile_id: Some(prof.id),
+                user_prompt: "Explain".into(),
+                attachments: Vec::new(),
+                disabled_attachment_ids: Vec::new(),
+                scrub_network_and_pii: None,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(blocked.code, "AI_CONTEXT_BLOCKED");
     }
 }

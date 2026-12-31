@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   ArrowDown,
+  BrainCircuit,
   Clock,
   Copy,
   Download,
@@ -90,6 +91,12 @@ interface LogViewerProps {
   namespace: string;
   podName: string;
   containers: ContainerSummary[];
+  highlightSeq?: number | null;
+  onExplainLogs?: (payload: {
+    container: string | null;
+    previous: boolean;
+    lines: LogLine[];
+  }) => void;
 }
 
 export function LogViewer({
@@ -98,6 +105,8 @@ export function LogViewer({
   namespace,
   podName,
   containers,
+  highlightSeq = null,
+  onExplainLogs,
 }: LogViewerProps) {
   const defaultContainer = containers[0]?.name ?? '';
   const [container, setContainer] = useState(defaultContainer);
@@ -122,6 +131,14 @@ export function LogViewer({
   const boxRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const programmaticScrollRef = useRef(false);
+  const highlightedLineRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (highlightSeq !== null && highlightedLineRef.current) {
+      setAutoScrollLocked(false);
+      highlightedLineRef.current.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    }
+  }, [highlightSeq]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -530,6 +547,29 @@ export function LogViewer({
         >
           {filteredLines.length} / {parsedLines.length}
         </span>
+        {onExplainLogs && (
+          <button
+            type="button"
+            className="btn btn-ai"
+            style={{ padding: '4px 9px', flexShrink: 0 }}
+            disabled={filteredLines.length === 0}
+            title="Analyze currently loaded/filtered log lines with AI (does not auto-stream)"
+            onClick={() =>
+              onExplainLogs({
+                container: container || null,
+                previous,
+                lines: filteredLines.map((l) => ({
+                  seq: l.seq,
+                  timestamp: l.tsDisplay,
+                  text: l.rawText,
+                })),
+              })
+            }
+          >
+            <BrainCircuit size={13} aria-hidden="true" />
+            Explain
+          </button>
+        )}
       </div>
 
       {error && (
@@ -568,8 +608,13 @@ export function LogViewer({
                           : l.level === 'info'
                             ? 'log-lvl-info'
                             : '';
+                    const isCited = highlightSeq !== null && l.seq === highlightSeq;
                     return (
-                      <div key={l.seq} className="log-line">
+                      <div
+                        key={l.seq}
+                        ref={isCited ? highlightedLineRef : undefined}
+                        className={`log-line${isCited ? ' ai-citation-highlight' : ''}`}
+                      >
                         {showLineNumbers && (
                           <span className="log-lineno" aria-hidden="true">
                             {l.seq}

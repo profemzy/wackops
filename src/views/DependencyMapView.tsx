@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { List, Maximize2, Network, RefreshCw, ZoomIn, ZoomOut } from 'lucide-react';
+import { BrainCircuit, List, Maximize2, Network, RefreshCw, ZoomIn, ZoomOut } from 'lucide-react';
 import { getApi } from '@/api/client';
 import { HealthBadge } from '@/components/StatusBadge';
 import { RequestStateBanner } from '@/components/RequestStateBanner';
 import type {
+  AiAvailability,
   ContextInfo,
   DependencyGraph,
   EdgeKind,
@@ -13,6 +14,7 @@ import type {
   NamespaceScope,
   RequestState,
   ResourceRef,
+  TypedEdge,
 } from '@/types/ipc';
 import { allowsNumericCount, scopeLabel } from '@/types/ipc';
 
@@ -20,7 +22,14 @@ interface DependencyMapViewProps {
   context: ContextInfo | null;
   generation: Generation;
   scope: NamespaceScope;
+  aiAvailability?: AiAvailability;
   onSelectResource?: (ref: ResourceRef) => void;
+  onAnalyzeBlastRadius?: (
+    ref: ResourceRef,
+    upstream: TypedEdge[],
+    downstream: TypedEdge[],
+    neighborSummaries: string[],
+  ) => void;
   onFreshness?: (
     contextId: string,
     state: RequestState,
@@ -173,9 +182,12 @@ export function DependencyMapView({
   context,
   generation,
   scope,
+  aiAvailability = 'unconfigured',
   onSelectResource,
+  onAnalyzeBlastRadius,
   onFreshness,
 }: DependencyMapViewProps) {
+  const aiReady = aiAvailability === 'ready';
   const [state, setState] = useState<RequestState>('idle');
   const [graph, setGraph] = useState<DependencyGraph | null>(null);
   const [error, setError] = useState<ErrorDetail | null>(null);
@@ -498,9 +510,9 @@ export function DependencyMapView({
     return () => el.removeEventListener('wheel', onCanvasWheel);
   }, [state, graph, viewMode]);
 
-  const openNodeInInspector = (node: GraphNode) => {
-    if (!context || !onSelectResource) return;
-    onSelectResource({
+  const buildNodeResourceRef = (node: GraphNode): ResourceRef | null => {
+    if (!context) return null;
+    return {
       contextId: context.id,
       apiVersion: node.apiVersion || guessApiVersion(node.kind),
       kind: node.kind,
@@ -509,7 +521,14 @@ export function DependencyMapView({
       name: node.name,
       uid: node.uid,
       resourceVersion: null,
-    });
+    };
+  };
+
+  const openNodeInInspector = (node: GraphNode) => {
+    const ref = buildNodeResourceRef(node);
+    if (ref && onSelectResource) {
+      onSelectResource(ref);
+    }
   };
 
   return (
@@ -1000,16 +1019,44 @@ export function DependencyMapView({
                 <div style={{ fontSize: '0.76rem', color: 'var(--isakoso-ink-muted)' }}>
                   {selectedNode.namespace ?? 'Cluster-scoped'}
                 </div>
-                {onSelectResource && (
-                  <button
-                    type="button"
-                    className="btn"
-                    style={{ marginTop: 8 }}
-                    onClick={() => openNodeInInspector(selectedNode)}
-                  >
-                    Inspect {selectedNode.kind}
-                  </button>
-                )}
+                <div className="toolbar-row" style={{ marginTop: 8 }}>
+                  {onSelectResource && (
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => openNodeInInspector(selectedNode)}
+                    >
+                      Inspect {selectedNode.kind}
+                    </button>
+                  )}
+                  {aiReady &&
+                    onAnalyzeBlastRadius &&
+                    (selectedNode.health === 'danger' || selectedNode.health === 'warning') && (
+                      <button
+                        type="button"
+                        className="btn btn-ai"
+                        onClick={() => {
+                          const ref = buildNodeResourceRef(selectedNode);
+                          if (!ref || !graph) return;
+                          const neighborUids = new Set<string>();
+                          for (const e of selectedEdges.hostedOrDependents) neighborUids.add(e.sourceUid);
+                          for (const e of selectedEdges.outgoing) neighborUids.add(e.targetUid);
+                          const neighborSummaries = graph.nodes
+                            .filter((n) => neighborUids.has(n.uid))
+                            .map((n) => `${n.kind}/${n.name} (${n.statusLabel}, health=${n.health})`);
+                          onAnalyzeBlastRadius(
+                            ref,
+                            selectedEdges.hostedOrDependents,
+                            selectedEdges.outgoing,
+                            neighborSummaries,
+                          );
+                        }}
+                      >
+                        <BrainCircuit size={13} aria-hidden="true" />
+                        Analyze Blast Radius
+                      </button>
+                    )}
+                </div>
               </div>
 
               <div>

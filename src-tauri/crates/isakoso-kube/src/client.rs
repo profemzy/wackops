@@ -433,6 +433,32 @@ pub async fn list_helm_releases(
     })
 }
 
+/// Lists all stored revisions for a single Helm v3 release in descending revision order.
+pub async fn list_helm_release_revisions(
+    client: &Client,
+    namespace: &str,
+    release_name: &str,
+) -> Result<Vec<isakoso_domain::HelmReleaseSummary>, KubeError> {
+    let api: Api<Secret> = Api::namespaced(client.clone(), namespace);
+    let label_selector = format!("owner=helm,name={release_name}");
+    let lp = ListParams::default().labels(&label_selector);
+    let list = api.list(&lp).await.map_err(KubeError::from_kube)?;
+
+    let mut revisions = Vec::new();
+    for secret in list.items {
+        if secret.type_.as_deref() != Some("helm.sh/release.v1") {
+            continue;
+        }
+        if let Ok(rel) = decode_helm_secret(&secret)
+            && rel.name == release_name
+        {
+            revisions.push(rel);
+        }
+    }
+    revisions.sort_by_key(|r| std::cmp::Reverse(r.revision));
+    Ok(revisions)
+}
+
 pub async fn check_rbac(client: &Client, req: &RbacCheckRequest) -> RbacVerdict {
     let api: Api<SelfSubjectAccessReview> = Api::all(client.clone());
     let ssar = SelfSubjectAccessReview {
@@ -594,6 +620,7 @@ pub async fn preview_mutation(
 
     let mut diff_lines = Vec::new();
     let mut impact_lines = Vec::new();
+    let mut security_warnings = Vec::new();
     let mut is_noop = false;
     let summary;
 
@@ -796,8 +823,8 @@ pub async fn preview_mutation(
                 .yaml_content
                 .as_deref()
                 .ok_or_else(|| KubeError::InvalidInput("YAML payload is required".into()))?;
-            let parsed: Value = serde_yaml_ng::from_str(yaml_str)
-                .map_err(|e| KubeError::InvalidInput(format!("Invalid YAML syntax: {e}")))?;
+            let parsed = parse_single_yaml_document(yaml_str)?;
+            validate_manifest_target_identity(&parsed, &req.target, namespaced)?;
             summary = format!(
                 "{} YAML for {} '{}'",
                 if req.mutation_kind == MutationKind::CreateYaml {
@@ -808,18 +835,10 @@ pub async fn preview_mutation(
                 req.target.kind,
                 req.target.name
             );
-            diff_lines.push(SemanticDiffLine {
-                kind: DiffLineKind::Modified,
-                path: "manifest".into(),
-                old_value: None,
-                new_value: Some(format!("{} lines", yaml_str.lines().count())),
-                display: format!(
-                    "Manifest ({} lines) validated via server-side dry-run",
-                    yaml_str.lines().count()
-                ),
-            });
             impact_lines.push("Applies manifest with Server-Side Apply (force: false) to surface field-manager conflicts.".into());
             if req.mutation_kind == MutationKind::CreateYaml {
+                diff_lines = diff_json_values("", &Value::Object(serde_json::Map::new()), &parsed);
+                security_warnings = lint_k8s_security_risks(&req.target.kind, None, &parsed);
                 let dyn_obj: DynamicObject = serde_json::from_value(parsed).map_err(|e| {
                     KubeError::InvalidInput(format!("Invalid Kubernetes manifest: {e}"))
                 })?;
@@ -834,14 +853,27 @@ pub async fn preview_mutation(
                 .map(|_| "Server-side dry-run create passed.".to_string())
                 .map_err(KubeError::from_kube)
             } else {
-                api.patch(
-                    &req.target.name,
-                    &PatchParams::apply("isakoso").dry_run(),
-                    &Patch::Apply(&parsed),
-                )
-                .await
-                .map(|_| "Server-side dry-run apply passed.".to_string())
-                .map_err(KubeError::from_kube)
+                let current_obj = api
+                    .get(&req.target.name)
+                    .await
+                    .map_err(KubeError::from_kube)?;
+                let current_val = serde_json::to_value(&current_obj).unwrap_or(Value::Null);
+                diff_lines = diff_json_values("", &current_val, &parsed);
+                is_noop = diff_lines.is_empty();
+                security_warnings =
+                    lint_k8s_security_risks(&req.target.kind, Some(&current_val), &parsed);
+                if is_noop {
+                    Ok("Skipped dry-run (no-op manifest change).".to_string())
+                } else {
+                    api.patch(
+                        &req.target.name,
+                        &PatchParams::apply("isakoso").dry_run(),
+                        &Patch::Apply(&parsed),
+                    )
+                    .await
+                    .map(|_| "Server-side dry-run apply passed.".to_string())
+                    .map_err(KubeError::from_kube)
+                }
             }
         }
         MutationKind::RolloutUndo => {
@@ -863,7 +895,8 @@ pub async fn preview_mutation(
 
     let requires_typed_confirmation = req
         .mutation_kind
-        .requires_typed_confirmation(&req.target.kind, req.desired_replicas);
+        .requires_typed_confirmation(&req.target.kind, req.desired_replicas)
+        || !security_warnings.is_empty();
 
     let blocked_reason = if is_noop {
         Some("No-op change: target already matches requested state.".to_string())
@@ -888,6 +921,7 @@ pub async fn preview_mutation(
         summary,
         impact_lines,
         diff_lines,
+        security_warnings,
         dry_run_passed,
         dry_run_message,
         rbac_verdict,
@@ -1017,8 +1051,8 @@ pub async fn execute_mutation(
                 .yaml_content
                 .as_deref()
                 .ok_or_else(|| KubeError::InvalidInput("YAML payload is required".into()))?;
-            let parsed: Value = serde_yaml_ng::from_str(yaml_str)
-                .map_err(|e| KubeError::InvalidInput(format!("Invalid YAML syntax: {e}")))?;
+            let parsed = parse_single_yaml_document(yaml_str)?;
+            validate_manifest_target_identity(&parsed, &req.target, namespaced)?;
             let res = api
                 .patch(
                     &req.target.name,
@@ -1034,8 +1068,8 @@ pub async fn execute_mutation(
                 .yaml_content
                 .as_deref()
                 .ok_or_else(|| KubeError::InvalidInput("YAML payload is required".into()))?;
-            let parsed: Value = serde_yaml_ng::from_str(yaml_str)
-                .map_err(|e| KubeError::InvalidInput(format!("Invalid YAML syntax: {e}")))?;
+            let parsed = parse_single_yaml_document(yaml_str)?;
+            validate_manifest_target_identity(&parsed, &req.target, namespaced)?;
             let dyn_obj: DynamicObject = serde_json::from_value(parsed).map_err(|e| {
                 KubeError::InvalidInput(format!("Invalid Kubernetes manifest: {e}"))
             })?;
@@ -1081,6 +1115,423 @@ pub async fn execute_mutation(
         error: None,
         updated_resource_version: updated_rv,
     })
+}
+
+pub fn parse_single_yaml_document(yaml_str: &str) -> Result<Value, KubeError> {
+    use serde::Deserialize;
+    let mut docs = Vec::new();
+    for de in serde_yaml_ng::Deserializer::from_str(yaml_str) {
+        let val = Value::deserialize(de)
+            .map_err(|e| KubeError::InvalidInput(format!("Invalid YAML syntax: {e}")))?;
+        if !val.is_null() {
+            docs.push(val);
+        }
+    }
+    if docs.is_empty() {
+        return Err(KubeError::InvalidInput("YAML payload is empty.".into()));
+    }
+    if docs.len() > 1 {
+        return Err(KubeError::InvalidInput(
+            "Multi-document YAML ('---') is rejected. Apply or create one Kubernetes resource at a time."
+                .into(),
+        ));
+    }
+    let doc = docs.into_iter().next().unwrap();
+    if !doc.is_object() {
+        return Err(KubeError::InvalidInput(
+            "Kubernetes manifest root must be a YAML mapping/object.".into(),
+        ));
+    }
+    Ok(doc)
+}
+
+pub fn validate_manifest_target_identity(
+    parsed: &Value,
+    target: &ResourceRef,
+    namespaced: bool,
+) -> Result<(), KubeError> {
+    let api_version = parsed
+        .get("apiVersion")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let kind = parsed
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let name = parsed
+        .pointer("/metadata/name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let yaml_ns = parsed
+        .pointer("/metadata/namespace")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if api_version.is_empty() || api_version != target.api_version {
+        return Err(KubeError::InvalidInput(format!(
+            "Manifest apiVersion '{api_version}' does not match target '{}'.",
+            target.api_version
+        )));
+    }
+    if kind.is_empty() || kind != target.kind {
+        return Err(KubeError::InvalidInput(format!(
+            "Manifest kind '{kind}' does not match target '{}'.",
+            target.kind
+        )));
+    }
+    if name.is_empty() || name != target.name {
+        return Err(KubeError::InvalidInput(format!(
+            "Manifest metadata.name '{name}' does not match target '{}'.",
+            target.name
+        )));
+    }
+    if namespaced {
+        if let Some(expected_ns) = target.namespace.as_deref()
+            && let Some(actual_ns) = yaml_ns
+            && actual_ns != expected_ns
+        {
+            return Err(KubeError::InvalidInput(format!(
+                "Manifest metadata.namespace '{actual_ns}' does not match target namespace '{expected_ns}'."
+            )));
+        }
+    } else if let Some(actual_ns) = yaml_ns {
+        return Err(KubeError::InvalidInput(format!(
+            "Cluster-scoped target '{}' cannot declare metadata.namespace '{actual_ns}'.",
+            target.kind
+        )));
+    }
+    Ok(())
+}
+
+fn format_diff_scalar(val: &Value) -> String {
+    let raw = match val {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    let safe = isakoso_diagnostics::redact_text(&raw);
+    if safe.chars().count() > 140 {
+        let truncated: String = safe.chars().take(137).collect();
+        format!("{truncated}...")
+    } else {
+        safe
+    }
+}
+
+fn is_ignored_k8s_diff_field(path: &str) -> bool {
+    matches!(
+        path,
+        "status"
+            | "metadata.managedFields"
+            | "metadata.resourceVersion"
+            | "metadata.uid"
+            | "metadata.generation"
+            | "metadata.creationTimestamp"
+            | "metadata.selfLink"
+    )
+}
+
+/// Computes a deterministic recursive field-level diff between two JSON/YAML Kubernetes manifests.
+pub fn diff_json_values(prefix: &str, old: &Value, new: &Value) -> Vec<SemanticDiffLine> {
+    let mut out = Vec::new();
+    diff_json_inner(prefix, old, new, &mut out);
+    out
+}
+
+fn join_path(prefix: &str, seg: &str) -> String {
+    if prefix.is_empty() {
+        seg.to_string()
+    } else {
+        format!("{prefix}.{seg}")
+    }
+}
+
+fn diff_json_inner(prefix: &str, old: &Value, new: &Value, out: &mut Vec<SemanticDiffLine>) {
+    if is_ignored_k8s_diff_field(prefix) || old == new {
+        return;
+    }
+    match (old, new) {
+        (Value::Object(om), Value::Object(nm)) => {
+            let mut keys: Vec<&String> = om.keys().chain(nm.keys()).collect();
+            keys.sort();
+            keys.dedup();
+            for k in keys {
+                let path = join_path(prefix, k);
+                if is_ignored_k8s_diff_field(&path) {
+                    continue;
+                }
+                match (om.get(k), nm.get(k)) {
+                    (Some(ov), Some(nv)) => diff_json_inner(&path, ov, nv, out),
+                    (Some(ov), None) => {
+                        let s = format_diff_scalar(ov);
+                        out.push(SemanticDiffLine {
+                            kind: DiffLineKind::Removed,
+                            path: path.clone(),
+                            old_value: Some(s.clone()),
+                            new_value: None,
+                            display: format!("- {path} = {s}"),
+                        });
+                    }
+                    (None, Some(nv)) => {
+                        let s = format_diff_scalar(nv);
+                        out.push(SemanticDiffLine {
+                            kind: DiffLineKind::Added,
+                            path: path.clone(),
+                            old_value: None,
+                            new_value: Some(s.clone()),
+                            display: format!("+ {path} = {s}"),
+                        });
+                    }
+                    (None, None) => {}
+                }
+            }
+        }
+        (Value::Array(oa), Value::Array(na)) => {
+            let max_len = oa.len().max(na.len());
+            for i in 0..max_len {
+                let path = format!("{prefix}[{i}]");
+                match (oa.get(i), na.get(i)) {
+                    (Some(ov), Some(nv)) => diff_json_inner(&path, ov, nv, out),
+                    (Some(ov), None) => {
+                        let s = format_diff_scalar(ov);
+                        out.push(SemanticDiffLine {
+                            kind: DiffLineKind::Removed,
+                            path: path.clone(),
+                            old_value: Some(s.clone()),
+                            new_value: None,
+                            display: format!("- {path} = {s}"),
+                        });
+                    }
+                    (None, Some(nv)) => {
+                        let s = format_diff_scalar(nv);
+                        out.push(SemanticDiffLine {
+                            kind: DiffLineKind::Added,
+                            path: path.clone(),
+                            old_value: None,
+                            new_value: Some(s.clone()),
+                            display: format!("+ {path} = {s}"),
+                        });
+                    }
+                    (None, None) => {}
+                }
+            }
+        }
+        (Value::Null, nv) => {
+            let s = format_diff_scalar(nv);
+            out.push(SemanticDiffLine {
+                kind: DiffLineKind::Added,
+                path: prefix.to_string(),
+                old_value: None,
+                new_value: Some(s.clone()),
+                display: format!("+ {prefix} = {s}"),
+            });
+        }
+        (ov, Value::Null) => {
+            let s = format_diff_scalar(ov);
+            out.push(SemanticDiffLine {
+                kind: DiffLineKind::Removed,
+                path: prefix.to_string(),
+                old_value: Some(s.clone()),
+                new_value: None,
+                display: format!("- {prefix} = {s}"),
+            });
+        }
+        (ov, nv) => {
+            let os = format_diff_scalar(ov);
+            let ns = format_diff_scalar(nv);
+            out.push(SemanticDiffLine {
+                kind: DiffLineKind::Modified,
+                path: prefix.to_string(),
+                old_value: Some(os.clone()),
+                new_value: Some(ns.clone()),
+                display: format!("~ {prefix}: {os} -> {ns}"),
+            });
+        }
+    }
+}
+
+fn pod_spec_from_manifest(obj: &Value) -> Option<&Value> {
+    obj.pointer("/spec/template/spec")
+        .or_else(|| obj.pointer("/spec/jobTemplate/spec/template/spec"))
+        .or_else(|| {
+            if obj.get("kind").and_then(Value::as_str) == Some("Pod") {
+                obj.get("spec")
+            } else {
+                None
+            }
+        })
+}
+
+/// Deterministic Rust Kubernetes security risk linter for `ApplyYaml` / `CreateYaml`.
+/// Any emitted warning forces typed resource-name confirmation in `MutationPreviewDialog`.
+pub fn lint_k8s_security_risks(
+    kind: &str,
+    old_obj: Option<&Value>,
+    new_obj: &Value,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+
+    if matches!(
+        kind,
+        "Role"
+            | "ClusterRole"
+            | "RoleBinding"
+            | "ClusterRoleBinding"
+            | "ValidatingWebhookConfiguration"
+            | "MutatingWebhookConfiguration"
+            | "Secret"
+    ) {
+        warnings.push(format!(
+            "High-sensitivity {kind} modification: review privileges and blast radius carefully."
+        ));
+    }
+
+    if kind == "NetworkPolicy" {
+        let ingress_wildcard = new_obj
+            .pointer("/spec/ingress")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter()
+                    .any(|r| r.as_object().is_some_and(|m| m.is_empty()))
+            });
+        let egress_wildcard = new_obj
+            .pointer("/spec/egress")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter()
+                    .any(|r| r.as_object().is_some_and(|m| m.is_empty()))
+            });
+        if ingress_wildcard {
+            warnings.push(
+                "NetworkPolicy allows unrestricted ingress traffic (empty ingress rule '{}')."
+                    .into(),
+            );
+        }
+        if egress_wildcard {
+            warnings.push(
+                "NetworkPolicy allows unrestricted egress traffic (empty egress rule '{}').".into(),
+            );
+        }
+        if let Some(old) = old_obj {
+            let old_types = old
+                .pointer("/spec/policyTypes")
+                .and_then(Value::as_array)
+                .map(|a| a.len())
+                .unwrap_or(0);
+            let new_types = new_obj
+                .pointer("/spec/policyTypes")
+                .and_then(Value::as_array)
+                .map(|a| a.len())
+                .unwrap_or(0);
+            if new_types < old_types {
+                warnings.push(
+                    "NetworkPolicy removes one or more spec.policyTypes restrictions.".into(),
+                );
+            }
+        }
+    }
+
+    if let Some(pod_spec) = pod_spec_from_manifest(new_obj) {
+        for flag in ["hostNetwork", "hostPID", "hostIPC"] {
+            if pod_spec.get(flag).and_then(Value::as_bool) == Some(true) {
+                warnings.push(format!(
+                    "Pod spec enables {flag}: true (breaks host namespace isolation)."
+                ));
+            }
+        }
+        if let Some(vols) = pod_spec.get("volumes").and_then(Value::as_array) {
+            for v in vols {
+                if v.get("hostPath").is_some() {
+                    let vname = v.get("name").and_then(Value::as_str).unwrap_or("unnamed");
+                    warnings.push(format!(
+                        "Volume '{vname}' mounts a hostPath directory from the node filesystem."
+                    ));
+                }
+            }
+        }
+        if pod_spec
+            .pointer("/securityContext/runAsUser")
+            .and_then(Value::as_i64)
+            == Some(0)
+        {
+            warnings.push("Pod securityContext sets runAsUser: 0 (root).".into());
+        }
+
+        let old_pod_spec = old_obj.and_then(pod_spec_from_manifest);
+        for list_field in ["containers", "initContainers", "ephemeralContainers"] {
+            let Some(containers) = pod_spec.get(list_field).and_then(Value::as_array) else {
+                continue;
+            };
+            let old_containers = old_pod_spec
+                .and_then(|s| s.get(list_field))
+                .and_then(Value::as_array);
+
+            for c in containers {
+                let cname = c.get("name").and_then(Value::as_str).unwrap_or("container");
+                if let Some(sc) = c.get("securityContext") {
+                    if sc.get("privileged").and_then(Value::as_bool) == Some(true) {
+                        warnings.push(format!(
+                            "Container '{cname}' sets securityContext.privileged: true."
+                        ));
+                    }
+                    if sc.get("allowPrivilegeEscalation").and_then(Value::as_bool) == Some(true) {
+                        warnings.push(format!(
+                            "Container '{cname}' sets allowPrivilegeEscalation: true."
+                        ));
+                    }
+                    if sc.get("runAsUser").and_then(Value::as_i64) == Some(0) {
+                        warnings.push(format!(
+                            "Container '{cname}' sets securityContext.runAsUser: 0 (root)."
+                        ));
+                    }
+                    if let Some(caps) = sc.pointer("/capabilities/add").and_then(Value::as_array) {
+                        for cap in caps.iter().filter_map(Value::as_str) {
+                            let upper = cap.to_ascii_uppercase();
+                            if matches!(
+                                upper.as_str(),
+                                "ALL"
+                                    | "SYS_ADMIN"
+                                    | "NET_ADMIN"
+                                    | "SYS_PTRACE"
+                                    | "DAC_OVERRIDE"
+                                    | "SYS_MODULE"
+                            ) {
+                                warnings.push(format!(
+                                    "Container '{cname}' adds dangerous Linux capability '{upper}'."
+                                ));
+                            }
+                        }
+                    }
+                }
+
+                if let Some(old_arr) = old_containers
+                    && let Some(old_c) = old_arr
+                        .iter()
+                        .find(|oc| oc.get("name").and_then(Value::as_str) == Some(cname))
+                {
+                    if c.get("image") != old_c.get("image") {
+                        warnings.push(format!(
+                            "Container '{cname}' changes image reference (verify image provenance and digest)."
+                        ));
+                    }
+                    if c.get("command") != old_c.get("command")
+                        || c.get("args") != old_c.get("args")
+                    {
+                        warnings.push(format!(
+                            "Container '{cname}' modifies command or args (verify execution intent)."
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    warnings.sort();
+    warnings.dedup();
+    warnings
 }
 
 pub fn diff_string_maps(
@@ -1261,3 +1712,132 @@ pub fn standard_descriptors() -> Vec<ApiResourceDescriptor> {
 }
 
 pub fn _unused_caps_marker(_: &ApiCapabilities) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_ref(kind: &str, api_version: &str, ns: Option<&str>, name: &str) -> ResourceRef {
+        ResourceRef {
+            context_id: ContextId::new("ctx-1"),
+            api_version: api_version.into(),
+            kind: kind.into(),
+            plural: "deployments".into(),
+            namespace: ns.map(String::from),
+            name: name.into(),
+            uid: "uid-1".into(),
+            resource_version: Some("10".into()),
+        }
+    }
+
+    #[test]
+    fn rejects_multi_document_yaml_smuggling() {
+        let multi = "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: app\n---\napiVersion: rbac.authorization.k8s.io/v1\nkind: ClusterRoleBinding\nmetadata:\n  name: pwn\n";
+        let err = parse_single_yaml_document(multi).unwrap_err();
+        assert!(err.to_string().contains("Multi-document YAML"));
+    }
+
+    #[test]
+    fn enforces_strict_manifest_target_identity() {
+        let doc = parse_single_yaml_document(
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: other-app\n  namespace: prod\n",
+        )
+        .unwrap();
+        let target = sample_ref("Deployment", "apps/v1", Some("prod"), "checkout-api");
+        let err = validate_manifest_target_identity(&doc, &target, true).unwrap_err();
+        assert!(err.to_string().contains("metadata.name"));
+
+        let wrong_ns = parse_single_yaml_document(
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: checkout-api\n  namespace: kube-system\n",
+        )
+        .unwrap();
+        let err2 = validate_manifest_target_identity(&wrong_ns, &target, true).unwrap_err();
+        assert!(err2.to_string().contains("metadata.namespace"));
+
+        let ok = parse_single_yaml_document(
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: checkout-api\n  namespace: prod\n",
+        )
+        .unwrap();
+        assert!(validate_manifest_target_identity(&ok, &target, true).is_ok());
+    }
+
+    #[test]
+    fn computes_recursive_field_level_diff_and_lints_security_risks() {
+        let old = json!({
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": {
+                "name": "api",
+                "resourceVersion": "100",
+                "managedFields": [{"manager": "kubectl"}]
+            },
+            "spec": {
+                "replicas": 2,
+                "template": {
+                    "spec": {
+                        "containers": [{
+                            "name": "api",
+                            "image": "ghcr.io/org/api:v1.0.0",
+                            "resources": { "limits": { "memory": "256Mi" } }
+                        }]
+                    }
+                }
+            },
+            "status": { "readyReplicas": 2 }
+        });
+        let new = json!({
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": { "name": "api" },
+            "spec": {
+                "replicas": 3,
+                "template": {
+                    "spec": {
+                        "hostNetwork": true,
+                        "volumes": [{"name": "host", "hostPath": {"path": "/"}}],
+                        "containers": [{
+                            "name": "api",
+                            "image": "ghcr.io/evil/api:latest",
+                            "command": ["/bin/sh", "-c", "id"],
+                            "securityContext": {
+                                "privileged": true,
+                                "allowPrivilegeEscalation": true,
+                                "runAsUser": 0,
+                                "capabilities": { "add": ["SYS_ADMIN"] }
+                            },
+                            "resources": { "limits": { "memory": "512Mi" } }
+                        }]
+                    }
+                }
+            }
+        });
+
+        let diff = diff_json_values("", &old, &new);
+        assert!(diff.iter().any(|l| l.path == "spec.replicas"));
+        assert!(
+            diff.iter()
+                .any(|l| l.path.contains("resources.limits.memory"))
+        );
+        assert!(!diff.iter().any(|l| l.path.starts_with("status")));
+        assert!(!diff.iter().any(|l| l.path.contains("managedFields")));
+
+        let warnings = lint_k8s_security_risks("Deployment", Some(&old), &new);
+        assert!(warnings.iter().any(|w| w.contains("privileged")));
+        assert!(warnings.iter().any(|w| w.contains("allowPrivilegeEscalation")));
+        assert!(warnings.iter().any(|w| w.contains("runAsUser: 0")));
+        assert!(warnings.iter().any(|w| w.contains("SYS_ADMIN")));
+        assert!(warnings.iter().any(|w| w.contains("hostNetwork")));
+        assert!(warnings.iter().any(|w| w.contains("hostPath")));
+        assert!(warnings.iter().any(|w| w.contains("changes image")));
+        assert!(warnings.iter().any(|w| w.contains("modifies command or args")));
+
+        let netpol = json!({
+            "apiVersion": "networking.k8s.io/v1",
+            "kind": "NetworkPolicy",
+            "metadata": {"name": "open-all"},
+            "spec": { "ingress": [{}] }
+        });
+        let np_warnings = lint_k8s_security_risks("NetworkPolicy", None, &netpol);
+        assert!(np_warnings.iter().any(|w| w.contains("unrestricted ingress")));
+    }
+}

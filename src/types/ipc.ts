@@ -206,6 +206,28 @@ export interface HelmListResult {
   modeLabel: string;
 }
 
+export interface HelmResourceDiff {
+  kind: string;
+  namespace: string | null;
+  name: string;
+  changeType: 'added' | 'removed' | 'modified' | string;
+  diffLines: SemanticDiffLine[];
+}
+
+export interface HelmRevisionDiff {
+  releaseName: string;
+  namespace: string;
+  fromRevision: number;
+  toRevision: number;
+  fromChartVersion: string;
+  toChartVersion: string;
+  fromAppVersion: string;
+  toAppVersion: string;
+  valuesDiff: SemanticDiffLine[];
+  resourceDiffs: HelmResourceDiff[];
+  secretsRedactedCount: number;
+}
+
 export type RbacVerdict =
   | { status: 'allowed' }
   | { status: 'denied'; reason: string }
@@ -262,6 +284,8 @@ export interface MutationRequest {
   yamlContent: string | null;
   configMapData: Record<string, string> | null;
   targetRevision: number | null;
+  previewId?: string | null;
+  aiAttribution?: string | null;
 }
 
 export interface ActionPreview {
@@ -272,6 +296,7 @@ export interface ActionPreview {
   summary: string;
   impactLines: string[];
   diffLines: SemanticDiffLine[];
+  securityWarnings?: string[];
   dryRunPassed: boolean;
   dryRunMessage: string;
   rbacVerdict: RbacVerdict;
@@ -481,6 +506,7 @@ export interface DiagnosticsReport {
   logDir: string;
   dataDir: string;
   recentLogs: string[];
+  aiSummary?: string | null;
 }
 
 export type AppRoute =
@@ -545,4 +571,397 @@ export function scopeLabel(scope: NamespaceScope): string {
 
 export function allowsNumericCount(state: RequestState): boolean {
   return state === 'live' || state === 'refreshing' || state === 'stale';
+}
+
+export interface GitOpsOwnership {
+  tool: string;
+  indicator: string;
+}
+
+export function detectGitOpsOwner(
+  labels: Record<string, string> | undefined,
+  annotations: Record<string, string> | undefined,
+): GitOpsOwnership | null {
+  const entries = [
+    ...Object.entries(annotations ?? {}),
+    ...Object.entries(labels ?? {}),
+  ];
+  for (const [k, v] of entries) {
+    if (k.startsWith('argocd.argoproj.io/')) {
+      return { tool: 'Argo CD', indicator: `${k}=${v}` };
+    }
+    if (k.startsWith('kustomize.toolkit.fluxcd.io/') || k.startsWith('helm.toolkit.fluxcd.io/')) {
+      return { tool: 'Flux', indicator: `${k}=${v}` };
+    }
+    if (k === 'objectset.rio.cattle.io/id') {
+      return { tool: 'Fleet / Rancher', indicator: `${k}=${v}` };
+    }
+  }
+  const helmRelease = annotations?.['meta.helm.sh/release-name'];
+  if (helmRelease) {
+    return { tool: 'Helm', indicator: `meta.helm.sh/release-name=${helmRelease}` };
+  }
+  if (labels?.['app.kubernetes.io/managed-by']?.toLowerCase() === 'helm') {
+    return { tool: 'Helm', indicator: 'app.kubernetes.io/managed-by=Helm' };
+  }
+  return null;
+}
+
+// ============================================================================
+// Optional OpenAI-Compatible AI Assistant Types (ADR 0003)
+// ============================================================================
+
+export interface RedactionStats {
+  secretsBlocked: number;
+  envValues: number;
+  jwts: number;
+  vendorKeys: number;
+  pemBlocks: number;
+  urlCreds: number;
+  headers: number;
+  highEntropy: number;
+  ipsHostsPii: number;
+  strippedK8sFields: number;
+}
+
+export type AiProviderPreset =
+  | 'openAi'
+  | 'ollama'
+  | 'liteLlm'
+  | 'vllm'
+  | 'openRouter'
+  | 'custom';
+
+export type AiAuthMode =
+  | { mode: 'bearer' }
+  | { mode: 'apiKeyHeader'; headerName: string }
+  | { mode: 'none' };
+
+export type AiProxyMode =
+  | { mode: 'system' }
+  | { mode: 'direct' }
+  | { mode: 'custom'; url: string };
+
+export type AiEndpointClass = 'loopback' | 'privateNetwork' | 'publicCloud';
+
+export type AiContextEgressPolicy = 'allow' | 'ask' | 'block';
+
+export type AiStructuredOutputMode = 'auto' | 'jsonSchema' | 'jsonObject' | 'promptOnly';
+
+export interface AiSettings {
+  enabled: boolean;
+  defaultProfileId: string | null;
+  includeEventsByDefault: boolean;
+  includeLogsByDefault: boolean;
+  includeYamlByDefault: boolean;
+  includeTopologyByDefault: boolean;
+  maxContextTokens: number;
+  defaultLogTailLines: number;
+  defaultMaxEvents: number;
+  defaultContextPolicy: AiContextEgressPolicy;
+  scrubNetworkAndPii: boolean;
+  extraRedactedPrefixes: string[];
+}
+
+export interface AiProviderProfile {
+  id: string;
+  name: string;
+  preset: AiProviderPreset;
+  baseUrl: string;
+  endpointClass: AiEndpointClass;
+  model: string;
+  authMode: AiAuthMode;
+  proxyMode: AiProxyMode;
+  structuredOutputMode: AiStructuredOutputMode;
+  caCertPath: string | null;
+  allowInsecureLanHttp: boolean;
+  firstByteTimeoutSecs: number;
+  maxOutputTokens: number;
+  temperature: number;
+  isDefault: boolean;
+  hasApiKey: boolean;
+  keyLast4: string | null;
+  keyUpdatedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AiProviderProfileInput {
+  id?: string | null;
+  name: string;
+  preset: AiProviderPreset;
+  baseUrl: string;
+  model: string;
+  authMode: AiAuthMode;
+  proxyMode: AiProxyMode;
+  structuredOutputMode: AiStructuredOutputMode;
+  caCertPath: string | null;
+  allowInsecureLanHttp: boolean;
+  firstByteTimeoutSecs: number;
+  maxOutputTokens: number;
+  temperature: number;
+  isDefault: boolean;
+}
+
+export interface AiContextPolicyEntry {
+  contextId: ContextId;
+  policy: AiContextEgressPolicy;
+  scrubNetworkAndPiiOverride: boolean | null;
+  updatedAt: string;
+}
+
+export interface AiModelInfo {
+  id: string;
+  ownedBy: string | null;
+  contextWindow: number | null;
+}
+
+export interface AiModelsResult {
+  state: RequestState;
+  models: AiModelInfo[];
+  manualOverrideRecommended: boolean;
+  note: string | null;
+  error: ErrorDetail | null;
+  durationMs: number;
+}
+
+export interface AiConnectionTestResult {
+  state: RequestState;
+  endpointClass: AiEndpointClass;
+  normalizedBaseUrl: string;
+  resolvedHost: string;
+  modelChecked: string;
+  modelsEndpointSupported: boolean;
+  chatProbeOk: boolean;
+  latencyMs: number;
+  message: string;
+  error: ErrorDetail | null;
+}
+
+export type AiTaskKind =
+  | 'diagnoseIncident'
+  | 'analyzeLogs'
+  | 'explainResource'
+  | 'diagnoseRbac'
+  | 'analyzeBlastRadius'
+  | 'analyzeHelmDiff';
+
+export type AiAttachmentSpec =
+  | { kind: 'resourceSummary'; target: ResourceRef }
+  | { kind: 'resourceYaml'; target: ResourceRef }
+  | { kind: 'resourceEvents'; target: ResourceRef; maxEvents?: number | null }
+  | {
+      kind: 'podLogs';
+      namespace: string;
+      podName: string;
+      container?: string | null;
+      previous?: boolean;
+      lines: LogLine[];
+    }
+  | { kind: 'incidents'; findings: IncidentFinding[] }
+  | {
+      kind: 'rbacDenial';
+      verb: string;
+      group: string;
+      resource: string;
+      subresource?: string | null;
+      namespace?: string | null;
+      name?: string | null;
+      reason: string;
+    }
+  | {
+      kind: 'topologyNeighborhood';
+      focus: ResourceRef;
+      upstream: TypedEdge[];
+      downstream: TypedEdge[];
+      neighborSummaries?: string[];
+    }
+  | {
+      kind: 'helmDiff';
+      namespace: string;
+      releaseName: string;
+      fromRevision: number;
+      toRevision: number;
+      diff: HelmRevisionDiff;
+    };
+
+export interface PrepareAiPromptRequest {
+  contextId: ContextId;
+  generation: Generation;
+  taskKind: AiTaskKind;
+  profileId?: string | null;
+  userPrompt: string;
+  attachments: AiAttachmentSpec[];
+  disabledAttachmentIds?: string[];
+  scrubNetworkAndPii?: boolean | null;
+}
+
+export interface PreparedAttachmentPreview {
+  id: string;
+  label: string;
+  kind: string;
+  priority: number;
+  bytes: number;
+  estimatedTokens: number;
+  included: boolean;
+  truncated: boolean;
+  redactedPreview: string;
+  redactionStats: RedactionStats;
+}
+
+export interface PreparedPromptManifest {
+  manifestId: string;
+  contextId: ContextId;
+  contextName: string;
+  generation: Generation;
+  taskKind: AiTaskKind;
+  profileId: string;
+  profileName: string;
+  model: string;
+  endpointHost: string;
+  endpointClass: AiEndpointClass;
+  allowInsecureLanHttp: boolean;
+  egressPolicy: AiContextEgressPolicy;
+  isProductionContext: boolean;
+  scrubNetworkAndPii: boolean;
+  userPromptRedacted: string;
+  attachments: PreparedAttachmentPreview[];
+  totalBytes: number;
+  estimatedTokens: number;
+  maxContextTokens: number;
+  redactionStats: RedactionStats;
+  warnings: string[];
+  createdAt: string;
+}
+
+export interface AiCitation {
+  tag: string;
+  kind: 'log' | 'yaml' | 'event' | 'resource' | 'helm' | 'rbac' | string;
+  targetLabel: string;
+  logSeq?: number | null;
+  yamlPath?: string | null;
+  eventReason?: string | null;
+  resourceKind?: string | null;
+  resourceName?: string | null;
+  resourceNamespace?: string | null;
+  verified: boolean;
+}
+
+export type AiDraftRemediation =
+  | {
+      kind: 'scale';
+      title: string;
+      rationale: string;
+      target: ResourceRef;
+      desiredReplicas: number;
+    }
+  | {
+      kind: 'restart';
+      title: string;
+      rationale: string;
+      target: ResourceRef;
+    }
+  | {
+      kind: 'patchConfigMap';
+      title: string;
+      rationale: string;
+      target: ResourceRef;
+      configMapData: Record<string, string>;
+    }
+  | {
+      kind: 'applyYamlPatch';
+      title: string;
+      rationale: string;
+      target: ResourceRef;
+      yamlContent: string;
+    }
+  | {
+      kind: 'createYaml';
+      title: string;
+      rationale: string;
+      target: ResourceRef;
+      yamlContent: string;
+    }
+  | {
+      kind: 'diagnosticExec';
+      title: string;
+      rationale: string;
+      namespace: string;
+      podName: string;
+      container?: string | null;
+      command: string[];
+    };
+
+export interface AiAnalysisStructuredResult {
+  summary: string;
+  rootCauseHypotheses: string[];
+  recommendedChecks: string[];
+  citations: AiCitation[];
+  drafts: AiDraftRemediation[];
+  rawMarkdown: string;
+  structuredModeUsed: string;
+}
+
+export interface AiTokenUsage {
+  promptTokens?: number | null;
+  completionTokens?: number | null;
+  totalTokens?: number | null;
+}
+
+export type AiStreamPayload =
+  | {
+      type: 'started';
+      model: string;
+      endpointHost: string;
+      endpointClass: AiEndpointClass;
+    }
+  | {
+      type: 'delta';
+      text: string;
+      reasoning?: string | null;
+    }
+  | {
+      type: 'completed';
+      result: AiAnalysisStructuredResult;
+      usage?: AiTokenUsage | null;
+      durationMs: number;
+      truncated: boolean;
+    }
+  | {
+      type: 'cancelled';
+      partialText: string;
+      reason: string;
+    }
+  | {
+      type: 'error';
+      state: RequestState;
+      error: ErrorDetail;
+      partialText: string;
+    };
+
+export interface AiStreamEnvelope {
+  streamId: string;
+  manifestId: string;
+  contextId: ContextId;
+  generation: Generation;
+  seq: number;
+  payload: AiStreamPayload;
+}
+
+export type AiAvailability = 'unconfigured' | 'disabled' | 'ready';
+
+export function totalRedactions(stats: RedactionStats | null | undefined): number {
+  if (!stats) return 0;
+  return (
+    stats.secretsBlocked +
+    stats.envValues +
+    stats.jwts +
+    stats.vendorKeys +
+    stats.pemBlocks +
+    stats.urlCreds +
+    stats.headers +
+    stats.highEntropy +
+    stats.ipsHostsPii +
+    stats.strippedK8sFields
+  );
 }
