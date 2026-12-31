@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use thiserror::Error;
 
-const SCHEMA_VERSION: i32 = 2;
+const SCHEMA_VERSION: i32 = 3;
 const MAX_ACTIVITY_ROWS: usize = 2000;
 
 #[derive(Debug, Error)]
@@ -100,7 +100,7 @@ impl AppStorage {
             )?;
         }
         let after_v1: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if after_v1 < SCHEMA_VERSION {
+        if after_v1 < 2 {
             // Schema v2: optional AI provider metadata (NO api_key column) + per-context egress policies
             conn.execute_batch(
                 "BEGIN IMMEDIATE;
@@ -137,6 +137,28 @@ impl AppStorage {
                 PRAGMA user_version = 2;
                 COMMIT;",
             )?;
+        }
+        let after_v2: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if after_v2 < SCHEMA_VERSION {
+            // A failure must not stop the app from opening its database. The next start tries again.
+            let _ = Self::erase_saved_exec_output(conn);
+        }
+        Ok(())
+    }
+
+    /// Schema v3: older versions saved failed exec output after the first line of `error_message`.
+    /// SQLite keeps old text in free pages and the WAL, so this rebuilds the file as well.
+    fn erase_saved_exec_output(conn: &Connection) -> rusqlite::Result<()> {
+        conn.execute(
+            "UPDATE session_activity
+             SET error_message = substr(error_message, 1, instr(error_message, char(10)) - 1)
+             WHERE action = 'Exec' AND instr(error_message, char(10)) > 0",
+            [],
+        )?;
+        conn.execute_batch("VACUUM")?;
+        let busy: i32 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+        if busy == 0 {
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         Ok(())
     }
@@ -615,7 +637,7 @@ mod tests {
     }
 
     #[test]
-    fn migrates_v1_database_to_v2_idempotently_with_no_api_key_column() {
+    fn migrates_v1_database_idempotently_with_no_api_key_column() {
         let tmp = std::env::temp_dir().join(format!("isakoso-sqlv2-{}", Uuid::new_v4()));
         fs::create_dir_all(&tmp).unwrap();
         let db_path = tmp.join("isakoso.db");
@@ -624,12 +646,13 @@ mod tests {
             conn.execute_batch(
                 "CREATE TABLE preferences (key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at TEXT NOT NULL);
                  INSERT INTO preferences (key, value_json, updated_at) VALUES ('default', '{\"theme\":\"dark\",\"density\":\"compact\",\"writeModeTimeoutMinutes\":15,\"reducedMotion\":false,\"autoRefreshSeconds\":30,\"zoomPercent\":120,\"extraKubeconfigPaths\":[]}', '2026-12-30T00:00:00Z');
+                 CREATE TABLE session_activity (id TEXT PRIMARY KEY, action TEXT NOT NULL, error_message TEXT);
                  PRAGMA user_version = 1;",
             )
             .unwrap();
         }
 
-        // First open upgrades v1 -> v2
+        // First open upgrades v1 to the current version
         let store = AppStorage::open(&tmp).unwrap();
         assert_eq!(store.load_preferences().unwrap().theme, "dark");
         assert!(!store.load_ai_settings().unwrap().enabled);
@@ -639,7 +662,7 @@ mod tests {
             let ver: i32 = conn
                 .query_row("PRAGMA user_version", [], |r| r.get(0))
                 .unwrap();
-            assert_eq!(ver, 2);
+            assert_eq!(ver, SCHEMA_VERSION);
 
             let mut stmt = conn.prepare("PRAGMA table_info(ai_profiles)").unwrap();
             let cols: Vec<String> = stmt
@@ -656,6 +679,60 @@ mod tests {
         let store2 = AppStorage::open(&tmp).unwrap();
         assert_eq!(store2.load_preferences().unwrap().zoom_percent, 120);
         drop(store2);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn upgrade_erases_exec_output_saved_by_older_versions() {
+        let tmp = std::env::temp_dir().join(format!("isakoso-sqlv3-{}", Uuid::new_v4()));
+        let entry = |id: &str, action: &str, error: &str| ActivityEntry {
+            id: id.into(),
+            timestamp: Utc::now(),
+            context_id: "ctx-a".into(),
+            namespace: Some("payments".into()),
+            kind: "Pod".into(),
+            name: "api-0".into(),
+            action: action.into(),
+            summary: "summary".into(),
+            outcome: "failed".into(),
+            error_message: Some(error.into()),
+            correlation_id: "corr-1".into(),
+        };
+        {
+            let store = AppStorage::open(&tmp).unwrap();
+            let output = "exit status 3\ncustomer row 4471";
+            for id in ["exec", "gone"] {
+                store.record_activity(&entry(id, "Exec", output)).unwrap();
+            }
+            store
+                .record_activity(&entry("apply", "Apply YAML", "line one\nline two"))
+                .unwrap();
+            let conn = store.conn.lock().unwrap();
+            conn.execute_batch(
+                "DELETE FROM session_activity WHERE id = 'gone'; PRAGMA user_version = 2;",
+            )
+            .unwrap();
+        }
+
+        let store = AppStorage::open(&tmp).unwrap();
+        let rows = store.list_activity(None, 10).unwrap();
+        let error_of = |id: &str| {
+            rows.iter()
+                .find(|r| r.id == id)
+                .and_then(|r| r.error_message.clone())
+        };
+        assert_eq!(error_of("exec").as_deref(), Some("exit status 3"));
+        assert_eq!(error_of("apply").as_deref(), Some("line one\nline two"));
+        for file in fs::read_dir(&tmp).unwrap() {
+            let path = file.unwrap().path();
+            let bytes = fs::read(&path).unwrap();
+            assert!(
+                !bytes.windows(17).any(|w| w == b"customer row 4471"),
+                "exec output left in {}",
+                path.display()
+            );
+        }
+        drop(store);
         let _ = fs::remove_dir_all(&tmp);
     }
 
