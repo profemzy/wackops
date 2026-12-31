@@ -1,0 +1,873 @@
+import { describe, expect, it, afterEach } from 'vitest';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { App } from '@/App';
+import { resetApiClient, setApiClientForTesting, type IsakosoApi } from '@/api/client';
+import type {
+  ContextInfo,
+  HomeOverview,
+  NamespaceScope,
+  ResourceDetail,
+  ResourceSummary,
+  ScopedResponse,
+  UserPreferences,
+  WriteModeState,
+} from '@/types/ipc';
+
+function buildMockApi(options?: { offline?: boolean }): IsakosoApi {
+  const offline = Boolean(options?.offline);
+  let generation = 1;
+  let writeEnabled = false;
+
+  const ctx: ContextInfo = {
+    id: 'test-ctx-a',
+    name: 'Test Cluster A',
+    clusterName: 'cluster-a',
+    server: 'https://127.0.0.1:6443',
+    defaultNamespace: 'payments',
+    authMode: 'client-cert',
+    insecureTls: false,
+    sourcePath: '~/.kube/config',
+    isCurrent: true,
+    isDemo: false,
+    kubernetesVersion: 'v1.34.2',
+    connectionState: offline ? 'offline' : 'live',
+    lastContactAt: new Date().toISOString(),
+    lastError: offline
+      ? {
+          code: 'CLUSTER_OFFLINE',
+          message: 'API server unreachable',
+          httpStatus: null,
+          retryable: true,
+          nextStep: 'Check network.',
+          correlationId: 'corr-offline',
+        }
+      : null,
+  };
+
+  const pods: ResourceSummary[] = [
+    {
+      resourceRef: {
+        contextId: ctx.id,
+        apiVersion: 'v1',
+        kind: 'Pod',
+        plural: 'pods',
+        namespace: 'payments',
+        name: 'checkout-api-0',
+        uid: 'uid-pod-payments',
+        resourceVersion: '10',
+      },
+      statusLabel: 'Running',
+      health: 'healthy',
+      createdAt: new Date().toISOString(),
+      ageSeconds: 120,
+      labels: { app: 'checkout' },
+      annotations: {},
+      ownerRefs: [],
+      summaryFields: { Ready: '1/1', Restarts: '0', Node: 'wk-1' },
+      replicasDesired: 1,
+      replicasReady: 1,
+      replicasAvailable: 1,
+      replicasUpdated: 1,
+      restarts: 0,
+      nodeName: 'wk-1',
+      podIp: '10.42.0.2',
+      containers: [
+        {
+          name: 'api',
+          image: 'checkout:1.0.0',
+          ready: true,
+          state: 'Running',
+          reason: null,
+          restarts: 0,
+          isInit: false,
+          hasMemoryLimit: true,
+          hasCpuRequest: true,
+        },
+      ],
+      selector: {},
+      configRefs: [],
+      ingressBackends: [],
+    },
+    {
+      resourceRef: {
+        contextId: ctx.id,
+        apiVersion: 'v1',
+        kind: 'Pod',
+        plural: 'pods',
+        namespace: 'monitoring',
+        name: 'prom-0',
+        uid: 'uid-pod-mon',
+        resourceVersion: '11',
+      },
+      statusLabel: 'Running',
+      health: 'healthy',
+      createdAt: new Date().toISOString(),
+      ageSeconds: 300,
+      labels: { app: 'prom' },
+      annotations: {},
+      ownerRefs: [],
+      summaryFields: { Ready: '1/1', Restarts: '0', Node: 'wk-1' },
+      replicasDesired: 1,
+      replicasReady: 1,
+      replicasAvailable: 1,
+      replicasUpdated: 1,
+      restarts: 0,
+      nodeName: 'wk-1',
+      podIp: '10.42.0.3',
+      containers: [],
+      selector: {},
+      configRefs: [],
+      ingressBackends: [],
+    },
+  ];
+
+  const prefs: UserPreferences = {
+    theme: 'light',
+    density: 'comfortable',
+    writeModeTimeoutMinutes: 15,
+    reducedMotion: false,
+    autoRefreshSeconds: 30,
+    zoomPercent: 100,
+    extraKubeconfigPaths: [],
+  };
+
+  let currentZoom = 100;
+
+  return {
+    setZoomLevel: async (z) => {
+      currentZoom = Math.max(80, Math.min(200, z));
+      return currentZoom;
+    },
+    getStartupMetrics: async () => 120,
+    listContexts: async () => [ctx],
+    enableDemoMode: async () => [ctx],
+    setDemoOffline: async () => ctx,
+    selectContext: async (id) => {
+      generation += 1;
+      writeEnabled = false;
+      const wm: WriteModeState = {
+        contextId: id,
+        enabled: false,
+        enabledAt: null,
+        expiresAt: null,
+        reason: null,
+      };
+      return [generation, ctx, wm];
+    },
+    setNamespaceScope: async () => {
+      generation += 1;
+      return generation;
+    },
+    syncContext: async (id): Promise<ScopedResponse<ContextInfo>> => ({
+      contextId: id,
+      generation,
+      scope: { kind: 'clusterScoped' },
+      state: offline ? 'offline' : 'live',
+      data: offline ? null : ctx,
+      lastSuccessAt: ctx.lastContactAt,
+      error: ctx.lastError,
+      durationMs: 12,
+    }),
+    listNamespaces: async (id, g) => ({
+      contextId: id,
+      generation: g,
+      scope: { kind: 'clusterScoped' },
+      state: offline ? 'offline' : 'live',
+      data: offline ? null : ['payments', 'monitoring', 'empty-ns'],
+      lastSuccessAt: ctx.lastContactAt,
+      error: ctx.lastError,
+      durationMs: 5,
+    }),
+    listApiResources: async (id, g) => ({
+      contextId: id,
+      generation: g,
+      scope: { kind: 'clusterScoped' },
+      state: offline ? 'offline' : 'live',
+      data: offline ? null : [],
+      lastSuccessAt: ctx.lastContactAt,
+      error: ctx.lastError,
+      durationMs: 5,
+    }),
+    listResources: async (id, g, plural, _av, scope: NamespaceScope) => {
+      if (offline) {
+        return {
+          contextId: id,
+          generation: g,
+          scope,
+          state: 'offline',
+          data: null,
+          lastSuccessAt: ctx.lastContactAt,
+          error: ctx.lastError,
+          durationMs: 5,
+        };
+      }
+      const list =
+        plural === 'pods'
+          ? pods.filter(
+              (p) => scope.kind !== 'single' || p.resourceRef.namespace === scope.namespace,
+            )
+          : [];
+      return {
+        contextId: id,
+        generation: g,
+        scope,
+        state: 'live',
+        data: list,
+        lastSuccessAt: ctx.lastContactAt,
+        error: null,
+        durationMs: 6,
+      };
+    },
+    getResourceDetail: async (target, g): Promise<ScopedResponse<ResourceDetail>> => {
+      const found = pods.find((p) => p.resourceRef.uid === target.uid) ?? pods[0]!;
+      return {
+        contextId: target.contextId,
+        generation: g,
+        scope: { kind: 'single', namespace: target.namespace ?? 'default' },
+        state: 'live',
+        data: {
+          summary: found,
+          yaml: `kind: Pod\nmetadata:\n  name: ${found.resourceRef.name}\n`,
+          conditions: [],
+          events: [],
+          secretKeys: null,
+          configData: null,
+          metricsNote: 'Metrics unavailable',
+        },
+        lastSuccessAt: ctx.lastContactAt,
+        error: null,
+        durationMs: 4,
+      };
+    },
+    revealSecret: async () => 'demo',
+    listEvents: async (id, g, scope) => ({
+      contextId: id,
+      generation: g,
+      scope,
+      state: offline ? 'offline' : 'live',
+      data: offline ? null : [],
+      lastSuccessAt: ctx.lastContactAt,
+      error: ctx.lastError,
+      durationMs: 3,
+    }),
+    listHelmReleases: async (id, g, scope) => ({
+      contextId: id,
+      generation: g,
+      scope,
+      state: 'unauthorized',
+      data: null,
+      lastSuccessAt: ctx.lastContactAt,
+      error: {
+        code: 'FORBIDDEN',
+        message: '403 Forbidden listing Helm Secrets',
+        httpStatus: 403,
+        retryable: false,
+        nextStep: 'Inspect Access/RBAC',
+        correlationId: 'c1',
+      },
+      durationMs: 3,
+    }),
+    getHomeOverview: async (id): Promise<HomeOverview> => ({
+      contextId: id,
+      contextName: ctx.name,
+      isDemo: false,
+      kubernetesVersion: ctx.kubernetesVersion,
+      connectionState: offline ? 'offline' : 'live',
+      lastContactAt: ctx.lastContactAt,
+      nodesState: offline ? 'offline' : 'live',
+      nodesTotal: offline ? null : 2,
+      nodesReady: offline ? null : 2,
+      podsState: offline ? 'offline' : 'live',
+      podsTotal: offline ? null : 2,
+      podsRunning: offline ? null : 2,
+      podsFailing: offline ? null : 0,
+      podsPending: offline ? null : 0,
+      workloadsState: offline ? 'offline' : 'live',
+      workloadsTotal: offline ? null : 1,
+      workloadsDegraded: offline ? null : 0,
+      warningEvents: [],
+      recentActivity: [],
+      incidentCount: offline ? null : 0,
+      hygieneCount: offline ? null : 0,
+      topIncidents: [],
+    }),
+    getDependencyGraph: async (id, g, scope) => ({
+      contextId: id,
+      generation: g,
+      scope,
+      state: 'live',
+      data: { contextId: id, scope, nodes: [], edges: [], layoutMs: 1 },
+      lastSuccessAt: ctx.lastContactAt,
+      error: null,
+      durationMs: 2,
+    }),
+    getIncidents: async (id, g, scope) => ({
+      contextId: id,
+      generation: g,
+      scope,
+      state: 'live',
+      data: [],
+      lastSuccessAt: ctx.lastContactAt,
+      error: null,
+      durationMs: 2,
+    }),
+    checkRbac: async (request) => ({
+      request,
+      verdict: { status: 'allowed' },
+      checkedAt: new Date().toISOString(),
+    }),
+    setWriteMode: async (contextId, enabled, reason) => {
+      writeEnabled = enabled;
+      return {
+        contextId,
+        enabled: writeEnabled,
+        enabledAt: enabled ? new Date().toISOString() : null,
+        expiresAt: null,
+        reason,
+      };
+    },
+    getWriteMode: async (contextId) => ({
+      contextId,
+      enabled: writeEnabled,
+      enabledAt: null,
+      expiresAt: null,
+      reason: null,
+    }),
+    previewMutation: async (req) => ({
+      previewId: 'p1',
+      contextId: req.contextId,
+      target: req.target,
+      mutationKind: req.mutationKind,
+      summary: 'Preview',
+      impactLines: ['Impact'],
+      diffLines: [],
+      dryRunPassed: true,
+      dryRunMessage: 'Passed',
+      rbacVerdict: { status: 'allowed' },
+      writeModeActive: writeEnabled,
+      isNoop: false,
+      requiresTypedConfirmation: false,
+      blockedReason: writeEnabled ? null : 'Read-Only mode is active.',
+      canExecute: writeEnabled,
+    }),
+    executeMutation: async () => ({
+      activityId: 'a1',
+      succeeded: true,
+      message: 'Applied',
+      error: null,
+      updatedResourceVersion: '12',
+    }),
+    fetchPodLogs: async () => [],
+    startLogStream: async () => 'stream-1',
+    stopLogStream: async () => {},
+    execPodCommand: async () => 'ok',
+    startPortForward: async () => ({
+      id: 'pf1',
+      contextId: ctx.id,
+      namespace: 'payments',
+      podName: 'checkout-api-0',
+      remotePort: 8080,
+      localPort: 18080,
+      bindAddress: '127.0.0.1:18080',
+      active: true,
+      startedAt: new Date().toISOString(),
+    }),
+    stopPortForward: async () => {},
+    listPortForwards: async () => [],
+    searchPalette: async () => [],
+    listActivity: async () => [],
+    listProjects: async () => [],
+    saveProject: async (p) => p,
+    deleteProject: async () => {},
+    loadPreferences: async () => prefs,
+    savePreferences: async (p) => p,
+    getDiagnosticsReport: async () => ({
+      appName: 'Ìṣàkóso - Management / Operations',
+      appVersion: '0.1.0',
+      osInfo: 'windows x86_64',
+      kubectlDependencyRequired: false,
+      kubeconfigSources: ['~/.kube/config'],
+      activeContexts: 1,
+      logDir: 'C:\\Users\\test\\AppData\\Local\\Isakoso\\logs',
+      dataDir: 'C:\\Users\\test\\AppData\\Roaming\\Isakoso',
+      recentLogs: [],
+    }),
+    exportDiagnosticsBundle: async () => 'C:\\temp\\diag.zip',
+  };
+}
+
+afterEach(() => {
+  window.localStorage?.clear();
+  resetApiClient();
+});
+
+describe('Ìṣàkóso UI truthfulness and safety invariants', () => {
+  it('renders Yoruba NFC brand name, defaults to Read-Only, and never shows 0 when offline', async () => {
+    setApiClientForTesting(buildMockApi({ offline: true }));
+    render(<App />);
+
+    expect(screen.getAllByText('Ìṣàkóso').length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByRole('button', { name: /Minimize window/i })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Maximize window/i })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Close window/i })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Read-Only/i })).toBeInTheDocument();
+
+    await waitFor(() => {
+      expect(screen.getByText(/Cluster unreachable \(Offline\)/i)).toBeInTheDocument();
+    });
+    // Offline Home KPIs must show -- instead of misleading 0
+    expect(screen.getAllByText('--').length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('shows Access denied on Helm 403 instead of a misleading 0 releases', async () => {
+    setApiClientForTesting(buildMockApi({ offline: false }));
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getAllByText(/Test Cluster A/).length).toBeGreaterThan(0);
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /^Helm$/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/Access denied \(401\/403\)/i)).toBeInTheDocument();
+    });
+    expect(screen.getByRole('heading', { name: /Helm Releases \(--\)/i })).toBeInTheDocument();
+  });
+
+  it('opens Write Mode confirmation modal before unlocking writes', async () => {
+    setApiClientForTesting(buildMockApi({ offline: false }));
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getAllByText(/Test Cluster A/).length).toBeGreaterThan(0);
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Read-Only/i }));
+    expect(screen.getByText(/Enable Write Mode for this context/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /^Enable Write Mode$/i }));
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /^Write Mode$/i })).toBeInTheDocument();
+    });
+  });
+
+  it('blocks Pod Exec in Read-Only mode and enables it only after arming Write Mode', async () => {
+    setApiClientForTesting(buildMockApi({ offline: false }));
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getAllByText(/Test Cluster A/).length).toBeGreaterThan(0);
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /^Pods$/i }));
+    await waitFor(() => {
+      expect(screen.getByText('checkout-api-0')).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByText('checkout-api-0'));
+    await waitFor(() => {
+      expect(screen.getByRole('tab', { name: /Exec & Ports/i })).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('tab', { name: /Exec & Ports/i }));
+    expect(screen.getByText(/Blocked in Read-Only mode/i)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^Run$/i })).toBeDisabled();
+
+    // Enable Write Mode -> Exec confirmation & Run become available
+    fireEvent.click(screen.getByRole('button', { name: /Read-Only/i }));
+    fireEvent.click(screen.getByRole('button', { name: /^Enable Write Mode$/i }));
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /^Write Mode$/i })).toBeInTheDocument();
+    });
+
+    const checkbox = screen.getByRole('checkbox', { name: /Confirm running/i });
+    expect(checkbox).not.toBeDisabled();
+    fireEvent.click(checkbox);
+    expect(screen.getByRole('button', { name: /^Run$/i })).not.toBeDisabled();
+  });
+
+  it('excludes Succeeded pods from Running filter and updates accessible table name across routes', async () => {
+    const base = buildMockApi({ offline: false });
+    const succeededPod: ResourceSummary = {
+      resourceRef: {
+        contextId: 'test-ctx-a',
+        apiVersion: 'v1',
+        kind: 'Pod',
+        plural: 'pods',
+        namespace: 'payments',
+        name: 'sync-job-done-0',
+        uid: 'uid-pod-succeeded',
+        resourceVersion: '12',
+      },
+      statusLabel: 'Succeeded',
+      health: 'info',
+      createdAt: new Date().toISOString(),
+      ageSeconds: 400,
+      labels: {},
+      annotations: {},
+      ownerRefs: [],
+      summaryFields: { Ready: '0/1', Restarts: '0' },
+      replicasDesired: 1,
+      replicasReady: 0,
+      replicasAvailable: 0,
+      replicasUpdated: 0,
+      restarts: 0,
+      nodeName: 'wk-1',
+      podIp: '10.42.0.9',
+      containers: [],
+      selector: {},
+      configRefs: [],
+      ingressBackends: [],
+    };
+    const origList = base.listResources;
+    base.listResources = async (id, g, plural, av, scope) => {
+      const res = await origList(id, g, plural, av, scope);
+      if (plural === 'pods' && res.data) {
+        return { ...res, data: [...res.data, succeededPod] };
+      }
+      if (plural === 'deployments') {
+        return {
+          ...res,
+          data: [
+            {
+              ...succeededPod,
+              resourceRef: {
+                contextId: 'test-ctx-a',
+                apiVersion: 'apps/v1',
+                kind: 'Deployment',
+                plural: 'deployments',
+                namespace: 'payments',
+                name: 'litellm',
+                uid: 'uid-dep-litellm',
+                resourceVersion: '15',
+              },
+              statusLabel: 'Healthy',
+              health: 'healthy',
+              replicasDesired: 1,
+              replicasReady: 1,
+            },
+          ],
+        };
+      }
+      return res;
+    };
+
+    setApiClientForTesting(base);
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getAllByText(/Test Cluster A/).length).toBeGreaterThan(0);
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /^Pods$/i }));
+    await waitFor(() => {
+      expect(screen.getByText('sync-job-done-0')).toBeInTheDocument();
+    });
+    expect(screen.getByRole('table', { name: 'Pods in All namespaces' })).toBeInTheDocument();
+
+    // Filter to Running -> Succeeded job pod must be excluded
+    fireEvent.click(screen.getByRole('button', { name: /^Running$/i }));
+    expect(screen.queryByText('sync-job-done-0')).not.toBeInTheDocument();
+    expect(screen.getByText('checkout-api-0')).toBeInTheDocument();
+
+    // Navigate to Workloads -> accessible table name MUST update to Deployments
+    fireEvent.click(screen.getByRole('button', { name: /^Workloads$/i }));
+    await waitFor(() => {
+      expect(screen.getByText('litellm')).toBeInTheDocument();
+    });
+    expect(screen.getByRole('table', { name: 'Deployments in All namespaces' })).toBeInTheDocument();
+    expect(screen.queryByRole('table', { name: 'Pods in All namespaces' })).not.toBeInTheDocument();
+  });
+
+  it('clears previous context counts and shows Offline when switching to an unreachable context', async () => {
+    const base = buildMockApi({ offline: false });
+    const ctxB: ContextInfo = {
+      id: 'ctx-unreachable',
+      name: 'Unreachable Breakglass',
+      clusterName: 'breakglass',
+      server: 'https://192.0.2.10:6443',
+      defaultNamespace: null,
+      authMode: 'client-cert',
+      insecureTls: false,
+      sourcePath: '~/.kube/config',
+      isCurrent: false,
+      isDemo: false,
+      kubernetesVersion: null,
+      connectionState: 'idle',
+      lastContactAt: null,
+      lastError: null,
+    };
+    const origContexts = await base.listContexts();
+    const ctxA = origContexts[0]!;
+    base.listContexts = async () => [ctxA, ctxB];
+    base.selectContext = async (id) => [
+      id === ctxB.id ? 2 : 1,
+      id === ctxB.id ? ctxB : ctxA,
+      { contextId: id, enabled: false, enabledAt: null, expiresAt: null, reason: null },
+    ];
+    base.syncContext = async (id) => {
+      if (id === ctxB.id) {
+        return {
+          contextId: id,
+          generation: 2,
+          scope: { kind: 'clusterScoped' },
+          state: 'offline',
+          data: null,
+          lastSuccessAt: null,
+          error: {
+            code: 'CLUSTER_OFFLINE',
+            message: 'Cannot reach breakglass endpoint',
+            httpStatus: null,
+            retryable: true,
+            nextStep: 'Verify LAN route.',
+            correlationId: 'bg-1',
+          },
+          durationMs: 10,
+        };
+      }
+      return {
+        contextId: id,
+        generation: 1,
+        scope: { kind: 'clusterScoped' },
+        state: 'live',
+        data: ctxA,
+        lastSuccessAt: ctxA.lastContactAt,
+        error: null,
+        durationMs: 5,
+      };
+    };
+    const origHome = base.getHomeOverview;
+    base.getHomeOverview = async (id, g, s) => {
+      if (id === ctxB.id) {
+        return {
+          contextId: ctxB.id,
+          contextName: ctxB.name,
+          generation: g,
+          isDemo: false,
+          kubernetesVersion: null,
+          connectionState: 'offline',
+          lastContactAt: null,
+          error: {
+            code: 'CLUSTER_OFFLINE',
+            message: 'Cannot reach breakglass endpoint',
+            httpStatus: null,
+            retryable: true,
+            nextStep: 'Verify LAN route.',
+            correlationId: 'bg-2',
+          },
+          nodesState: 'offline',
+          nodesTotal: null,
+          nodesReady: null,
+          podsState: 'offline',
+          podsTotal: null,
+          podsRunning: null,
+          podsSucceeded: null,
+          podsFailing: null,
+          podsPending: null,
+          workloadsState: 'offline',
+          workloadsTotal: null,
+          workloadsDegraded: null,
+          warningEvents: [],
+          recentActivity: [],
+          incidentCount: null,
+          hygieneCount: null,
+          topIncidents: [],
+        };
+      }
+      return origHome(id, g, s);
+    };
+
+    setApiClientForTesting(base);
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText('2 / 2')).toBeInTheDocument();
+    });
+
+    // Switch to unreachable context B
+    fireEvent.click(screen.getByRole('button', { name: /Test Cluster A/i }));
+    fireEvent.click(screen.getByRole('option', { name: /Unreachable Breakglass/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/Cluster unreachable \(Offline\)/i)).toBeInTheDocument();
+    });
+    // Previous context's "2 / 2" must NOT remain under the unreachable context
+    expect(screen.queryByText('2 / 2')).not.toBeInTheDocument();
+    expect(screen.getAllByText('--').length).toBeGreaterThanOrEqual(3);
+  });
+
+  it('syncs Settings theme dropdown immediately with rail theme controls and defaults to system', async () => {
+    setApiClientForTesting(buildMockApi({ offline: false }));
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getAllByText(/Test Cluster A/).length).toBeGreaterThan(0);
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /^Settings$/i }));
+    const themeSelect = screen.getByLabelText(/^Theme$/i) as HTMLSelectElement;
+    expect(themeSelect.value).toBe('light');
+
+    fireEvent.click(screen.getByRole('button', { name: /Switch theme to Dark/i }));
+    await waitFor(() => {
+      expect(themeSelect.value).toBe('dark');
+      expect(document.documentElement.dataset.theme).toBe('dark');
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Follow Windows theme/i }));
+    await waitFor(() => {
+      expect(themeSelect.value).toBe('system');
+    });
+  });
+
+  it('folds/expands the left sidebar, docks/resizes/focuses the inspector, and jumps straight to Pod logs', async () => {
+    const base = buildMockApi({ offline: false });
+    base.fetchPodLogs = async () => [
+      { seq: 1, timestamp: null, text: '2026-12-31T08:00:00Z INFO server started on :8080' },
+      { seq: 2, timestamp: null, text: '2026-12-31T08:00:02Z ERROR database timeout connecting to pg' },
+      { seq: 3, timestamp: null, text: '2026-12-31T08:00:03Z WARN retrying connection' },
+    ];
+    setApiClientForTesting(base);
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getAllByText(/Test Cluster A/).length).toBeGreaterThan(0);
+    });
+
+    // Fold and expand left sidebar via TitleBar button and Ctrl+B
+    const foldBtn = screen.getByRole('button', { name: /Fold sidebar/i });
+    fireEvent.click(foldBtn);
+    expect(screen.getByRole('button', { name: /Expand sidebar/i })).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: 'b', ctrlKey: true });
+    expect(screen.getByRole('button', { name: /Fold sidebar/i })).toBeInTheDocument();
+
+    // Open Pods and use hover quick-action to jump straight to Logs tab
+    fireEvent.click(screen.getByRole('button', { name: /^Pods$/i }));
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Open logs for checkout-api-0/i })).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Open logs for checkout-api-0/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/database timeout connecting to pg/i)).toBeInTheDocument();
+    });
+
+    // Filter logs to Errors only and verify original line number (seq = 2) is preserved
+    fireEvent.click(screen.getByRole('button', { name: /^Errors$/i }));
+    expect(screen.getByText(/database timeout connecting to pg/i)).toBeInTheDocument();
+    expect(screen.queryByText(/server started on :8080/i)).not.toBeInTheDocument();
+    expect(document.querySelector('.log-lineno')?.textContent).toBe('2');
+
+    // Keyboard Enter on row quick-action button opens YAML tab instead of being intercepted by row Enter
+    const yamlQuickBtn = screen.getByRole('button', { name: /Open YAML for checkout-api-0/i });
+    fireEvent.keyDown(yamlQuickBtn, { key: 'Enter' });
+    fireEvent.click(yamlQuickBtn);
+    await waitFor(() => {
+      expect(screen.getByLabelText(/Search YAML manifest/i)).toBeInTheDocument();
+    });
+
+    // Resize inspector wider via splitter keyboard navigation
+    const splitter = screen.getByRole('separator', { name: /Resize inspector width/i });
+    const initialWidth = Number(splitter.getAttribute('aria-valuenow'));
+    fireEvent.keyDown(splitter, { key: 'ArrowLeft' });
+    expect(Number(splitter.getAttribute('aria-valuenow'))).toBeGreaterThan(initialWidth);
+
+    // Toggle Dock Bottom (Ctrl+J) and Full Focus Mode (Ctrl+Shift+M)
+    fireEvent.keyDown(window, { key: 'j', ctrlKey: true });
+    expect(screen.getByRole('separator', { name: /Resize inspector height/i })).toBeInTheDocument();
+
+    fireEvent.keyDown(window, { key: 'M', ctrlKey: true, shiftKey: true });
+    expect(screen.getByText('Focus Mode')).toBeInTheDocument();
+
+    // Escape exits Focus Mode first without closing the inspector
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByText('Focus Mode')).not.toBeInTheDocument();
+    expect(screen.getByRole('complementary', { name: /Resource inspector/i })).toBeInTheDocument();
+
+    // Step to next Pod right from the inspector header
+    fireEvent.click(screen.getByRole('button', { name: /Next resource/i }));
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: 'prom-0' })).toBeInTheDocument();
+    });
+  });
+
+  it('responds to rapid Ctrl++ / Ctrl+= / Ctrl+- / Ctrl+0 and ignores AltGr', async () => {
+    setApiClientForTesting(buildMockApi({ offline: false }));
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText('100%')).toBeInTheDocument();
+    });
+
+    // Rapid consecutive presses should not drop steps
+    fireEvent.keyDown(window, { key: '+', ctrlKey: true });
+    fireEvent.keyDown(window, { key: '=', ctrlKey: true });
+    await waitFor(() => {
+      expect(screen.getByText('120%')).toBeInTheDocument();
+    });
+
+    // AltGr (ctrlKey + altKey) must NOT hijack international keyboard input
+    fireEvent.keyDown(window, { key: '0', code: 'Digit0', ctrlKey: true, altKey: true });
+    expect(screen.getByText('120%')).toBeInTheDocument();
+
+    fireEvent.keyDown(window, { key: '-', ctrlKey: true });
+    await waitFor(() => {
+      expect(screen.getByText('110%')).toBeInTheDocument();
+    });
+
+    fireEvent.keyDown(window, { key: '0', ctrlKey: true });
+    await waitFor(() => {
+      expect(screen.getByText('100%')).toBeInTheDocument();
+    });
+  });
+
+  it('opens ResourceInspector when clicking a Top Active Incident on Home', async () => {
+    const base = buildMockApi({ offline: false });
+    const origHome = base.getHomeOverview;
+    base.getHomeOverview = async (id, g, s) => {
+      const ov = await origHome(id, g, s);
+      return {
+        ...ov,
+        incidentCount: 1,
+        topIncidents: [
+          {
+            id: 'inc-checkout-crash',
+            category: 'incident',
+            severity: 'critical',
+            title: 'Pod CrashLoopBackOff',
+            summary: 'Container api exited with code 137',
+            target: {
+              contextId: 'test-ctx-a',
+              apiVersion: 'v1',
+              kind: 'Pod',
+              plural: 'pods',
+              namespace: 'payments',
+              name: 'checkout-api-0',
+              uid: 'uid-pod-payments',
+              resourceVersion: '10',
+            },
+            evidence: [],
+            guidance: 'Inspect logs.',
+            isHeuristicAdvice: false,
+            firstSeen: null,
+            lastSeen: null,
+            occurrenceCount: 1,
+          },
+        ],
+      };
+    };
+
+    setApiClientForTesting(base);
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Pod CrashLoopBackOff')).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Pod CrashLoopBackOff/i }));
+
+    await waitFor(() => {
+      expect(screen.getByRole('complementary', { name: /Resource inspector/i })).toBeInTheDocument();
+      expect(screen.getByRole('heading', { name: 'checkout-api-0' })).toBeInTheDocument();
+    });
+  });
+});

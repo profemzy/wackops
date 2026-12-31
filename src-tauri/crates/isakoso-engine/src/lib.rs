@@ -1,0 +1,3388 @@
+pub mod demo;
+pub mod search;
+
+use crate::demo::{DEMO_CTX_PRIMARY, DEMO_CTX_RESTRICTED, DemoCluster};
+use chrono::{Duration as ChronoDuration, Utc};
+use isakoso_diagnostics::{AppPaths, DiagnosticsStore};
+use isakoso_domain::{
+    ActionExecutionResult, ActionPreview, ActivityEntry, ApiResourceDescriptor, ContextId,
+    ContextInfo, DependencyGraph, DiagnosticsReport, DiffLineKind, ErrorDetail, EventSummary,
+    FindingCategory, Generation, HelmListResult, HomeOverview, IncidentFinding, LogBatch, LogLine,
+    MutationKind, MutationRequest, NamespaceScope, PortForwardInfo, ProjectDefinition,
+    RbacCheckRequest, RbacCheckResult, RbacVerdict, RequestState, ResourceDetail, ResourceRef,
+    ResourceSummary, ScopedResponse, SearchResultItem, SemanticDiffLine, UserPreferences,
+    WriteModeState,
+};
+use isakoso_graph::{analyze_incidents, build_dependency_graph};
+use isakoso_kube::KubeError;
+use isakoso_kube::client::{
+    check_rbac, discover_api_resources, execute_mutation, fetch_kubernetes_version,
+    fetch_pod_logs_once, get_resource_detail, list_dynamic_resources, list_events,
+    list_helm_releases, list_namespaces, open_pod_log_stream, preview_mutation, read_next_log_line,
+    reveal_secret_key, standard_descriptors,
+};
+use isakoso_kube::kubeconfig::{build_client_for_context, load_kubeconfigs};
+use isakoso_storage::AppStorage;
+use k8s_openapi::api::core::v1::Pod;
+use kube::Client;
+use kube::api::{Api, AttachParams};
+use kube::config::Kubeconfig;
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::io::AsyncReadExt;
+use tokio::net::TcpListener;
+use tokio::sync::RwLock;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+struct ContextRuntime {
+    info: ContextInfo,
+    client: Option<Client>,
+    descriptors: Vec<ApiResourceDescriptor>,
+    descriptors_discovered: bool,
+    namespaces: Vec<String>,
+    cached_resources: HashMap<String, Vec<ResourceSummary>>,
+    cached_events: Vec<EventSummary>,
+    last_good_at: Option<chrono::DateTime<Utc>>,
+    write_mode: WriteModeState,
+}
+
+struct ActiveStream {
+    cancel: CancellationToken,
+    context_id: ContextId,
+}
+
+struct ActivePortForward {
+    info: PortForwardInfo,
+    cancel: CancellationToken,
+}
+
+pub struct IsakosoEngine {
+    app_version: String,
+    storage: Arc<AppStorage>,
+    diagnostics: Arc<DiagnosticsStore>,
+    kubeconfig: RwLock<Option<Kubeconfig>>,
+    kubeconfig_sources: RwLock<Vec<String>>,
+    contexts: RwLock<HashMap<ContextId, ContextRuntime>>,
+    demo_clusters: RwLock<HashMap<ContextId, DemoCluster>>,
+    active_context: RwLock<Option<ContextId>>,
+    active_scope: RwLock<NamespaceScope>,
+    generation: RwLock<Generation>,
+    log_streams: RwLock<HashMap<String, ActiveStream>>,
+    port_forwards: RwLock<HashMap<String, ActivePortForward>>,
+}
+
+impl IsakosoEngine {
+    pub fn new(app_version: impl Into<String>, paths: AppPaths) -> Self {
+        let storage = AppStorage::open(&paths.data_dir)
+            .unwrap_or_else(|_| AppStorage::open_in_memory().expect("in-memory SQLite"));
+        let diagnostics = DiagnosticsStore::new(paths);
+        diagnostics.record(
+            "INFO",
+            "engine",
+            "Initialized Ìṣàkóso engine (read-only default).",
+        );
+        Self {
+            app_version: app_version.into(),
+            storage: Arc::new(storage),
+            diagnostics: Arc::new(diagnostics),
+            kubeconfig: RwLock::new(None),
+            kubeconfig_sources: RwLock::new(Vec::new()),
+            contexts: RwLock::new(HashMap::new()),
+            demo_clusters: RwLock::new(HashMap::new()),
+            active_context: RwLock::new(None),
+            active_scope: RwLock::new(NamespaceScope::AllNamespaces),
+            generation: RwLock::new(Generation(1)),
+            log_streams: RwLock::new(HashMap::new()),
+            port_forwards: RwLock::new(HashMap::new()),
+        }
+    }
+
+    pub fn new_for_test() -> Self {
+        let tmp = std::env::temp_dir().join(format!("isakoso-test-{}", Uuid::new_v4()));
+        Self::new("0.1.0-test", AppPaths::from_root(&tmp))
+    }
+
+    pub async fn current_generation(&self) -> Generation {
+        *self.generation.read().await
+    }
+
+    pub async fn bump_generation(&self) -> Generation {
+        let mut g = self.generation.write().await;
+        *g = g.next();
+        *g
+    }
+
+    /// Loads kubeconfig contexts from KUBECONFIG / ~/.kube/config / extra user paths.
+    /// Does NOT silently replace missing/failed kubeconfigs with demo data, and never duplicates demo entries.
+    pub async fn reload_kubeconfigs(&self) -> Vec<ContextInfo> {
+        let prefs = self.storage.load_preferences().unwrap_or_default();
+        let demo_ids: std::collections::HashSet<ContextId> =
+            self.demo_clusters.read().await.keys().cloned().collect();
+        match load_kubeconfigs(&prefs.extra_kubeconfig_paths) {
+            Ok(loaded) => {
+                *self.kubeconfig.write().await = Some(loaded.merged);
+                *self.kubeconfig_sources.write().await = loaded
+                    .sources
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect();
+                let fresh_ids: std::collections::HashSet<ContextId> =
+                    loaded.contexts.iter().map(|c| c.id.clone()).collect();
+                let mut map = self.contexts.write().await;
+                map.retain(|id, _| demo_ids.contains(id) || fresh_ids.contains(id));
+                for ctx in loaded.contexts {
+                    let id = ctx.id.clone();
+                    map.entry(id.clone()).or_insert_with(|| ContextRuntime {
+                        info: ctx.clone(),
+                        client: None,
+                        descriptors: standard_descriptors(),
+                        descriptors_discovered: false,
+                        namespaces: Vec::new(),
+                        cached_resources: HashMap::new(),
+                        cached_events: Vec::new(),
+                        last_good_at: None,
+                        write_mode: WriteModeState {
+                            context_id: id,
+                            enabled: false,
+                            enabled_at: None,
+                            expires_at: None,
+                            reason: None,
+                        },
+                    });
+                }
+                self.diagnostics.record(
+                    "INFO",
+                    "kubeconfig",
+                    &format!("Loaded {} kubeconfig context(s).", fresh_ids.len()),
+                );
+            }
+            Err(e) => {
+                self.diagnostics
+                    .record("WARN", "kubeconfig", &e.to_string());
+            }
+        }
+
+        self.list_contexts().await
+    }
+
+    /// Explicitly enables the local opt-in demo sandbox contexts (never enabled silently).
+    pub async fn enable_demo_mode(&self) -> Vec<ContextInfo> {
+        let mut demos = self.demo_clusters.write().await;
+        demos.insert(ContextId::new(DEMO_CTX_PRIMARY), DemoCluster::primary());
+        demos.insert(
+            ContextId::new(DEMO_CTX_RESTRICTED),
+            DemoCluster::restricted(),
+        );
+        drop(demos);
+
+        let mut map = self.contexts.write().await;
+        for (id, demo) in self.demo_clusters.read().await.iter() {
+            map.entry(id.clone()).or_insert_with(|| ContextRuntime {
+                info: demo.context.clone(),
+                client: None,
+                descriptors: demo.descriptors.clone(),
+                descriptors_discovered: true,
+                namespaces: demo.namespaces.clone(),
+                cached_resources: HashMap::new(),
+                cached_events: demo.events.clone(),
+                last_good_at: Some(Utc::now()),
+                write_mode: WriteModeState {
+                    context_id: id.clone(),
+                    enabled: false,
+                    enabled_at: None,
+                    expires_at: None,
+                    reason: None,
+                },
+            });
+        }
+        drop(map);
+        self.diagnostics.record(
+            "INFO",
+            "demo",
+            "User explicitly enabled local demo sandbox contexts (primary + restricted RBAC).",
+        );
+        self.list_contexts().await
+    }
+
+    pub async fn set_demo_offline(
+        &self,
+        context_id: &ContextId,
+        offline: bool,
+    ) -> Result<ContextInfo, String> {
+        let mut demos = self.demo_clusters.write().await;
+        let demo = demos.get_mut(context_id).ok_or_else(|| {
+            "Only demo sandbox contexts support simulated offline toggling.".to_string()
+        })?;
+        demo.simulated_offline = offline;
+        demo.context.connection_state = if offline {
+            RequestState::Offline
+        } else {
+            RequestState::Live
+        };
+        demo.context.last_error = if offline {
+            Some(ErrorDetail::new(
+                "SIMULATED_OFFLINE",
+                "Simulated API server outage for offline truthfulness testing.",
+                None,
+                true,
+                Some("Restore connectivity and press Retry / Sync.".into()),
+            ))
+        } else {
+            None
+        };
+        let info = demo.context.clone();
+        drop(demos);
+
+        if let Some(rt) = self.contexts.write().await.get_mut(context_id) {
+            rt.info = info.clone();
+        }
+        Ok(info)
+    }
+
+    pub async fn list_contexts(&self) -> Vec<ContextInfo> {
+        let mut out: Vec<ContextInfo> = self
+            .contexts
+            .read()
+            .await
+            .values()
+            .map(|r| r.info.clone())
+            .collect();
+        out.sort_by(|a, b| a.is_demo.cmp(&b.is_demo).then_with(|| a.name.cmp(&b.name)));
+        out
+    }
+
+    /// Switches active context, increments generation, cancels superseded streams,
+    /// and ALWAYS resets Write Mode to read-only on the previous context.
+    pub async fn select_context(
+        &self,
+        context_id: ContextId,
+    ) -> (Generation, Option<ContextInfo>, WriteModeState) {
+        let prev = self.active_context.read().await.clone();
+        if let Some(ref prev_id) = prev
+            && prev_id != &context_id
+        {
+            // Reset write mode on previous context
+            if let Some(rt) = self.contexts.write().await.get_mut(prev_id) {
+                rt.write_mode.enabled = false;
+                rt.write_mode.enabled_at = None;
+                rt.write_mode.expires_at = None;
+                rt.write_mode.reason = Some("Auto-locked on context switch".into());
+            }
+            // Cancel log streams and port forwards bound to previous context
+            self.cancel_streams_for_context(prev_id).await;
+            self.stop_port_forwards_for_context(prev_id).await;
+        }
+
+        *self.active_context.write().await = Some(context_id.clone());
+        *self.active_scope.write().await = NamespaceScope::AllNamespaces;
+        let next_gen = self.bump_generation().await;
+
+        let mut map = self.contexts.write().await;
+        let info = map.get(&context_id).map(|r| r.info.clone());
+        let wm = map
+            .get_mut(&context_id)
+            .map(|r| {
+                r.write_mode.enabled = false;
+                r.write_mode.clone()
+            })
+            .unwrap_or(WriteModeState {
+                context_id: context_id.clone(),
+                enabled: false,
+                enabled_at: None,
+                expires_at: None,
+                reason: None,
+            });
+        (next_gen, info, wm)
+    }
+
+    pub async fn set_namespace_scope(&self, scope: NamespaceScope) -> Generation {
+        *self.active_scope.write().await = scope;
+        self.bump_generation().await
+    }
+
+    pub async fn set_write_mode(
+        &self,
+        context_id: ContextId,
+        enabled: bool,
+        reason: Option<String>,
+    ) -> WriteModeState {
+        let prefs = self.storage.load_preferences().unwrap_or_default();
+        let mut map = self.contexts.write().await;
+        let state = if let Some(rt) = map.get_mut(&context_id) {
+            let now = Utc::now();
+            rt.write_mode.enabled = enabled;
+            rt.write_mode.enabled_at = if enabled { Some(now) } else { None };
+            rt.write_mode.expires_at = if enabled {
+                Some(now + ChronoDuration::minutes(prefs.write_mode_timeout_minutes.max(1) as i64))
+            } else {
+                None
+            };
+            rt.write_mode.reason = reason.clone();
+            rt.write_mode.clone()
+        } else {
+            WriteModeState {
+                context_id: context_id.clone(),
+                enabled: false,
+                enabled_at: None,
+                expires_at: None,
+                reason: Some("Unknown context".into()),
+            }
+        };
+        drop(map);
+        self.diagnostics.record(
+            "INFO",
+            "safety",
+            &format!(
+                "Context '{}' Write Mode -> {}",
+                context_id.as_str(),
+                if state.enabled {
+                    "ENABLED"
+                } else {
+                    "READ-ONLY"
+                }
+            ),
+        );
+        state
+    }
+
+    pub async fn get_write_mode(&self, context_id: &ContextId) -> WriteModeState {
+        let mut map = self.contexts.write().await;
+        if let Some(rt) = map.get_mut(context_id) {
+            if rt.write_mode.enabled
+                && let Some(exp) = rt.write_mode.expires_at
+                && Utc::now() > exp
+            {
+                rt.write_mode.enabled = false;
+                rt.write_mode.reason = Some("Auto-locked after timeout".into());
+            }
+            rt.write_mode.clone()
+        } else {
+            WriteModeState {
+                context_id: context_id.clone(),
+                enabled: false,
+                enabled_at: None,
+                expires_at: None,
+                reason: None,
+            }
+        }
+    }
+
+    async fn get_or_build_client(&self, context_id: &ContextId) -> Result<Client, KubeError> {
+        if let Some(client) = self
+            .contexts
+            .read()
+            .await
+            .get(context_id)
+            .and_then(|r| r.client.clone())
+        {
+            return Ok(client);
+        }
+        let kc = self
+            .kubeconfig
+            .read()
+            .await
+            .clone()
+            .ok_or_else(|| KubeError::Kubeconfig("No kubeconfig loaded".into()))?;
+        let client = build_client_for_context(&kc, context_id.as_str()).await?;
+        if let Some(rt) = self.contexts.write().await.get_mut(context_id) {
+            rt.client = Some(client.clone());
+        }
+        Ok(client)
+    }
+
+    /// Probes cluster connectivity, API version, discovery catalog, and namespaces truthfully.
+    pub async fn sync_context(&self, context_id: &ContextId) -> ScopedResponse<ContextInfo> {
+        let start = Instant::now();
+        let cur_gen = self.current_generation().await;
+        let scope = NamespaceScope::ClusterScoped;
+
+        // Check demo cluster first
+        if let Some(demo) = self.demo_clusters.read().await.get(context_id).cloned() {
+            if demo.simulated_offline {
+                let err = ErrorDetail::new(
+                    "CLUSTER_OFFLINE",
+                    "Cannot reach cluster API server (simulated outage).",
+                    None,
+                    true,
+                    Some("Restore connectivity and press Retry.".into()),
+                );
+                return ScopedResponse::failure(
+                    context_id.clone(),
+                    cur_gen,
+                    scope,
+                    RequestState::Offline,
+                    err,
+                    None,
+                    demo.context.last_contact_at,
+                    start.elapsed().as_millis() as u64,
+                );
+            }
+            let mut updated_ctx = demo.context;
+            updated_ctx.last_contact_at = Some(Utc::now());
+            return ScopedResponse::live(
+                context_id.clone(),
+                cur_gen,
+                scope,
+                updated_ctx,
+                start.elapsed().as_millis() as u64,
+            );
+        }
+
+        let client = match self.get_or_build_client(context_id).await {
+            Ok(c) => c,
+            Err(e) => {
+                let state = e.to_request_state();
+                let err = e.to_error_detail();
+                let last_good = self.record_context_failure(context_id, state, &err).await;
+                return ScopedResponse::failure(
+                    context_id.clone(),
+                    cur_gen,
+                    scope,
+                    state,
+                    err,
+                    None,
+                    last_good,
+                    start.elapsed().as_millis() as u64,
+                );
+            }
+        };
+
+        let version = match fetch_kubernetes_version(&client).await {
+            Ok(v) => v,
+            Err(e) => {
+                let state = e.to_request_state();
+                let err = e.to_error_detail();
+                let last_good = self.record_context_failure(context_id, state, &err).await;
+                self.diagnostics.record(
+                    "ERROR",
+                    "sync",
+                    &format!(
+                        "Context '{}' sync failed: {}",
+                        context_id.as_str(),
+                        err.message
+                    ),
+                );
+                return ScopedResponse::failure(
+                    context_id.clone(),
+                    cur_gen,
+                    scope,
+                    state,
+                    err,
+                    None,
+                    last_good,
+                    start.elapsed().as_millis() as u64,
+                );
+            }
+        };
+
+        let (descriptors, discovered_ok) = match discover_api_resources(&client).await {
+            Ok(d) => (d, true),
+            Err(_) => (standard_descriptors(), false),
+        };
+        let namespaces = list_namespaces(&client).await.unwrap_or_default();
+
+        let now = Utc::now();
+        let mut map = self.contexts.write().await;
+        let info = if let Some(rt) = map.get_mut(context_id) {
+            rt.info.kubernetes_version = Some(version);
+            rt.info.connection_state = RequestState::Live;
+            rt.info.last_contact_at = Some(now);
+            rt.info.last_error = None;
+            rt.descriptors = descriptors;
+            rt.descriptors_discovered = discovered_ok;
+            if !namespaces.is_empty() {
+                rt.namespaces = namespaces;
+            }
+            rt.last_good_at = Some(now);
+            rt.info.clone()
+        } else {
+            return ScopedResponse::failure(
+                context_id.clone(),
+                cur_gen,
+                scope,
+                RequestState::NotFound,
+                ErrorDetail::new(
+                    "UNKNOWN_CONTEXT",
+                    "Context no longer loaded",
+                    Some(404),
+                    false,
+                    None,
+                ),
+                None,
+                None,
+                start.elapsed().as_millis() as u64,
+            );
+        };
+        drop(map);
+        self.diagnostics.record(
+            "INFO",
+            "sync",
+            &format!(
+                "Synced context '{}' ({}) in {}ms",
+                context_id.as_str(),
+                info.kubernetes_version.as_deref().unwrap_or("unknown"),
+                start.elapsed().as_millis()
+            ),
+        );
+        ScopedResponse::live(
+            context_id.clone(),
+            cur_gen,
+            scope,
+            info,
+            start.elapsed().as_millis() as u64,
+        )
+    }
+
+    async fn record_context_failure(
+        &self,
+        context_id: &ContextId,
+        state: RequestState,
+        err: &ErrorDetail,
+    ) -> Option<chrono::DateTime<Utc>> {
+        let mut map = self.contexts.write().await;
+        if let Some(rt) = map.get_mut(context_id) {
+            rt.info.connection_state = state;
+            rt.info.last_error = Some(err.clone());
+            rt.last_good_at
+        } else {
+            None
+        }
+    }
+
+    pub async fn list_namespaces_for_context(
+        &self,
+        context_id: &ContextId,
+        generation: Generation,
+    ) -> ScopedResponse<Vec<String>> {
+        let start = Instant::now();
+        let scope = NamespaceScope::ClusterScoped;
+        if let Some(demo) = self.demo_clusters.read().await.get(context_id).cloned() {
+            if demo.simulated_offline {
+                return ScopedResponse::failure(
+                    context_id.clone(),
+                    generation,
+                    scope,
+                    RequestState::Offline,
+                    ErrorDetail::new(
+                        "CLUSTER_OFFLINE",
+                        "Cluster unreachable (simulated).",
+                        None,
+                        true,
+                        None,
+                    ),
+                    None,
+                    demo.context.last_contact_at,
+                    start.elapsed().as_millis() as u64,
+                );
+            }
+            return ScopedResponse::live(
+                context_id.clone(),
+                generation,
+                scope,
+                demo.namespaces,
+                start.elapsed().as_millis() as u64,
+            );
+        }
+
+        let client = match self.get_or_build_client(context_id).await {
+            Ok(c) => c,
+            Err(e) => {
+                return ScopedResponse::failure(
+                    context_id.clone(),
+                    generation,
+                    scope,
+                    e.to_request_state(),
+                    e.to_error_detail(),
+                    None,
+                    None,
+                    start.elapsed().as_millis() as u64,
+                );
+            }
+        };
+
+        match list_namespaces(&client).await {
+            Ok(ns) => {
+                if let Some(rt) = self.contexts.write().await.get_mut(context_id) {
+                    rt.namespaces = ns.clone();
+                }
+                ScopedResponse::live(
+                    context_id.clone(),
+                    generation,
+                    scope,
+                    ns,
+                    start.elapsed().as_millis() as u64,
+                )
+            }
+            Err(e) => {
+                let state = e.to_request_state();
+                let err = e.to_error_detail();
+                let last_good = self.record_context_failure(context_id, state, &err).await;
+                ScopedResponse::failure(
+                    context_id.clone(),
+                    generation,
+                    scope,
+                    state,
+                    err,
+                    None,
+                    last_good,
+                    start.elapsed().as_millis() as u64,
+                )
+            }
+        }
+    }
+
+    pub async fn list_api_resources(
+        &self,
+        context_id: &ContextId,
+        generation: Generation,
+    ) -> ScopedResponse<Vec<ApiResourceDescriptor>> {
+        let start = Instant::now();
+        let scope = NamespaceScope::ClusterScoped;
+        if let Some(demo) = self.demo_clusters.read().await.get(context_id).cloned() {
+            if demo.simulated_offline {
+                return ScopedResponse::failure(
+                    context_id.clone(),
+                    generation,
+                    scope,
+                    RequestState::Offline,
+                    ErrorDetail::new(
+                        "CLUSTER_OFFLINE",
+                        "Cluster unreachable (simulated).",
+                        None,
+                        true,
+                        None,
+                    ),
+                    None,
+                    demo.context.last_contact_at,
+                    start.elapsed().as_millis() as u64,
+                );
+            }
+            return ScopedResponse::live(
+                context_id.clone(),
+                generation,
+                scope,
+                demo.descriptors,
+                start.elapsed().as_millis() as u64,
+            );
+        }
+
+        let cached = self.contexts.read().await.get(context_id).and_then(|r| {
+            if r.descriptors_discovered
+                && !r.descriptors.is_empty()
+                && r.info.connection_state == RequestState::Live
+            {
+                Some(r.descriptors.clone())
+            } else {
+                None
+            }
+        });
+        if let Some(descs) = cached {
+            return ScopedResponse::live(
+                context_id.clone(),
+                generation,
+                scope,
+                descs,
+                start.elapsed().as_millis() as u64,
+            );
+        }
+
+        let client = match self.get_or_build_client(context_id).await {
+            Ok(c) => c,
+            Err(e) => {
+                return ScopedResponse::failure(
+                    context_id.clone(),
+                    generation,
+                    scope,
+                    e.to_request_state(),
+                    e.to_error_detail(),
+                    None,
+                    None,
+                    start.elapsed().as_millis() as u64,
+                );
+            }
+        };
+
+        match discover_api_resources(&client).await {
+            Ok(descs) => {
+                if let Some(rt) = self.contexts.write().await.get_mut(context_id) {
+                    rt.descriptors = descs.clone();
+                    rt.descriptors_discovered = true;
+                }
+                ScopedResponse::live(
+                    context_id.clone(),
+                    generation,
+                    scope,
+                    descs,
+                    start.elapsed().as_millis() as u64,
+                )
+            }
+            Err(e) => {
+                let state = e.to_request_state();
+                let err = e.to_error_detail();
+                let last_good = self.record_context_failure(context_id, state, &err).await;
+                ScopedResponse::failure(
+                    context_id.clone(),
+                    generation,
+                    scope,
+                    state,
+                    err,
+                    None,
+                    last_good,
+                    start.elapsed().as_millis() as u64,
+                )
+            }
+        }
+    }
+
+    pub async fn list_resources(
+        &self,
+        context_id: &ContextId,
+        generation: Generation,
+        plural: &str,
+        api_version: Option<&str>,
+        scope: &NamespaceScope,
+    ) -> ScopedResponse<Vec<ResourceSummary>> {
+        let start = Instant::now();
+        // Demo mode
+        if let Some(demo) = self.demo_clusters.read().await.get(context_id).cloned() {
+            if demo.simulated_offline {
+                return ScopedResponse::failure(
+                    context_id.clone(),
+                    generation,
+                    scope.clone(),
+                    RequestState::Offline,
+                    ErrorDetail::new(
+                        "CLUSTER_OFFLINE",
+                        "Cannot reach API server (simulated outage). Zero is NOT shown as empty.",
+                        None,
+                        true,
+                        Some("Restore cluster connectivity and click Retry.".into()),
+                    ),
+                    None,
+                    demo.context.last_contact_at,
+                    start.elapsed().as_millis() as u64,
+                );
+            }
+            if demo.rbac_restricted && plural == "secrets" {
+                return ScopedResponse::failure(
+                    context_id.clone(),
+                    generation,
+                    scope.clone(),
+                    RequestState::Unauthorized,
+                    ErrorDetail::new(
+                        "FORBIDDEN",
+                        "RBAC denied: restricted ServiceAccount cannot list secrets in this scope.",
+                        Some(403),
+                        false,
+                        Some("Inspect Access/RBAC to verify Secret read permissions.".into()),
+                    ),
+                    None,
+                    demo.context.last_contact_at,
+                    start.elapsed().as_millis() as u64,
+                );
+            }
+            let items: Vec<ResourceSummary> = demo
+                .resources
+                .into_iter()
+                .filter(|r| {
+                    r.resource_ref.plural == plural
+                        && api_version.is_none_or(|av| r.resource_ref.api_version == av)
+                        && scope.matches_namespace(r.resource_ref.namespace.as_deref())
+                })
+                .collect();
+            return ScopedResponse::live(
+                context_id.clone(),
+                generation,
+                scope.clone(),
+                items,
+                start.elapsed().as_millis() as u64,
+            );
+        }
+
+        // Resolve descriptor
+        let desc = {
+            let map = self.contexts.read().await;
+            let descs = map
+                .get(context_id)
+                .map(|r| r.descriptors.clone())
+                .unwrap_or_else(standard_descriptors);
+            descs
+                .into_iter()
+                .find(|d| d.plural == plural && api_version.is_none_or(|av| d.api_version == av))
+        };
+        let desc = match desc {
+            Some(d) => d,
+            None => {
+                return ScopedResponse::failure(
+                    context_id.clone(),
+                    generation,
+                    scope.clone(),
+                    RequestState::NotFound,
+                    ErrorDetail::new(
+                        "UNKNOWN_RESOURCE",
+                        format!("Resource '{plural}' is not registered in cluster discovery."),
+                        Some(404),
+                        false,
+                        Some("Run Sync to refresh API discovery.".into()),
+                    ),
+                    None,
+                    None,
+                    start.elapsed().as_millis() as u64,
+                );
+            }
+        };
+
+        let client = match self.get_or_build_client(context_id).await {
+            Ok(c) => c,
+            Err(e) => {
+                return ScopedResponse::failure(
+                    context_id.clone(),
+                    generation,
+                    scope.clone(),
+                    e.to_request_state(),
+                    e.to_error_detail(),
+                    None,
+                    None,
+                    start.elapsed().as_millis() as u64,
+                );
+            }
+        };
+
+        let scope_key = match scope {
+            NamespaceScope::AllNamespaces => "*".to_string(),
+            NamespaceScope::ClusterScoped => "@cluster".to_string(),
+            NamespaceScope::Single { namespace } => format!("ns:{namespace}"),
+        };
+        let cache_key = format!("{}|{}|{}", desc.api_version, desc.plural, scope_key);
+        match list_dynamic_resources(&client, context_id, &desc, scope).await {
+            Ok(items) => {
+                if let Some(rt) = self.contexts.write().await.get_mut(context_id) {
+                    rt.cached_resources.insert(cache_key, items.clone());
+                    rt.info.connection_state = RequestState::Live;
+                    rt.info.last_contact_at = Some(Utc::now());
+                    rt.last_good_at = Some(Utc::now());
+                }
+                ScopedResponse::live(
+                    context_id.clone(),
+                    generation,
+                    scope.clone(),
+                    items,
+                    start.elapsed().as_millis() as u64,
+                )
+            }
+            Err(e) => {
+                let state = e.to_request_state();
+                let err = e.to_error_detail();
+                let (stale, last_good) = {
+                    let map = self.contexts.read().await;
+                    map.get(context_id)
+                        .map(|r| (r.cached_resources.get(&cache_key).cloned(), r.last_good_at))
+                        .unwrap_or((None, None))
+                };
+                self.record_context_failure(context_id, state, &err).await;
+                let final_state = if state == RequestState::Offline && stale.is_some() {
+                    RequestState::Stale
+                } else {
+                    state
+                };
+                ScopedResponse::failure(
+                    context_id.clone(),
+                    generation,
+                    scope.clone(),
+                    final_state,
+                    err,
+                    if final_state == RequestState::Stale {
+                        stale
+                    } else {
+                        None
+                    },
+                    last_good,
+                    start.elapsed().as_millis() as u64,
+                )
+            }
+        }
+    }
+
+    pub async fn get_detail(
+        &self,
+        target: &ResourceRef,
+        generation: Generation,
+    ) -> ScopedResponse<ResourceDetail> {
+        let start = Instant::now();
+        let scope = match &target.namespace {
+            Some(ns) => NamespaceScope::Single {
+                namespace: ns.clone(),
+            },
+            None => NamespaceScope::ClusterScoped,
+        };
+
+        if let Some(demo) = self
+            .demo_clusters
+            .read()
+            .await
+            .get(&target.context_id)
+            .cloned()
+        {
+            if demo.simulated_offline {
+                return ScopedResponse::failure(
+                    target.context_id.clone(),
+                    generation,
+                    scope,
+                    RequestState::Offline,
+                    ErrorDetail::new(
+                        "CLUSTER_OFFLINE",
+                        "Cluster unreachable (simulated).",
+                        None,
+                        true,
+                        None,
+                    ),
+                    None,
+                    demo.context.last_contact_at,
+                    start.elapsed().as_millis() as u64,
+                );
+            }
+            if demo.rbac_restricted && target.kind == "Secret" {
+                return ScopedResponse::failure(
+                    target.context_id.clone(),
+                    generation,
+                    scope,
+                    RequestState::Unauthorized,
+                    ErrorDetail::new(
+                        "FORBIDDEN",
+                        "Restricted ServiceAccount cannot read Secrets.",
+                        Some(403),
+                        false,
+                        None,
+                    ),
+                    None,
+                    demo.context.last_contact_at,
+                    start.elapsed().as_millis() as u64,
+                );
+            }
+            return match demo.detail_for(target) {
+                Some(d) => ScopedResponse::live(
+                    target.context_id.clone(),
+                    generation,
+                    scope,
+                    d,
+                    start.elapsed().as_millis() as u64,
+                ),
+                None => ScopedResponse::failure(
+                    target.context_id.clone(),
+                    generation,
+                    scope,
+                    RequestState::NotFound,
+                    ErrorDetail::new(
+                        "NOT_FOUND",
+                        "Resource not found in demo cluster.",
+                        Some(404),
+                        false,
+                        None,
+                    ),
+                    None,
+                    None,
+                    start.elapsed().as_millis() as u64,
+                ),
+            };
+        }
+
+        let (resolved_target, namespaced) = self.resolve_target_ref(target).await;
+
+        let client = match self.get_or_build_client(&resolved_target.context_id).await {
+            Ok(c) => c,
+            Err(e) => {
+                return ScopedResponse::failure(
+                    resolved_target.context_id.clone(),
+                    generation,
+                    scope,
+                    e.to_request_state(),
+                    e.to_error_detail(),
+                    None,
+                    None,
+                    start.elapsed().as_millis() as u64,
+                );
+            }
+        };
+
+        match get_resource_detail(&client, &resolved_target, namespaced).await {
+            Ok(detail) => ScopedResponse::live(
+                resolved_target.context_id.clone(),
+                generation,
+                scope,
+                detail,
+                start.elapsed().as_millis() as u64,
+            ),
+            Err(e) => ScopedResponse::failure(
+                resolved_target.context_id.clone(),
+                generation,
+                scope,
+                e.to_request_state(),
+                e.to_error_detail(),
+                None,
+                None,
+                start.elapsed().as_millis() as u64,
+            ),
+        }
+    }
+
+    pub async fn reveal_secret(
+        &self,
+        context_id: &ContextId,
+        namespace: &str,
+        secret_name: &str,
+        key: &str,
+    ) -> Result<String, ErrorDetail> {
+        if let Some(demo) = self.demo_clusters.read().await.get(context_id).cloned() {
+            if demo.rbac_restricted {
+                return Err(ErrorDetail::new(
+                    "FORBIDDEN",
+                    "Restricted ServiceAccount cannot reveal Secrets.",
+                    Some(403),
+                    false,
+                    None,
+                ));
+            }
+            return demo
+                .secrets
+                .get(&(namespace.to_string(), secret_name.to_string()))
+                .and_then(|m| m.get(key))
+                .cloned()
+                .ok_or_else(|| {
+                    ErrorDetail::new("NOT_FOUND", "Secret key not found", Some(404), false, None)
+                });
+        }
+        let client = self
+            .get_or_build_client(context_id)
+            .await
+            .map_err(|e| e.to_error_detail())?;
+        reveal_secret_key(&client, namespace, secret_name, key)
+            .await
+            .map_err(|e| e.to_error_detail())
+    }
+
+    pub async fn list_events_scoped(
+        &self,
+        context_id: &ContextId,
+        generation: Generation,
+        scope: &NamespaceScope,
+    ) -> ScopedResponse<Vec<EventSummary>> {
+        let start = Instant::now();
+        if let Some(demo) = self.demo_clusters.read().await.get(context_id).cloned() {
+            if demo.simulated_offline {
+                return ScopedResponse::failure(
+                    context_id.clone(),
+                    generation,
+                    scope.clone(),
+                    RequestState::Offline,
+                    ErrorDetail::new(
+                        "CLUSTER_OFFLINE",
+                        "Cluster unreachable (simulated).",
+                        None,
+                        true,
+                        None,
+                    ),
+                    None,
+                    demo.context.last_contact_at,
+                    start.elapsed().as_millis() as u64,
+                );
+            }
+            let items = demo
+                .events
+                .into_iter()
+                .filter(|e| scope.matches_namespace(e.involved_namespace.as_deref()))
+                .collect();
+            return ScopedResponse::live(
+                context_id.clone(),
+                generation,
+                scope.clone(),
+                items,
+                start.elapsed().as_millis() as u64,
+            );
+        }
+        let client = match self.get_or_build_client(context_id).await {
+            Ok(c) => c,
+            Err(e) => {
+                return ScopedResponse::failure(
+                    context_id.clone(),
+                    generation,
+                    scope.clone(),
+                    e.to_request_state(),
+                    e.to_error_detail(),
+                    None,
+                    None,
+                    start.elapsed().as_millis() as u64,
+                );
+            }
+        };
+        match list_events(&client, scope).await {
+            Ok(ev) => {
+                if let Some(rt) = self.contexts.write().await.get_mut(context_id) {
+                    rt.cached_events = ev.clone();
+                }
+                ScopedResponse::live(
+                    context_id.clone(),
+                    generation,
+                    scope.clone(),
+                    ev,
+                    start.elapsed().as_millis() as u64,
+                )
+            }
+            Err(e) => ScopedResponse::failure(
+                context_id.clone(),
+                generation,
+                scope.clone(),
+                e.to_request_state(),
+                e.to_error_detail(),
+                None,
+                None,
+                start.elapsed().as_millis() as u64,
+            ),
+        }
+    }
+
+    pub async fn list_helm_scoped(
+        &self,
+        context_id: &ContextId,
+        generation: Generation,
+        scope: &NamespaceScope,
+    ) -> ScopedResponse<HelmListResult> {
+        let start = Instant::now();
+        if let Some(demo) = self.demo_clusters.read().await.get(context_id).cloned() {
+            if demo.simulated_offline {
+                return ScopedResponse::failure(
+                    context_id.clone(),
+                    generation,
+                    scope.clone(),
+                    RequestState::Offline,
+                    ErrorDetail::new(
+                        "CLUSTER_OFFLINE",
+                        "Cluster unreachable (simulated).",
+                        None,
+                        true,
+                        None,
+                    ),
+                    None,
+                    demo.context.last_contact_at,
+                    start.elapsed().as_millis() as u64,
+                );
+            }
+            return match demo.helm_list(scope) {
+                Ok(res) => ScopedResponse::live(
+                    context_id.clone(),
+                    generation,
+                    scope.clone(),
+                    res,
+                    start.elapsed().as_millis() as u64,
+                ),
+                Err(msg) => ScopedResponse::failure(
+                    context_id.clone(),
+                    generation,
+                    scope.clone(),
+                    RequestState::Unauthorized,
+                    ErrorDetail::new(
+                        "FORBIDDEN",
+                        msg,
+                        Some(403),
+                        false,
+                        Some("Helm v3 discovery requires Secret list access.".into()),
+                    ),
+                    None,
+                    demo.context.last_contact_at,
+                    start.elapsed().as_millis() as u64,
+                ),
+            };
+        }
+
+        let client = match self.get_or_build_client(context_id).await {
+            Ok(c) => c,
+            Err(e) => {
+                return ScopedResponse::failure(
+                    context_id.clone(),
+                    generation,
+                    scope.clone(),
+                    e.to_request_state(),
+                    e.to_error_detail(),
+                    None,
+                    None,
+                    start.elapsed().as_millis() as u64,
+                );
+            }
+        };
+
+        match list_helm_releases(&client, scope).await {
+            Ok(res) => ScopedResponse::live(
+                context_id.clone(),
+                generation,
+                scope.clone(),
+                res,
+                start.elapsed().as_millis() as u64,
+            ),
+            Err(e) => ScopedResponse::failure(
+                context_id.clone(),
+                generation,
+                scope.clone(),
+                e.to_request_state(),
+                e.to_error_detail(),
+                None,
+                None,
+                start.elapsed().as_millis() as u64,
+            ),
+        }
+    }
+
+    pub async fn check_rbac_access(&self, req: RbacCheckRequest) -> RbacCheckResult {
+        let verdict = if let Some(demo) = self
+            .demo_clusters
+            .read()
+            .await
+            .get(&req.context_id)
+            .cloned()
+        {
+            if demo.simulated_offline {
+                RbacVerdict::Unknown {
+                    error: "Cluster unreachable (simulated outage).".into(),
+                }
+            } else {
+                demo.rbac_for(&req.verb, &req.resource)
+            }
+        } else {
+            match self.get_or_build_client(&req.context_id).await {
+                Ok(client) => check_rbac(&client, &req).await,
+                Err(e) => RbacVerdict::Unknown {
+                    error: e.to_string(),
+                },
+            }
+        };
+        RbacCheckResult {
+            request: req,
+            verdict,
+            checked_at: Utc::now(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn fetch_logs(
+        &self,
+        context_id: &ContextId,
+        namespace: &str,
+        pod_name: &str,
+        container: Option<String>,
+        previous: bool,
+        timestamps: bool,
+        tail_lines: i64,
+    ) -> Result<Vec<LogLine>, ErrorDetail> {
+        if let Some(demo) = self.demo_clusters.read().await.get(context_id).cloned() {
+            if demo.simulated_offline {
+                return Err(ErrorDetail::new(
+                    "CLUSTER_OFFLINE",
+                    "Cannot fetch logs while cluster is offline.",
+                    None,
+                    true,
+                    Some("Reconnect and retry.".into()),
+                ));
+            }
+            let c_name = container.unwrap_or_else(|| "main".into());
+            let sample = if previous {
+                vec![
+                    format!(
+                        "2026-12-30T19:40:01Z [WARN] [{pod_name}/{c_name}] Memory pressure detected (RSS 482Mi / 512Mi)"
+                    ),
+                    format!(
+                        "2026-12-30T19:40:04Z [ERROR] [{pod_name}/{c_name}] Fatal: out of memory (exit code 137)"
+                    ),
+                ]
+            } else {
+                vec![
+                    format!(
+                        "2026-12-30T19:50:00Z [INFO] [{pod_name}/{c_name}] Starting service on :8080"
+                    ),
+                    format!(
+                        "2026-12-30T19:50:01Z [INFO] [{pod_name}/{c_name}] Connected to upstream readiness checks"
+                    ),
+                    format!(
+                        "2026-12-30T19:50:08Z [INFO] [{pod_name}/{c_name}] GET /healthz 200 OK (1.4ms)"
+                    ),
+                ]
+            };
+            return Ok(sample
+                .into_iter()
+                .enumerate()
+                .map(|(i, text)| LogLine {
+                    seq: (i + 1) as u64,
+                    timestamp: if timestamps {
+                        Some(Utc::now().to_rfc3339())
+                    } else {
+                        None
+                    },
+                    text,
+                })
+                .collect());
+        }
+
+        let client = self
+            .get_or_build_client(context_id)
+            .await
+            .map_err(|e| e.to_error_detail())?;
+        let lines = fetch_pod_logs_once(
+            &client, namespace, pod_name, container, previous, timestamps, tail_lines,
+        )
+        .await
+        .map_err(|e| e.to_error_detail())?;
+        Ok(lines
+            .into_iter()
+            .enumerate()
+            .map(|(idx, text)| LogLine {
+                seq: (idx + 1) as u64,
+                timestamp: None,
+                text,
+            })
+            .collect())
+    }
+
+    /// Starts a live coalesced log stream emitting <= 20 batches/second (50ms window) to `emit`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_log_stream<F>(
+        &self,
+        context_id: ContextId,
+        generation: Generation,
+        namespace: String,
+        pod_name: String,
+        container: Option<String>,
+        previous: bool,
+        timestamps: bool,
+        tail_lines: i64,
+        emit: F,
+    ) -> Result<String, ErrorDetail>
+    where
+        F: Fn(LogBatch) + Send + Sync + 'static,
+    {
+        let stream_id = Uuid::new_v4().to_string();
+        let cancel = CancellationToken::new();
+        self.log_streams.write().await.insert(
+            stream_id.clone(),
+            ActiveStream {
+                cancel: cancel.clone(),
+                context_id: context_id.clone(),
+            },
+        );
+
+        let c_label = container.clone().unwrap_or_else(|| "default".into());
+        if let Some(demo) = self.demo_clusters.read().await.get(&context_id).cloned() {
+            if demo.simulated_offline {
+                return Err(ErrorDetail::new(
+                    "CLUSTER_OFFLINE",
+                    "Cluster unreachable (simulated).",
+                    None,
+                    true,
+                    None,
+                ));
+            }
+            let sid = stream_id.clone();
+            tokio::spawn(async move {
+                let mut seq = 1u64;
+                let mut ticker = tokio::time::interval(Duration::from_millis(750));
+                for _ in 0..20 {
+                    tokio::select! {
+                        _ = cancel.cancelled() => return,
+                        _ = ticker.tick() => {
+                            let line = LogLine {
+                                seq,
+                                timestamp: Some(Utc::now().to_rfc3339()),
+                                text: format!("{} [INFO] [{}/{}] heartbeat seq={}", Utc::now().format("%H:%M:%S"), pod_name, c_label, seq),
+                            };
+                            seq += 1;
+                            emit(LogBatch {
+                                stream_id: sid.clone(),
+                                context_id: context_id.clone(),
+                                generation,
+                                pod_name: pod_name.clone(),
+                                container_name: c_label.clone(),
+                                lines: vec![line],
+                                dropped_count: 0,
+                                ended: false,
+                                error: None,
+                            });
+                        }
+                    }
+                }
+                emit(LogBatch {
+                    stream_id: sid,
+                    context_id,
+                    generation,
+                    pod_name,
+                    container_name: c_label,
+                    lines: Vec::new(),
+                    dropped_count: 0,
+                    ended: true,
+                    error: None,
+                });
+            });
+            return Ok(stream_id);
+        }
+
+        let client = self
+            .get_or_build_client(&context_id)
+            .await
+            .map_err(|e| e.to_error_detail())?;
+        let mut reader = open_pod_log_stream(
+            &client, &namespace, &pod_name, container, previous, timestamps, tail_lines,
+        )
+        .await
+        .map_err(|e| e.to_error_detail())?;
+
+        let sid = stream_id.clone();
+        tokio::spawn(async move {
+            let mut seq = 1u64;
+            let mut buffer: Vec<LogLine> = Vec::with_capacity(256);
+            let mut flush_tick = tokio::time::interval(Duration::from_millis(55));
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = flush_tick.tick() => {
+                        if !buffer.is_empty() {
+                            let lines = std::mem::take(&mut buffer);
+                            emit(LogBatch {
+                                stream_id: sid.clone(),
+                                context_id: context_id.clone(),
+                                generation,
+                                pod_name: pod_name.clone(),
+                                container_name: c_label.clone(),
+                                lines,
+                                dropped_count: 0,
+                                ended: false,
+                                error: None,
+                            });
+                        }
+                    }
+                    res = read_next_log_line(&mut reader) => {
+                        match res {
+                            Ok(Some(text)) => {
+                                buffer.push(LogLine { seq, timestamp: None, text });
+                                seq += 1;
+                                if buffer.len() >= 500 {
+                                    let lines = std::mem::take(&mut buffer);
+                                    emit(LogBatch {
+                                        stream_id: sid.clone(),
+                                        context_id: context_id.clone(),
+                                        generation,
+                                        pod_name: pod_name.clone(),
+                                        container_name: c_label.clone(),
+                                        lines,
+                                        dropped_count: 0,
+                                        ended: false,
+                                        error: None,
+                                    });
+                                }
+                            }
+                            Ok(None) => {
+                                if !buffer.is_empty() {
+                                    let lines = std::mem::take(&mut buffer);
+                                    emit(LogBatch {
+                                        stream_id: sid.clone(),
+                                        context_id: context_id.clone(),
+                                        generation,
+                                        pod_name: pod_name.clone(),
+                                        container_name: c_label.clone(),
+                                        lines,
+                                        dropped_count: 0,
+                                        ended: false,
+                                        error: None,
+                                    });
+                                }
+                                emit(LogBatch {
+                                    stream_id: sid,
+                                    context_id,
+                                    generation,
+                                    pod_name,
+                                    container_name: c_label,
+                                    lines: Vec::new(),
+                                    dropped_count: 0,
+                                    ended: true,
+                                    error: None,
+                                });
+                                break;
+                            }
+                            Err(e) => {
+                                emit(LogBatch {
+                                    stream_id: sid,
+                                    context_id,
+                                    generation,
+                                    pod_name,
+                                    container_name: c_label,
+                                    lines: Vec::new(),
+                                    dropped_count: 0,
+                                    ended: true,
+                                    error: Some(ErrorDetail::new("LOG_STREAM_ERROR", e.to_string(), None, true, Some("Retry log stream.".into()))),
+                                });
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(stream_id)
+    }
+
+    pub async fn stop_log_stream(&self, stream_id: &str) {
+        if let Some(s) = self.log_streams.write().await.remove(stream_id) {
+            s.cancel.cancel();
+        }
+    }
+
+    async fn cancel_streams_for_context(&self, context_id: &ContextId) {
+        let mut guard = self.log_streams.write().await;
+        let ids: Vec<String> = guard
+            .iter()
+            .filter(|(_, s)| &s.context_id == context_id)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in ids {
+            if let Some(s) = guard.remove(&id) {
+                s.cancel.cancel();
+            }
+        }
+    }
+
+    /// Runs a single interactive pod command natively over kube-rs Pod exec WebSocket (zero kubectl).
+    /// Enforces Write Mode on the backend because Pod Exec can modify container state.
+    pub async fn exec_pod_command(
+        &self,
+        context_id: &ContextId,
+        namespace: &str,
+        pod_name: &str,
+        container: Option<String>,
+        command: Vec<String>,
+    ) -> Result<String, ErrorDetail> {
+        if command.is_empty() {
+            return Err(ErrorDetail::new(
+                "INVALID_COMMAND",
+                "Command cannot be empty",
+                Some(422),
+                false,
+                None,
+            ));
+        }
+
+        let activity_id = Uuid::new_v4().to_string();
+        let correlation_id = Uuid::new_v4().to_string();
+        let container_label = container.clone().unwrap_or_else(|| "default".to_string());
+        let cmd_preview = isakoso_diagnostics::redact_text(&command.join(" "));
+
+        // Hard backend Read-Only guard: Exec is arbitrary code execution and can mutate container state.
+        let wm = self.get_write_mode(context_id).await;
+        if !wm.enabled {
+            let err = ErrorDetail::new(
+                "READ_ONLY_GUARD",
+                "Blocked: Pod Exec can modify container state and requires Write Mode for this context.",
+                None,
+                false,
+                Some("Enable Write Mode in the top bar, confirm the container and command, then retry.".into()),
+            );
+            self.record_exec_activity(
+                context_id,
+                namespace,
+                pod_name,
+                &container_label,
+                &cmd_preview,
+                &activity_id,
+                &correlation_id,
+                "blocked",
+                Some(&err.message),
+            );
+            return Err(err);
+        }
+
+        if let Some(demo) = self.demo_clusters.read().await.get(context_id).cloned() {
+            if demo.simulated_offline {
+                let err = ErrorDetail::new(
+                    "CLUSTER_OFFLINE",
+                    "Cluster unreachable (simulated).",
+                    None,
+                    true,
+                    None,
+                );
+                self.record_exec_activity(
+                    context_id,
+                    namespace,
+                    pod_name,
+                    &container_label,
+                    &cmd_preview,
+                    &activity_id,
+                    &correlation_id,
+                    "failed",
+                    Some(&err.message),
+                );
+                return Err(err);
+            }
+            if demo.rbac_restricted {
+                let err = ErrorDetail::new(
+                    "FORBIDDEN",
+                    "Restricted ServiceAccount cannot exec into pods (pods/exec denied).",
+                    Some(403),
+                    false,
+                    None,
+                );
+                self.record_exec_activity(
+                    context_id,
+                    namespace,
+                    pod_name,
+                    &container_label,
+                    &cmd_preview,
+                    &activity_id,
+                    &correlation_id,
+                    "denied",
+                    Some(&err.message),
+                );
+                return Err(err);
+            }
+            self.record_exec_activity(
+                context_id,
+                namespace,
+                pod_name,
+                &container_label,
+                &cmd_preview,
+                &activity_id,
+                &correlation_id,
+                "succeeded",
+                None,
+            );
+            return Ok(format!(
+                "[demo-exec {namespace}/{pod_name}]$ {}\nuid=1000(app) gid=1000(app) groups=1000(app)\n",
+                command.join(" ")
+            ));
+        }
+
+        let client = match self.get_or_build_client(context_id).await {
+            Ok(c) => c,
+            Err(e) => {
+                let err = e.to_error_detail();
+                self.record_exec_activity(
+                    context_id,
+                    namespace,
+                    pod_name,
+                    &container_label,
+                    &cmd_preview,
+                    &activity_id,
+                    &correlation_id,
+                    "failed",
+                    Some(&err.message),
+                );
+                return Err(err);
+            }
+        };
+        let pods: Api<Pod> = Api::namespaced(client, namespace);
+        let mut ap = AttachParams::default()
+            .stdout(true)
+            .stderr(true)
+            .stdin(false)
+            .tty(false);
+        if let Some(c) = container {
+            ap = ap.container(c);
+        }
+        let mut attached = match pods.exec(pod_name, command, &ap).await {
+            Ok(a) => a,
+            Err(e) => {
+                let err = KubeError::from_kube(e).to_error_detail();
+                self.record_exec_activity(
+                    context_id,
+                    namespace,
+                    pod_name,
+                    &container_label,
+                    &cmd_preview,
+                    &activity_id,
+                    &correlation_id,
+                    if err.http_status == Some(403) {
+                        "denied"
+                    } else {
+                        "failed"
+                    },
+                    Some(&err.message),
+                );
+                return Err(err);
+            }
+        };
+
+        const MAX_EXEC_OUTPUT_BYTES: u64 = 256 * 1024;
+        let stdout_opt = attached.stdout();
+        let stderr_opt = attached.stderr();
+        let status_opt = attached.take_status();
+
+        let read_streams = async {
+            let read_out = async {
+                let mut buf = Vec::new();
+                if let Some(stdout) = stdout_opt {
+                    let _ = stdout.take(MAX_EXEC_OUTPUT_BYTES).read_to_end(&mut buf).await;
+                }
+                buf
+            };
+            let read_err = async {
+                let mut buf = Vec::new();
+                if let Some(stderr) = stderr_opt {
+                    let _ = stderr.take(MAX_EXEC_OUTPUT_BYTES).read_to_end(&mut buf).await;
+                }
+                buf
+            };
+            let (out_buf, err_buf) = tokio::join!(read_out, read_err);
+            let status = match status_opt {
+                Some(fut) => fut.await,
+                None => None,
+            };
+            let _ = attached.join().await;
+            (out_buf, err_buf, status)
+        };
+
+        let (out_buf, err_buf, status_res) =
+            match tokio::time::timeout(Duration::from_secs(30), read_streams).await {
+                Ok(v) => v,
+                Err(_) => {
+                    let err = ErrorDetail::new(
+                        "EXEC_TIMEOUT",
+                        "Pod exec command timed out after 30 seconds.",
+                        None,
+                        true,
+                        Some("Use non-interactive commands that exit cleanly.".into()),
+                    );
+                    self.record_exec_activity(
+                        context_id,
+                        namespace,
+                        pod_name,
+                        &container_label,
+                        &cmd_preview,
+                        &activity_id,
+                        &correlation_id,
+                        "failed",
+                        Some(&err.message),
+                    );
+                    return Err(err);
+                }
+            };
+
+        let mut output = String::from_utf8_lossy(&out_buf).to_string();
+        if out_buf.len() as u64 >= MAX_EXEC_OUTPUT_BYTES {
+            output.push_str("\n[output truncated at 256 KiB]");
+        }
+        if !err_buf.is_empty() {
+            if !output.is_empty() {
+                output.push('\n');
+            }
+            output.push_str(&String::from_utf8_lossy(&err_buf));
+        }
+
+        if let Some(status) = status_res
+            && status.status.as_deref() == Some("Failure")
+        {
+            let msg = status
+                .message
+                .unwrap_or_else(|| "Command exited with non-zero status".to_string());
+            let detail_msg = if output.trim().is_empty() {
+                msg
+            } else {
+                format!("{msg}\n{output}")
+            };
+            self.record_exec_activity(
+                context_id,
+                namespace,
+                pod_name,
+                &container_label,
+                &cmd_preview,
+                &activity_id,
+                &correlation_id,
+                "failed",
+                Some(&detail_msg),
+            );
+            return Err(ErrorDetail::new(
+                "EXEC_NONZERO_EXIT",
+                detail_msg,
+                None,
+                false,
+                None,
+            ));
+        }
+
+        self.record_exec_activity(
+            context_id,
+            namespace,
+            pod_name,
+            &container_label,
+            &cmd_preview,
+            &activity_id,
+            &correlation_id,
+            "succeeded",
+            None,
+        );
+        Ok(output)
+    }
+
+    /// Starts a loopback-only (127.0.0.1) native kube-rs port-forward.
+    pub async fn start_port_forward(
+        &self,
+        context_id: ContextId,
+        namespace: String,
+        pod_name: String,
+        remote_port: u16,
+        local_port: u16,
+    ) -> Result<PortForwardInfo, ErrorDetail> {
+        if remote_port == 0 {
+            return Err(ErrorDetail::new(
+                "INVALID_PORT",
+                "Pod remote port must be between 1 and 65535.",
+                Some(422),
+                false,
+                None,
+            ));
+        }
+
+        if let Some(demo) = self.demo_clusters.read().await.get(&context_id).cloned() {
+            if demo.simulated_offline {
+                return Err(ErrorDetail::new(
+                    "CLUSTER_OFFLINE",
+                    "Cannot start port-forward while cluster is offline (simulated).",
+                    None,
+                    true,
+                    None,
+                ));
+            }
+            if demo.rbac_restricted {
+                return Err(ErrorDetail::new(
+                    "FORBIDDEN",
+                    "Restricted ServiceAccount cannot port-forward to pods (pods/portforward denied).",
+                    Some(403),
+                    false,
+                    None,
+                ));
+            }
+        }
+
+        let is_demo = self.demo_clusters.read().await.contains_key(&context_id);
+        let client_opt = if is_demo {
+            None
+        } else {
+            let client = self
+                .get_or_build_client(&context_id)
+                .await
+                .map_err(|e| e.to_error_detail())?;
+            // Verify RBAC / reachability before advertising an active forward
+            match check_rbac(
+                &client,
+                &RbacCheckRequest {
+                    context_id: context_id.clone(),
+                    namespace: Some(namespace.clone()),
+                    verb: "create".into(),
+                    group: String::new(),
+                    resource: "pods".into(),
+                    subresource: Some("portforward".into()),
+                    name: Some(pod_name.clone()),
+                },
+            )
+            .await
+            {
+                RbacVerdict::Denied { reason } => {
+                    return Err(ErrorDetail::new(
+                        "FORBIDDEN",
+                        format!("RBAC denied pods/portforward: {reason}"),
+                        Some(403),
+                        false,
+                        None,
+                    ));
+                }
+                RbacVerdict::Unknown { error } => {
+                    return Err(ErrorDetail::new(
+                        "CLUSTER_OFFLINE",
+                        format!("Cannot verify port-forward access: {error}"),
+                        None,
+                        true,
+                        Some("Verify cluster connectivity and retry.".into()),
+                    ));
+                }
+                RbacVerdict::Allowed => {}
+            }
+            Some(client)
+        };
+
+        let bind_addr = format!("127.0.0.1:{local_port}");
+        let listener = TcpListener::bind(&bind_addr).await.map_err(|e| {
+            ErrorDetail::new(
+                "PORT_BIND_ERROR",
+                format!("Failed to bind local address {bind_addr}: {e}"),
+                None,
+                false,
+                Some("Choose a different local port or pass 0 for an ephemeral port.".into()),
+            )
+        })?;
+        let actual_port = listener
+            .local_addr()
+            .map(|a| a.port())
+            .unwrap_or(local_port);
+
+        let id = Uuid::new_v4().to_string();
+        let cancel = CancellationToken::new();
+        let info = PortForwardInfo {
+            id: id.clone(),
+            context_id: context_id.clone(),
+            namespace: namespace.clone(),
+            pod_name: pod_name.clone(),
+            remote_port,
+            local_port: actual_port,
+            bind_address: format!("127.0.0.1:{actual_port}"),
+            active: true,
+            started_at: Utc::now(),
+        };
+
+        let task_cancel = cancel.clone();
+        let diag = Arc::clone(&self.diagnostics);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = task_cancel.cancelled() => break,
+                    accepted = listener.accept() => {
+                        let Ok((mut local_stream, _)) = accepted else { break; };
+                        if let Some(ref client) = client_opt {
+                            let pods: Api<Pod> = Api::namespaced(client.clone(), &namespace);
+                            match pods.portforward(&pod_name, &[remote_port]).await {
+                                Ok(mut pf) => {
+                                    if let Some(mut upstream) = pf.take_stream(remote_port) {
+                                        let conn_cancel = task_cancel.clone();
+                                        tokio::spawn(async move {
+                                            tokio::select! {
+                                                _ = conn_cancel.cancelled() => {}
+                                                _ = tokio::io::copy_bidirectional(&mut local_stream, &mut upstream) => {}
+                                            }
+                                            let _ = pf.join().await;
+                                        });
+                                    }
+                                }
+                                Err(e) => {
+                                    diag.record(
+                                        "WARN",
+                                        "port-forward",
+                                        &format!("Port-forward tunnel to {namespace}/{pod_name}:{remote_port} failed: {}", KubeError::from_kube(e)),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        self.port_forwards.write().await.insert(
+            id,
+            ActivePortForward {
+                info: info.clone(),
+                cancel,
+            },
+        );
+        self.diagnostics.record(
+            "INFO",
+            "port-forward",
+            &format!(
+                "Started loopback port-forward {} -> {}/{}:{}",
+                info.bind_address, info.namespace, info.pod_name, info.remote_port
+            ),
+        );
+        Ok(info)
+    }
+
+    pub async fn stop_port_forward(&self, id: &str) {
+        if let Some(pf) = self.port_forwards.write().await.remove(id) {
+            pf.cancel.cancel();
+        }
+    }
+
+    pub async fn list_port_forwards(&self) -> Vec<PortForwardInfo> {
+        self.port_forwards
+            .read()
+            .await
+            .values()
+            .map(|p| p.info.clone())
+            .collect()
+    }
+
+    async fn stop_port_forwards_for_context(&self, context_id: &ContextId) {
+        let mut guard = self.port_forwards.write().await;
+        let ids: Vec<String> = guard
+            .iter()
+            .filter(|(_, pf)| &pf.info.context_id == context_id)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in ids {
+            if let Some(pf) = guard.remove(&id) {
+                pf.cancel.cancel();
+            }
+        }
+    }
+
+    pub async fn preview_action(&self, req: MutationRequest) -> Result<ActionPreview, ErrorDetail> {
+        let wm = self.get_write_mode(&req.context_id).await;
+        if let Some(demo) = self
+            .demo_clusters
+            .read()
+            .await
+            .get(&req.context_id)
+            .cloned()
+        {
+            if demo.simulated_offline {
+                return Err(ErrorDetail::new(
+                    "CLUSTER_OFFLINE",
+                    "Cannot preview mutations while cluster is offline.",
+                    None,
+                    true,
+                    None,
+                ));
+            }
+            let rbac = demo.rbac_for(req.mutation_kind.k8s_verb(), &req.target.plural);
+            let mut diff_lines = Vec::new();
+            let mut impact_lines = Vec::new();
+            let mut is_noop = false;
+            let summary = match req.mutation_kind {
+                MutationKind::Scale => {
+                    let current = demo
+                        .resources
+                        .iter()
+                        .find(|r| {
+                            r.resource_ref.name == req.target.name
+                                && r.resource_ref.kind == req.target.kind
+                                && r.resource_ref.namespace == req.target.namespace
+                        })
+                        .and_then(|r| r.replicas_desired)
+                        .unwrap_or(1);
+                    let desired = req.desired_replicas.unwrap_or(current).max(0);
+                    is_noop = current == desired;
+                    diff_lines.push(SemanticDiffLine {
+                        kind: if is_noop {
+                            DiffLineKind::Context
+                        } else {
+                            DiffLineKind::Modified
+                        },
+                        path: "spec.replicas".into(),
+                        old_value: Some(current.to_string()),
+                        new_value: Some(desired.to_string()),
+                        display: format!("spec.replicas: {current} -> {desired}"),
+                    });
+                    impact_lines.push(format!("Desired replicas change: {current} -> {desired}."));
+                    format!(
+                        "Scale {} '{}' replicas {} -> {}",
+                        req.target.kind, req.target.name, current, desired
+                    )
+                }
+                MutationKind::Restart => {
+                    diff_lines.push(SemanticDiffLine {
+                        kind: DiffLineKind::Modified,
+                        path: "spec.template.metadata.annotations.restartedAt".into(),
+                        old_value: None,
+                        new_value: Some(Utc::now().to_rfc3339()),
+                        display: "Trigger rolling restart annotation".into(),
+                    });
+                    impact_lines.push("Rolls pods according to workload update strategy.".into());
+                    format!("Rollout restart {} '{}'", req.target.kind, req.target.name)
+                }
+                MutationKind::Delete => {
+                    diff_lines.push(SemanticDiffLine {
+                        kind: DiffLineKind::Removed,
+                        path: format!("{}/{}", req.target.kind, req.target.name),
+                        old_value: Some(req.target.name.clone()),
+                        new_value: None,
+                        display: format!("- {} {}", req.target.kind, req.target.name),
+                    });
+                    impact_lines.push(format!(
+                        "Deletes {} '{}' in {}.",
+                        req.target.kind,
+                        req.target.name,
+                        req.target.namespace.as_deref().unwrap_or("cluster")
+                    ));
+                    format!("Delete {} '{}'", req.target.kind, req.target.name)
+                }
+                MutationKind::PatchConfigMap => {
+                    let ns = req.target.namespace.clone().unwrap_or_default();
+                    let old = demo
+                        .config_maps
+                        .get(&(ns, req.target.name.clone()))
+                        .cloned()
+                        .unwrap_or_default();
+                    let new = req.config_map_data.clone().unwrap_or_default();
+                    diff_lines = isakoso_kube::client::diff_string_maps("data", &old, &new);
+                    is_noop = diff_lines.is_empty();
+                    impact_lines.push("Updates ConfigMap key/value entries.".into());
+                    format!(
+                        "Update ConfigMap '{}' ({} key changes)",
+                        req.target.name,
+                        diff_lines.len()
+                    )
+                }
+                _ => {
+                    impact_lines.push("Validated manifest change in demo sandbox.".into());
+                    format!(
+                        "{:?} on {} '{}'",
+                        req.mutation_kind, req.target.kind, req.target.name
+                    )
+                }
+            };
+
+            let requires_typed_confirmation = req
+                .mutation_kind
+                .requires_typed_confirmation(&req.target.kind, req.desired_replicas);
+            let blocked_reason = if is_noop {
+                Some("No-op change: target already matches requested state.".into())
+            } else if !wm.enabled {
+                Some(
+                    "Read-Only mode is active. Enable Write Mode for this context to execute."
+                        .into(),
+                )
+            } else if let RbacVerdict::Denied { ref reason } = rbac {
+                Some(format!("RBAC denied by API server: {reason}"))
+            } else {
+                None
+            };
+            return Ok(ActionPreview {
+                preview_id: Uuid::new_v4().to_string(),
+                context_id: req.context_id,
+                target: req.target,
+                mutation_kind: req.mutation_kind,
+                summary,
+                impact_lines,
+                diff_lines,
+                dry_run_passed: true,
+                dry_run_message: "Demo sandbox dry-run validation passed.".into(),
+                rbac_verdict: rbac,
+                write_mode_active: wm.enabled,
+                is_noop,
+                requires_typed_confirmation,
+                can_execute: blocked_reason.is_none(),
+                blocked_reason,
+            });
+        }
+
+        let (resolved_target, namespaced) = self.resolve_target_ref(&req.target).await;
+        let mut resolved_req = req;
+        resolved_req.target = resolved_target;
+        if !namespaced {
+            resolved_req.target.namespace = None;
+        }
+        let client = self
+            .get_or_build_client(&resolved_req.context_id)
+            .await
+            .map_err(|e| e.to_error_detail())?;
+        preview_mutation(&client, &resolved_req, wm.enabled, namespaced)
+            .await
+            .map_err(|e| e.to_error_detail())
+    }
+
+    pub async fn execute_action(
+        &self,
+        req: MutationRequest,
+        confirmation_text: Option<String>,
+    ) -> ActionExecutionResult {
+        let activity_id = Uuid::new_v4().to_string();
+        let correlation_id = Uuid::new_v4().to_string();
+        let wm = self.get_write_mode(&req.context_id).await;
+
+        // Hard backend Write Mode guard
+        if !wm.enabled {
+            let err = ErrorDetail::new(
+                "READ_ONLY_GUARD",
+                "Blocked: context is in Read-Only mode. Enable Write Mode before executing changes.",
+                None,
+                false,
+                None,
+            );
+            self.record_activity(
+                &req,
+                &activity_id,
+                &correlation_id,
+                "blocked",
+                Some(&err.message),
+            );
+            return ActionExecutionResult {
+                activity_id,
+                correlation_id,
+                succeeded: false,
+                message: err.message.clone(),
+                error: Some(err),
+                updated_resource_version: None,
+            };
+        }
+
+        if req
+            .mutation_kind
+            .requires_typed_confirmation(&req.target.kind, req.desired_replicas)
+            && confirmation_text.as_deref() != Some(req.target.name.as_str())
+        {
+            let err = ErrorDetail::new(
+                "CONFIRMATION_REQUIRED",
+                format!(
+                    "Destructive action requires typing the exact resource name '{}'.",
+                    req.target.name
+                ),
+                None,
+                false,
+                None,
+            );
+            self.record_activity(
+                &req,
+                &activity_id,
+                &correlation_id,
+                "blocked",
+                Some(&err.message),
+            );
+            return ActionExecutionResult {
+                activity_id,
+                correlation_id,
+                succeeded: false,
+                message: err.message.clone(),
+                error: Some(err),
+                updated_resource_version: None,
+            };
+        }
+
+        // Demo execution
+        if self
+            .demo_clusters
+            .read()
+            .await
+            .contains_key(&req.context_id)
+        {
+            let mut demos = self.demo_clusters.write().await;
+            let demo = demos.get_mut(&req.context_id).unwrap();
+            if demo.simulated_offline {
+                let err = ErrorDetail::new(
+                    "CLUSTER_OFFLINE",
+                    "Cluster unreachable (simulated).",
+                    None,
+                    true,
+                    None,
+                );
+                self.record_activity(
+                    &req,
+                    &activity_id,
+                    &correlation_id,
+                    "failed",
+                    Some(&err.message),
+                );
+                return ActionExecutionResult {
+                    activity_id,
+                    correlation_id,
+                    succeeded: false,
+                    message: err.message.clone(),
+                    error: Some(err),
+                    updated_resource_version: None,
+                };
+            }
+            if let RbacVerdict::Denied { reason } =
+                demo.rbac_for(req.mutation_kind.k8s_verb(), &req.target.plural)
+            {
+                let err = ErrorDetail::new("FORBIDDEN", reason, Some(403), false, None);
+                self.record_activity(
+                    &req,
+                    &activity_id,
+                    &correlation_id,
+                    "denied",
+                    Some(&err.message),
+                );
+                return ActionExecutionResult {
+                    activity_id,
+                    correlation_id,
+                    succeeded: false,
+                    message: err.message.clone(),
+                    error: Some(err),
+                    updated_resource_version: None,
+                };
+            }
+            match req.mutation_kind {
+                MutationKind::Scale => {
+                    let desired = req.desired_replicas.unwrap_or(1).max(0);
+                    if let Some(r) = demo.resources.iter_mut().find(|r| {
+                        r.resource_ref.name == req.target.name
+                            && r.resource_ref.kind == req.target.kind
+                            && r.resource_ref.namespace == req.target.namespace
+                    }) {
+                        if r.replicas_desired == Some(desired) {
+                            let err = ErrorDetail::new(
+                                "NOOP_BLOCKED",
+                                "No-op scale change rejected.",
+                                None,
+                                false,
+                                None,
+                            );
+                            return ActionExecutionResult {
+                                activity_id,
+                                correlation_id,
+                                succeeded: false,
+                                message: err.message.clone(),
+                                error: Some(err),
+                                updated_resource_version: None,
+                            };
+                        }
+                        r.replicas_desired = Some(desired);
+                        r.replicas_ready = Some(desired);
+                        r.summary_fields
+                            .insert("Replicas".into(), format!("{desired}/{desired}"));
+                        r.status_label = if desired == 0 {
+                            "Scaled to 0".into()
+                        } else {
+                            "Healthy".into()
+                        };
+                    }
+                }
+                MutationKind::Delete => {
+                    demo.resources.retain(|r| {
+                        !(r.resource_ref.name == req.target.name
+                            && r.resource_ref.kind == req.target.kind
+                            && r.resource_ref.namespace == req.target.namespace)
+                    });
+                }
+                MutationKind::PatchConfigMap => {
+                    let ns = req.target.namespace.clone().unwrap_or_default();
+                    let new_data = req.config_map_data.clone().unwrap_or_default();
+                    demo.config_maps
+                        .insert((ns, req.target.name.clone()), new_data);
+                }
+                _ => {}
+            }
+            drop(demos);
+            let msg = format_mutation_summary(&req);
+            self.record_activity(&req, &activity_id, &correlation_id, "succeeded", None);
+            return ActionExecutionResult {
+                activity_id,
+                correlation_id,
+                succeeded: true,
+                message: msg,
+                error: None,
+                updated_resource_version: Some("1002".into()),
+            };
+        }
+
+        // Live Kubernetes API execution
+        let client = match self.get_or_build_client(&req.context_id).await {
+            Ok(c) => c,
+            Err(e) => {
+                let err = e.to_error_detail();
+                self.record_activity(
+                    &req,
+                    &activity_id,
+                    &correlation_id,
+                    "failed",
+                    Some(&err.message),
+                );
+                return ActionExecutionResult {
+                    activity_id,
+                    correlation_id,
+                    succeeded: false,
+                    message: err.message.clone(),
+                    error: Some(err),
+                    updated_resource_version: None,
+                };
+            }
+        };
+
+        let (resolved_target, namespaced) = self.resolve_target_ref(&req.target).await;
+        let mut resolved_req = req;
+        resolved_req.target = resolved_target;
+        if !namespaced {
+            resolved_req.target.namespace = None;
+        }
+        match execute_mutation(&client, &resolved_req, namespaced).await {
+            Ok(mut res) => {
+                res.activity_id = activity_id.clone();
+                res.correlation_id = correlation_id.clone();
+                // Invalidate cached lists for this context so Command Palette & cache stay truthful
+                if let Some(rt) = self.contexts.write().await.get_mut(&resolved_req.context_id) {
+                    let prefix = format!(
+                        "{}|{}|",
+                        resolved_req.target.api_version, resolved_req.target.plural
+                    );
+                    rt.cached_resources.retain(|k, _| !k.starts_with(&prefix));
+                }
+                self.record_activity(&resolved_req, &activity_id, &correlation_id, "succeeded", None);
+                res
+            }
+            Err(e) => {
+                let err = e.to_error_detail();
+                self.record_activity(
+                    &resolved_req,
+                    &activity_id,
+                    &correlation_id,
+                    "failed",
+                    Some(&err.message),
+                );
+                ActionExecutionResult {
+                    activity_id,
+                    correlation_id,
+                    succeeded: false,
+                    message: err.message.clone(),
+                    error: Some(err),
+                    updated_resource_version: None,
+                }
+            }
+        }
+    }
+
+    fn record_activity(
+        &self,
+        req: &MutationRequest,
+        activity_id: &str,
+        correlation_id: &str,
+        outcome: &str,
+        error_msg: Option<&str>,
+    ) {
+        let entry = ActivityEntry {
+            id: activity_id.to_string(),
+            timestamp: Utc::now(),
+            context_id: req.context_id.as_str().to_string(),
+            namespace: req.target.namespace.clone(),
+            kind: req.target.kind.clone(),
+            name: req.target.name.clone(),
+            action: format_mutation_action_name(req.mutation_kind).to_string(),
+            summary: format_mutation_summary(req),
+            outcome: outcome.to_string(),
+            error_message: error_msg.map(String::from),
+            correlation_id: correlation_id.to_string(),
+        };
+        let _ = self.storage.record_activity(&entry);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_exec_activity(
+        &self,
+        context_id: &ContextId,
+        namespace: &str,
+        pod_name: &str,
+        container: &str,
+        command_redacted: &str,
+        activity_id: &str,
+        correlation_id: &str,
+        outcome: &str,
+        error_msg: Option<&str>,
+    ) {
+        let entry = ActivityEntry {
+            id: activity_id.to_string(),
+            timestamp: Utc::now(),
+            context_id: context_id.as_str().to_string(),
+            namespace: Some(namespace.to_string()),
+            kind: "Pod".to_string(),
+            name: pod_name.to_string(),
+            action: "Exec".to_string(),
+            summary: format!(
+                "Exec in Pod '{pod_name}' (container '{container}'): {command_redacted}"
+            ),
+            outcome: outcome.to_string(),
+            error_message: error_msg.map(String::from),
+            correlation_id: correlation_id.to_string(),
+        };
+        let _ = self.storage.record_activity(&entry);
+    }
+
+    pub async fn build_home_overview(
+        &self,
+        context_id: &ContextId,
+        generation: Generation,
+        scope: &NamespaceScope,
+    ) -> HomeOverview {
+        let (nodes_res, pods_res, deps_res, events_res) = tokio::join!(
+            self.list_resources(
+                context_id,
+                generation,
+                "nodes",
+                Some("v1"),
+                &NamespaceScope::ClusterScoped,
+            ),
+            self.list_resources(context_id, generation, "pods", Some("v1"), scope),
+            self.list_resources(
+                context_id,
+                generation,
+                "deployments",
+                Some("apps/v1"),
+                scope,
+            ),
+            self.list_events_scoped(context_id, generation, scope),
+        );
+
+        let (ctx_name, is_demo, k8s_ver, conn_state, last_contact, ctx_err) = self
+            .contexts
+            .read()
+            .await
+            .get(context_id)
+            .map(|r| {
+                (
+                    r.info.name.clone(),
+                    r.info.is_demo,
+                    r.info.kubernetes_version.clone(),
+                    r.info.connection_state,
+                    r.info.last_contact_at,
+                    r.info.last_error.clone(),
+                )
+            })
+            .unwrap_or((
+                context_id.as_str().to_string(),
+                false,
+                None,
+                RequestState::Idle,
+                None,
+                None,
+            ));
+
+        let (nodes_total, nodes_ready) = if nodes_res.state.allows_numeric_count() {
+            let list = nodes_res.data.as_deref().unwrap_or(&[]);
+            (
+                Some(list.len()),
+                Some(
+                    list.iter()
+                        .filter(|n| n.status_label.starts_with("Ready"))
+                        .count(),
+                ),
+            )
+        } else {
+            (None, None)
+        };
+
+        let (pods_total, pods_running, pods_succeeded, pods_failing, pods_pending) = if pods_res
+            .state
+            .allows_numeric_count()
+        {
+            let list = pods_res.data.as_deref().unwrap_or(&[]);
+            (
+                Some(list.len()),
+                Some(
+                    list.iter()
+                        .filter(|p| p.status_label == "Running")
+                        .count(),
+                ),
+                Some(
+                    list.iter()
+                        .filter(|p| p.status_label == "Succeeded")
+                        .count(),
+                ),
+                Some(
+                    list.iter()
+                        .filter(|p| {
+                            p.health == isakoso_domain::HealthStatus::Danger
+                                || p.status_label == "Failed"
+                        })
+                        .count(),
+                ),
+                Some(list.iter().filter(|p| p.status_label == "Pending").count()),
+            )
+        } else {
+            (None, None, None, None, None)
+        };
+
+        let (workloads_total, workloads_degraded) = if deps_res.state.allows_numeric_count() {
+            let list = deps_res.data.as_deref().unwrap_or(&[]);
+            (
+                Some(list.len()),
+                Some(
+                    list.iter()
+                        .filter(|d| {
+                            d.health != isakoso_domain::HealthStatus::Healthy
+                                && d.replicas_desired.unwrap_or(0) > 0
+                        })
+                        .count(),
+                ),
+            )
+        } else {
+            (None, None)
+        };
+
+        let all_events = events_res.data.unwrap_or_default();
+        let all_warning_events: Vec<EventSummary> = all_events
+            .into_iter()
+            .filter(|e| e.event_type == "Warning")
+            .collect();
+
+        let (incident_count, hygiene_count, top_incidents) = if pods_res.state.allows_numeric_count()
+        {
+            let mut combined = Vec::new();
+            if let Some(n) = nodes_res.data {
+                combined.extend(n);
+            }
+            if let Some(p) = pods_res.data {
+                combined.extend(p);
+            }
+            if let Some(d) = deps_res.data {
+                combined.extend(d);
+            }
+            let findings = analyze_incidents(&combined, &all_warning_events);
+            let active: Vec<IncidentFinding> = findings
+                .iter()
+                .filter(|f| f.category == FindingCategory::Incident)
+                .cloned()
+                .collect();
+            let inc = active.len();
+            let hyg = findings
+                .iter()
+                .filter(|f| f.category == FindingCategory::Hygiene)
+                .count();
+            (Some(inc), Some(hyg), active.into_iter().take(6).collect())
+        } else {
+            (None, None, Vec::new())
+        };
+
+        let warning_events: Vec<EventSummary> = all_warning_events.into_iter().take(8).collect();
+
+        let recent_activity = self
+            .storage
+            .list_activity(Some(context_id.as_str()), 8)
+            .unwrap_or_default();
+
+        let overview_state = if pods_res.state == RequestState::Offline
+            || nodes_res.state == RequestState::Offline
+            || deps_res.state == RequestState::Offline
+        {
+            RequestState::Offline
+        } else if pods_res.state == RequestState::Stale
+            || nodes_res.state == RequestState::Stale
+            || deps_res.state == RequestState::Stale
+        {
+            RequestState::Stale
+        } else if pods_res.state.is_failure() {
+            pods_res.state
+        } else if deps_res.state.is_failure() && !nodes_res.state.allows_numeric_count() {
+            deps_res.state
+        } else if pods_res.state == RequestState::Live
+            || nodes_res.state == RequestState::Live
+            || deps_res.state == RequestState::Live
+        {
+            RequestState::Live
+        } else {
+            conn_state
+        };
+
+        let overview_error = pods_res
+            .error
+            .or(nodes_res.error)
+            .or(deps_res.error)
+            .or(ctx_err);
+
+        let verified_at = pods_res
+            .last_success_at
+            .or(nodes_res.last_success_at)
+            .or(deps_res.last_success_at)
+            .or(last_contact);
+
+        HomeOverview {
+            context_id: context_id.clone(),
+            context_name: ctx_name,
+            generation,
+            is_demo,
+            kubernetes_version: k8s_ver,
+            connection_state: overview_state,
+            last_contact_at: verified_at,
+            error: if overview_state == RequestState::Live {
+                None
+            } else {
+                overview_error
+            },
+            nodes_state: nodes_res.state,
+            nodes_total,
+            nodes_ready,
+            pods_state: pods_res.state,
+            pods_total,
+            pods_running,
+            pods_succeeded,
+            pods_failing,
+            pods_pending,
+            workloads_state: deps_res.state,
+            workloads_total,
+            workloads_degraded,
+            warning_events,
+            recent_activity,
+            top_incidents,
+            incident_count,
+            hygiene_count,
+        }
+    }
+
+    pub async fn get_dependency_graph(
+        &self,
+        context_id: &ContextId,
+        generation: Generation,
+        scope: &NamespaceScope,
+    ) -> ScopedResponse<DependencyGraph> {
+        let start = Instant::now();
+        let (
+            r_nodes,
+            r_deps,
+            r_sts,
+            r_ds,
+            r_rs,
+            r_jobs,
+            r_cronjobs,
+            r_pods,
+            r_svcs,
+            r_ings,
+            r_cms,
+            r_pvcs,
+            r_sas,
+        ) = tokio::join!(
+            self.list_resources(
+                context_id,
+                generation,
+                "nodes",
+                Some("v1"),
+                &NamespaceScope::ClusterScoped,
+            ),
+            self.list_resources(context_id, generation, "deployments", Some("apps/v1"), scope),
+            self.list_resources(context_id, generation, "statefulsets", Some("apps/v1"), scope),
+            self.list_resources(context_id, generation, "daemonsets", Some("apps/v1"), scope),
+            self.list_resources(context_id, generation, "replicasets", Some("apps/v1"), scope),
+            self.list_resources(context_id, generation, "jobs", Some("batch/v1"), scope),
+            self.list_resources(context_id, generation, "cronjobs", Some("batch/v1"), scope),
+            self.list_resources(context_id, generation, "pods", Some("v1"), scope),
+            self.list_resources(context_id, generation, "services", Some("v1"), scope),
+            self.list_resources(
+                context_id,
+                generation,
+                "ingresses",
+                Some("networking.k8s.io/v1"),
+                scope,
+            ),
+            self.list_resources(context_id, generation, "configmaps", Some("v1"), scope),
+            self.list_resources(
+                context_id,
+                generation,
+                "persistentvolumeclaims",
+                Some("v1"),
+                scope,
+            ),
+            self.list_resources(context_id, generation, "serviceaccounts", Some("v1"), scope),
+        );
+
+        let mut all = Vec::new();
+        let mut any_live = false;
+        let mut first_failure: Option<(RequestState, ErrorDetail, Option<chrono::DateTime<Utc>>)> =
+            None;
+
+        for res in [
+            r_nodes, r_deps, r_sts, r_ds, r_rs, r_jobs, r_cronjobs, r_pods, r_svcs, r_ings,
+            r_cms, r_pvcs, r_sas,
+        ] {
+            if res.state == RequestState::Live {
+                any_live = true;
+            } else if (res.state.is_failure() || res.state == RequestState::Stale)
+                && first_failure.is_none()
+            {
+                first_failure = Some((
+                    res.state,
+                    res.error.unwrap_or_else(|| {
+                        ErrorDetail::new(
+                            "GRAPH_LOAD_ERROR",
+                            "Failed to load dependency data",
+                            None,
+                            true,
+                            None,
+                        )
+                    }),
+                    res.last_success_at,
+                ));
+            }
+            if let Some(items) = res.data {
+                all.extend(items);
+            }
+        }
+
+        if !any_live && let Some((st, err, last_ok)) = first_failure {
+            return ScopedResponse::failure(
+                context_id.clone(),
+                generation,
+                scope.clone(),
+                st,
+                err,
+                None,
+                last_ok,
+                start.elapsed().as_millis() as u64,
+            );
+        }
+
+        let graph = build_dependency_graph(context_id.clone(), scope.clone(), &all);
+        ScopedResponse::live(
+            context_id.clone(),
+            generation,
+            scope.clone(),
+            graph,
+            start.elapsed().as_millis() as u64,
+        )
+    }
+
+    pub async fn get_incidents(
+        &self,
+        context_id: &ContextId,
+        generation: Generation,
+        scope: &NamespaceScope,
+    ) -> ScopedResponse<Vec<IncidentFinding>> {
+        let start = Instant::now();
+        let (nodes, pods, deps, events) = tokio::join!(
+            self.list_resources(
+                context_id,
+                generation,
+                "nodes",
+                Some("v1"),
+                &NamespaceScope::ClusterScoped,
+            ),
+            self.list_resources(context_id, generation, "pods", Some("v1"), scope),
+            self.list_resources(
+                context_id,
+                generation,
+                "deployments",
+                Some("apps/v1"),
+                scope,
+            ),
+            self.list_events_scoped(context_id, generation, scope),
+        );
+
+        for (st, err, last_ok) in [
+            (pods.state, pods.error.clone(), pods.last_success_at),
+            (nodes.state, nodes.error.clone(), nodes.last_success_at),
+            (deps.state, deps.error.clone(), deps.last_success_at),
+            (events.state, events.error.clone(), events.last_success_at),
+        ] {
+            if st.is_failure() || st == RequestState::Stale {
+                return ScopedResponse::failure(
+                    context_id.clone(),
+                    generation,
+                    scope.clone(),
+                    st,
+                    err.unwrap_or_else(|| {
+                        ErrorDetail::new(
+                            "INCIDENTS_ERROR",
+                            "Unable to analyze cluster state",
+                            None,
+                            true,
+                            None,
+                        )
+                    }),
+                    None,
+                    last_ok,
+                    start.elapsed().as_millis() as u64,
+                );
+            }
+        }
+
+        let mut all = Vec::new();
+        if let Some(n) = nodes.data {
+            all.extend(n);
+        }
+        if let Some(p) = pods.data {
+            all.extend(p);
+        }
+        if let Some(d) = deps.data {
+            all.extend(d);
+        }
+        let findings = analyze_incidents(&all, &events.data.unwrap_or_default());
+        ScopedResponse::live(
+            context_id.clone(),
+            generation,
+            scope.clone(),
+            findings,
+            start.elapsed().as_millis() as u64,
+        )
+    }
+
+    pub async fn search_command_palette(
+        &self,
+        context_id: Option<&ContextId>,
+        scope: &NamespaceScope,
+        query: &str,
+        limit: usize,
+    ) -> Vec<SearchResultItem> {
+        let contexts: Vec<(ContextId, String)> = self
+            .contexts
+            .read()
+            .await
+            .values()
+            .map(|r| (r.info.id.clone(), r.info.name.clone()))
+            .collect();
+
+        let (resources, namespaces, write_mode) = if let Some(cid) = context_id {
+            if let Some(demo) = self.demo_clusters.read().await.get(cid).cloned() {
+                let wm = self.get_write_mode(cid).await.enabled;
+                (demo.resources, demo.namespaces, wm)
+            } else {
+                let map = self.contexts.read().await;
+                if let Some(rt) = map.get(cid) {
+                    let mut all = Vec::new();
+                    let mut seen_uids = std::collections::HashSet::new();
+                    for v in rt.cached_resources.values() {
+                        for item in v {
+                            if seen_uids.insert(item.resource_ref.uid.clone()) {
+                                all.push(item.clone());
+                            }
+                        }
+                    }
+                    (all, rt.namespaces.clone(), rt.write_mode.enabled)
+                } else {
+                    (Vec::new(), Vec::new(), false)
+                }
+            }
+        } else {
+            (Vec::new(), Vec::new(), false)
+        };
+
+        search::search_palette(
+            query,
+            context_id,
+            scope,
+            write_mode,
+            &resources,
+            &namespaces,
+            &contexts,
+            limit.clamp(5, 60),
+        )
+    }
+
+    pub fn list_activity(&self, context_id: Option<&str>, limit: usize) -> Vec<ActivityEntry> {
+        self.storage
+            .list_activity(context_id, limit)
+            .unwrap_or_default()
+    }
+
+    pub fn list_projects(&self) -> Vec<ProjectDefinition> {
+        self.storage.list_projects().unwrap_or_default()
+    }
+
+    pub fn save_project(&self, project: ProjectDefinition) -> Result<ProjectDefinition, String> {
+        self.storage
+            .upsert_project(&project)
+            .map_err(|e| e.to_string())?;
+        Ok(project)
+    }
+
+    pub fn delete_project(&self, id: &str) -> Result<(), String> {
+        self.storage.delete_project(id).map_err(|e| e.to_string())
+    }
+
+    pub fn load_preferences(&self) -> UserPreferences {
+        let mut prefs = self.storage.load_preferences().unwrap_or_default();
+        prefs.zoom_percent = ((prefs.zoom_percent.clamp(80, 200) + 5) / 10) * 10;
+        prefs
+    }
+
+    pub fn save_preferences(&self, mut prefs: UserPreferences) -> Result<UserPreferences, String> {
+        prefs.zoom_percent = ((prefs.zoom_percent.clamp(80, 200) + 5) / 10) * 10;
+        self.storage
+            .save_preferences(&prefs)
+            .map_err(|e| e.to_string())?;
+        Ok(prefs)
+    }
+
+    pub async fn diagnostics_report(&self) -> DiagnosticsReport {
+        let sources = self.kubeconfig_sources.read().await.clone();
+        let active = self.contexts.read().await.len();
+        self.diagnostics
+            .build_report(&self.app_version, sources, active)
+    }
+
+    pub async fn export_diagnostics_bundle(
+        &self,
+        target_dir: Option<&Path>,
+    ) -> Result<String, String> {
+        let report = self.diagnostics_report().await;
+        let out_dir = target_dir
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| self.diagnostics.paths().cache_dir.clone());
+        let file = out_dir.join(format!(
+            "isakoso-diagnostics-{}.zip",
+            Utc::now().format("%Y%m%d-%H%M%S")
+        ));
+        let path = self
+            .diagnostics
+            .export_zip(&file, &report)
+            .map_err(|e| e.to_string())?;
+        Ok(path.display().to_string())
+    }
+
+    async fn resolve_target_ref(&self, target: &ResourceRef) -> (ResourceRef, bool) {
+        let mut resolved = target.clone();
+        let mut namespaced = target.namespace.is_some();
+
+        let map = self.contexts.read().await;
+        let descs = map
+            .get(&target.context_id)
+            .map(|r| r.descriptors.as_slice())
+            .unwrap_or(&[]);
+        let fallback = standard_descriptors();
+        let slice = if descs.is_empty() {
+            fallback.as_slice()
+        } else {
+            descs
+        };
+
+        // 1. Exact match on (api_version, plural) when target has a real kind
+        let exact = slice.iter().find(|d| {
+            !target.api_version.is_empty()
+                && !target.plural.is_empty()
+                && target.kind != "Unknown"
+                && d.api_version == target.api_version
+                && d.plural == target.plural
+        });
+
+        // 2. Otherwise match authoritatively by kind, then by plural
+        let matched = exact
+            .or_else(|| {
+                slice.iter().find(|d| {
+                    !target.kind.is_empty() && target.kind != "Unknown" && d.kind == target.kind
+                })
+            })
+            .or_else(|| {
+                slice
+                    .iter()
+                    .find(|d| !target.plural.is_empty() && d.plural == target.plural)
+            });
+
+        if let Some(desc) = matched {
+            resolved.api_version = desc.api_version.clone();
+            resolved.kind = desc.kind.clone();
+            resolved.plural = desc.plural.clone();
+            namespaced = desc.namespaced;
+        }
+        (resolved, namespaced)
+    }
+
+    pub async fn shutdown(&self) {
+        for (_, s) in self.log_streams.write().await.drain() {
+            s.cancel.cancel();
+        }
+        for (_, pf) in self.port_forwards.write().await.drain() {
+            pf.cancel.cancel();
+        }
+    }
+}
+
+fn format_mutation_action_name(kind: MutationKind) -> &'static str {
+    match kind {
+        MutationKind::Scale => "Scale",
+        MutationKind::Restart => "Restart",
+        MutationKind::Delete => "Delete",
+        MutationKind::ApplyYaml => "Apply YAML",
+        MutationKind::CreateYaml => "Create YAML",
+        MutationKind::PatchConfigMap => "Update ConfigMap",
+        MutationKind::RolloutUndo => "Rollout Undo",
+        MutationKind::SuspendCronJob => "Suspend CronJob",
+        MutationKind::ResumeCronJob => "Resume CronJob",
+    }
+}
+
+fn format_mutation_summary(req: &MutationRequest) -> String {
+    match req.mutation_kind {
+        MutationKind::Scale => format!(
+            "Scale {} '{}' to {} replicas",
+            req.target.kind,
+            req.target.name,
+            req.desired_replicas.unwrap_or(1).max(0)
+        ),
+        MutationKind::Restart => format!("Rollout restart {} '{}'", req.target.kind, req.target.name),
+        MutationKind::Delete => format!("Delete {} '{}'", req.target.kind, req.target.name),
+        MutationKind::PatchConfigMap => {
+            let count = req.config_map_data.as_ref().map(|m| m.len()).unwrap_or(0);
+            format!("Update ConfigMap '{}' ({count} keys)", req.target.name)
+        }
+        MutationKind::ApplyYaml => {
+            format!("Apply YAML to {} '{}'", req.target.kind, req.target.name)
+        }
+        MutationKind::CreateYaml => {
+            format!("Create {} '{}' from YAML", req.target.kind, req.target.name)
+        }
+        MutationKind::SuspendCronJob => format!("Suspend CronJob '{}'", req.target.name),
+        MutationKind::ResumeCronJob => format!("Resume CronJob '{}'", req.target.name),
+        MutationKind::RolloutUndo => {
+            format!("Rollout undo {} '{}'", req.target.kind, req.target.name)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn multi_context_isolation_and_write_mode_reset_on_switch() {
+        let engine = IsakosoEngine::new_for_test();
+        engine.enable_demo_mode().await;
+
+        let ctx_a = ContextId::new(DEMO_CTX_PRIMARY);
+        let ctx_b = ContextId::new(DEMO_CTX_RESTRICTED);
+
+        let (gen1, _, wm1) = engine.select_context(ctx_a.clone()).await;
+        assert!(!wm1.enabled);
+
+        let wm_on = engine
+            .set_write_mode(ctx_a.clone(), true, Some("test".into()))
+            .await;
+        assert!(wm_on.enabled);
+
+        let pods_a = engine
+            .list_resources(
+                &ctx_a,
+                gen1,
+                "pods",
+                Some("v1"),
+                &NamespaceScope::Single {
+                    namespace: "default".into(),
+                },
+            )
+            .await;
+        assert_eq!(pods_a.state, RequestState::Live);
+        let pod_a = &pods_a.data.unwrap()[0];
+        assert_eq!(
+            pod_a.labels.get("cluster-tag").map(String::as_str),
+            Some("primary")
+        );
+
+        // Switch to context B -> generation bumps and ctx_a Write Mode resets to Read-Only!
+        let (gen2, _, wm2) = engine.select_context(ctx_b.clone()).await;
+        assert!(gen2 > gen1);
+        assert!(!wm2.enabled);
+        assert!(!engine.get_write_mode(&ctx_a).await.enabled);
+
+        let pods_b = engine
+            .list_resources(
+                &ctx_b,
+                gen2,
+                "pods",
+                Some("v1"),
+                &NamespaceScope::Single {
+                    namespace: "default".into(),
+                },
+            )
+            .await;
+        assert_eq!(pods_b.state, RequestState::Live);
+        let pod_b = &pods_b.data.unwrap()[0];
+        assert_eq!(
+            pod_b.labels.get("cluster-tag").map(String::as_str),
+            Some("restricted")
+        );
+        assert_eq!(pod_b.resource_ref.context_id, ctx_b);
+    }
+
+    #[tokio::test]
+    async fn offline_never_shows_zero_as_healthy_empty() {
+        let engine = IsakosoEngine::new_for_test();
+        engine.enable_demo_mode().await;
+        let ctx_a = ContextId::new(DEMO_CTX_PRIMARY);
+        let (cur_gen, _, _) = engine.select_context(ctx_a.clone()).await;
+        engine.set_demo_offline(&ctx_a, true).await.unwrap();
+
+        let sync = engine.sync_context(&ctx_a).await;
+        assert_eq!(sync.state, RequestState::Offline);
+        assert!(sync.error.is_some());
+
+        let overview = engine
+            .build_home_overview(&ctx_a, cur_gen, &NamespaceScope::AllNamespaces)
+            .await;
+        assert_eq!(overview.pods_state, RequestState::Offline);
+        assert_eq!(overview.pods_total, None);
+        assert_eq!(overview.nodes_total, None);
+    }
+
+    #[tokio::test]
+    async fn rbac_forbidden_differs_from_read_only_and_helm_never_returns_false_zero() {
+        let engine = IsakosoEngine::new_for_test();
+        engine.enable_demo_mode().await;
+        let ctx_restricted = ContextId::new(DEMO_CTX_RESTRICTED);
+        let (cur_gen, _, _) = engine.select_context(ctx_restricted.clone()).await;
+
+        let helm = engine
+            .list_helm_scoped(&ctx_restricted, cur_gen, &NamespaceScope::AllNamespaces)
+            .await;
+        assert_eq!(helm.state, RequestState::Unauthorized);
+        assert!(helm.data.is_none());
+
+        let pods = engine
+            .list_resources(
+                &ctx_restricted,
+                cur_gen,
+                "deployments",
+                Some("apps/v1"),
+                &NamespaceScope::Single {
+                    namespace: "payments".into(),
+                },
+            )
+            .await;
+        let dep = pods
+            .data
+            .unwrap()
+            .into_iter()
+            .find(|d| d.resource_ref.name == "checkout-api")
+            .unwrap();
+
+        // 1. Read-only mode -> blocked by Read-Only guardrail
+        let preview_ro = engine
+            .preview_action(MutationRequest {
+                context_id: ctx_restricted.clone(),
+                target: dep.resource_ref.clone(),
+                mutation_kind: MutationKind::Scale,
+                desired_replicas: Some(4),
+                yaml_content: None,
+                config_map_data: None,
+                target_revision: None,
+            })
+            .await
+            .unwrap();
+        assert!(!preview_ro.can_execute);
+        assert!(preview_ro.blocked_reason.unwrap().contains("Read-Only"));
+
+        // 2. Write mode ON + restricted RBAC -> blocked by RBAC 403
+        engine
+            .set_write_mode(ctx_restricted.clone(), true, None)
+            .await;
+        let preview_rbac = engine
+            .preview_action(MutationRequest {
+                context_id: ctx_restricted.clone(),
+                target: dep.resource_ref.clone(),
+                mutation_kind: MutationKind::Scale,
+                desired_replicas: Some(4),
+                yaml_content: None,
+                config_map_data: None,
+                target_revision: None,
+            })
+            .await
+            .unwrap();
+        assert!(!preview_rbac.can_execute);
+        assert!(preview_rbac.blocked_reason.unwrap().contains("RBAC denied"));
+    }
+
+    #[tokio::test]
+    async fn guarded_scale_preview_noop_execute_and_activity_audit() {
+        let engine = IsakosoEngine::new_for_test();
+        engine.enable_demo_mode().await;
+        let ctx_a = ContextId::new(DEMO_CTX_PRIMARY);
+        let (cur_gen, _, _) = engine.select_context(ctx_a.clone()).await;
+
+        let deps = engine
+            .list_resources(
+                &ctx_a,
+                cur_gen,
+                "deployments",
+                Some("apps/v1"),
+                &NamespaceScope::Single {
+                    namespace: "payments".into(),
+                },
+            )
+            .await
+            .data
+            .unwrap();
+        let dep = deps
+            .into_iter()
+            .find(|d| d.resource_ref.name == "checkout-api")
+            .unwrap();
+        assert_eq!(dep.replicas_desired, Some(2));
+
+        engine.set_write_mode(ctx_a.clone(), true, None).await;
+
+        // No-op 2 -> 2 is blocked
+        let noop = engine
+            .preview_action(MutationRequest {
+                context_id: ctx_a.clone(),
+                target: dep.resource_ref.clone(),
+                mutation_kind: MutationKind::Scale,
+                desired_replicas: Some(2),
+                yaml_content: None,
+                config_map_data: None,
+                target_revision: None,
+            })
+            .await
+            .unwrap();
+        assert!(noop.is_noop);
+        assert!(!noop.can_execute);
+
+        // Real scale 2 -> 4 succeeds and writes Session Activity
+        let req = MutationRequest {
+            context_id: ctx_a.clone(),
+            target: dep.resource_ref.clone(),
+            mutation_kind: MutationKind::Scale,
+            desired_replicas: Some(4),
+            yaml_content: None,
+            config_map_data: None,
+            target_revision: None,
+        };
+        let preview = engine.preview_action(req.clone()).await.unwrap();
+        assert!(preview.can_execute);
+        let exec = engine.execute_action(req, None).await;
+        assert!(exec.succeeded);
+
+        let activity = engine.list_activity(Some(ctx_a.as_str()), 10);
+        assert_eq!(activity.len(), 1);
+        assert_eq!(activity[0].outcome, "succeeded");
+        assert_eq!(activity[0].name, "checkout-api");
+        assert_eq!(activity[0].summary, "Scale Deployment 'checkout-api' to 4 replicas");
+        assert!(!activity[0].summary.contains("Some("));
+        assert_eq!(activity[0].correlation_id, exec.correlation_id);
+    }
+
+    #[tokio::test]
+    async fn read_only_blocks_pod_exec_until_write_mode_enabled() {
+        let engine = IsakosoEngine::new_for_test();
+        engine.enable_demo_mode().await;
+        let ctx_a = ContextId::new(DEMO_CTX_PRIMARY);
+        let _ = engine.select_context(ctx_a.clone()).await;
+
+        // Read-Only default MUST reject exec
+        let blocked = engine
+            .exec_pod_command(
+                &ctx_a,
+                "payments",
+                "checkout-api-6f9c8d-a1b2",
+                Some("api".into()),
+                vec!["id".into()],
+            )
+            .await;
+        assert!(blocked.is_err());
+        let err = blocked.unwrap_err();
+        assert_eq!(err.code, "READ_ONLY_GUARD");
+
+        // Enabling Write Mode permits exec and logs activity
+        engine.set_write_mode(ctx_a.clone(), true, None).await;
+        let ok = engine
+            .exec_pod_command(
+                &ctx_a,
+                "payments",
+                "checkout-api-6f9c8d-a1b2",
+                Some("api".into()),
+                vec!["id".into()],
+            )
+            .await;
+        assert!(ok.is_ok());
+        assert!(ok.unwrap().contains("uid=1000"));
+
+        let activity = engine.list_activity(Some(ctx_a.as_str()), 10);
+        assert_eq!(activity.len(), 2);
+        assert!(activity.iter().any(|a| a.action == "Exec" && a.outcome == "blocked"));
+        assert!(activity.iter().any(|a| a.action == "Exec" && a.outcome == "succeeded"));
+    }
+
+    #[tokio::test]
+    async fn home_overview_never_counts_succeeded_pods_as_running() {
+        let engine = IsakosoEngine::new_for_test();
+        engine.enable_demo_mode().await;
+        let ctx_a = ContextId::new(DEMO_CTX_PRIMARY);
+        let (cur_gen, _, _) = engine.select_context(ctx_a.clone()).await;
+
+        // Inject a Succeeded Job pod into the demo cluster
+        {
+            let mut demos = engine.demo_clusters.write().await;
+            let demo = demos.get_mut(&ctx_a).unwrap();
+            let mut completed_pod = demo
+                .resources
+                .iter()
+                .find(|r| r.resource_ref.kind == "Pod")
+                .unwrap()
+                .clone();
+            completed_pod.resource_ref.name = "nightly-sync-job-0".into();
+            completed_pod.resource_ref.uid = "demo-pod-succeeded-1".into();
+            completed_pod.status_label = "Succeeded".into();
+            completed_pod.health = isakoso_domain::HealthStatus::Info;
+            demo.resources.push(completed_pod);
+        }
+
+        let overview = engine
+            .build_home_overview(&ctx_a, cur_gen, &NamespaceScope::AllNamespaces)
+            .await;
+        assert_eq!(overview.pods_total, Some(5));
+        assert_eq!(overview.pods_running, Some(3));
+        assert_eq!(overview.pods_succeeded, Some(1));
+        assert_eq!(overview.pods_failing, Some(1));
+    }
+}

@@ -1,0 +1,74 @@
+[workspace]
+resolver = "2"
+members = [
+    ".",
+    "crates/isakoso-domain",
+    "crates/isakoso-diagnostics",
+    "crates/isakoso-storage",
+    "crates/isakoso-graph",
+    "crates/isakoso-kube",
+    "crates/isakoso-engine",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+base64 = "0.22"
+bytes = "1.10"
+chrono = { version = "0.4", features = ["serde"] }
+directories = "6"
+flate2 = "1.1"
+futures = "0.3"
+http = "1"
+k8s-openapi = { version = "0.29", features = ["v1_34"] }
+kube = { version = "5.3", default-features = false, features = ["client", "config", "rustls-tls", "ring", "runtime", "ws", "gzip"] }
+regex = "1.11"
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+serde_yaml_ng = "0.10"
+thiserror = "2.0"
+tokio = { version = "1.45", features = ["full"] }
+tokio-util = { version = "0.7", features = ["rt", "io"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+uuid = { version = "1.16", features = ["v4", "serde"] }
+zip = { version = "2.4", default-features = false, features = ["deflate"] }
+
+[package]
+name = "isakoso"
+version.workspace = true
+edition.workspace = true
+description = "Ìṣàkóso — Management / Operations: native Windows Kubernetes operations desktop application"
+
+[lib]
+name = "isakoso_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+isakoso-diagnostics = { path = "crates/isakoso-diagnostics" }
+isakoso-domain = { path = "crates/isakoso-domain" }
+isakoso-engine = { path = "crates/isakoso-engine" }
+isakoso-graph = { path = "crates/isakoso-graph" }
+isakoso-kube = { path = "crates/isakoso-kube" }
+isakoso-storage = { path = "crates/isakoso-storage" }
+chrono.workspace = true
+directories.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "2", features = [] }
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+opt-level = "s"
+panic = "abort"
+strip = "symbols"

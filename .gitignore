@@ -1,0 +1,11 @@
+/target
+/src-tauri/target
+/node_modules
+/dist
+/.scratch
+/.idea
+/docs/evidence
+*.log
+*.local
+.DS_Store
+Thumbs.db

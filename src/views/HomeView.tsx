@@ -1,0 +1,653 @@
+import { useEffect, useRef, useState } from 'react';
+import {
+  Activity,
+  AlertTriangle,
+  ArrowRight,
+  Box,
+  CheckCircle2,
+  Layers,
+  Server,
+  ShieldAlert,
+  Sparkles,
+} from 'lucide-react';
+import { getApi } from '@/api/client';
+import { BrandMark } from '@/components/BrandMark';
+import { HealthBadge } from '@/components/StatusBadge';
+import { RequestStateBanner } from '@/components/RequestStateBanner';
+import type {
+  AppRoute,
+  ContextInfo,
+  Generation,
+  HomeOverview,
+  NamespaceScope,
+  ResourceRef,
+} from '@/types/ipc';
+import { allowsNumericCount, scopeLabel } from '@/types/ipc';
+
+interface HomeViewProps {
+  context: ContextInfo | null;
+  generation: Generation;
+  scope: NamespaceScope;
+  syncing: boolean;
+  onNavigate: (route: AppRoute) => void;
+  onSync: () => void;
+  onEnableDemo: () => void;
+  onSelectResource: (ref: ResourceRef) => void;
+  onOverviewLoaded?: (overview: HomeOverview) => void;
+  onFreshness: (
+    contextId: string,
+    state: HomeOverview['connectionState'],
+    lastContactAt: string | null,
+    error?: HomeOverview['error'],
+  ) => void;
+}
+
+function HealthRing({
+  incidentCount,
+  effectiveState,
+  available,
+}: {
+  incidentCount: number | null;
+  effectiveState: HomeOverview['connectionState'];
+  available: boolean;
+}) {
+  const radius = 34;
+  const circumference = 2 * Math.PI * radius;
+  const count = effectiveState !== 'offline' && available && incidentCount !== null ? incidentCount : null;
+  const hasIncidents = count !== null && count > 0;
+  // Cap visual arc smoothly so 1..12+ incidents read cleanly without hiding the track
+  const ratio = count === null ? 0 : count === 0 ? 1 : Math.min(1, Math.max(0.18, count / 10));
+  const strokeDashoffset = circumference * (1 - ratio);
+  const subLabel =
+    count !== null
+      ? hasIncidents
+        ? 'INCIDENTS'
+        : 'CLEAR'
+      : effectiveState === 'offline'
+        ? 'OFFLINE'
+        : effectiveState === 'loading' || effectiveState === 'refreshing'
+          ? 'LOADING'
+          : effectiveState === 'unauthorized'
+            ? 'NO ACCESS'
+            : 'UNAVAILABLE';
+
+  return (
+    <svg
+      className="health-ring-svg"
+      width="84"
+      height="84"
+      viewBox="0 0 84 84"
+      aria-hidden="true"
+    >
+      <circle
+        cx="42"
+        cy="42"
+        r={radius}
+        fill="none"
+        stroke="var(--isakoso-border-subtle)"
+        strokeWidth="7"
+        strokeDasharray={count === null ? '4 4' : undefined}
+      />
+      {count !== null && (
+        <circle
+          cx="42"
+          cy="42"
+          r={radius}
+          fill="none"
+          stroke={hasIncidents ? 'var(--isakoso-danger-icon)' : 'var(--isakoso-healthy-icon)'}
+          strokeWidth="7"
+          strokeLinecap="round"
+          strokeDasharray={circumference}
+          strokeDashoffset={strokeDashoffset}
+          transform="rotate(-90 42 42)"
+        />
+      )}
+      <text
+        x="42"
+        y="40"
+        textAnchor="middle"
+        fill="var(--isakoso-ink-primary)"
+        fontSize="18"
+        fontWeight="700"
+      >
+        {count === null ? '--' : count}
+      </text>
+      <text
+        x="42"
+        y="55"
+        textAnchor="middle"
+        fill="var(--isakoso-ink-muted)"
+        fontSize="9"
+        fontWeight="600"
+      >
+        {subLabel}
+      </text>
+    </svg>
+  );
+}
+
+export function HomeView({
+  context,
+  generation,
+  scope,
+  syncing,
+  onNavigate,
+  onSync,
+  onEnableDemo,
+  onSelectResource,
+  onOverviewLoaded,
+  onFreshness,
+}: HomeViewProps) {
+  const [overview, setOverview] = useState<HomeOverview | null>(null);
+  const [loading, setLoading] = useState(false);
+
+  const seqRef = useRef(0);
+  const prevQueryKeyRef = useRef<string | null>(null);
+
+  const load = async () => {
+    if (!context) {
+      setOverview(null);
+      setLoading(false);
+      return;
+    }
+    const targetCtxId = context.id;
+    const queryKey = `${targetCtxId}|${scope.kind}|${scope.kind === 'single' ? scope.namespace : ''}`;
+    const seq = ++seqRef.current;
+    // Immediately clear previous context or scope overview so stale counts never render under a new scope
+    if (prevQueryKeyRef.current !== queryKey) {
+      prevQueryKeyRef.current = queryKey;
+      setOverview(null);
+    }
+    setLoading(true);
+    try {
+      const data = await getApi().getHomeOverview(targetCtxId, generation, scope);
+      if (seq !== seqRef.current || data.contextId !== targetCtxId) return;
+      setOverview(data);
+      onOverviewLoaded?.(data);
+      onFreshness(targetCtxId, data.connectionState, data.lastContactAt, data.error ?? null);
+    } catch (err) {
+      if (seq !== seqRef.current) return;
+      setOverview(null);
+      onFreshness(targetCtxId, 'error', null, {
+        code: 'OVERVIEW_ERROR',
+        message: String(err),
+        httpStatus: null,
+        retryable: true,
+        nextStep: 'Retry cluster sync.',
+        correlationId: 'local',
+      });
+    } finally {
+      if (seq === seqRef.current) {
+        setLoading(false);
+      }
+    }
+  };
+
+  useEffect(() => {
+    void load();
+    return () => {
+      seqRef.current += 1;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [context?.id, generation, scope.kind, scope.kind === 'single' ? scope.namespace : '']);
+
+  if (!context) {
+    return (
+      <div className="main-scroll">
+        <div className="view-header">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+            <BrandMark size={38} variant="tile" />
+            <div>
+              <h1 className="view-title">Ìṣàkóso - Management / Operations</h1>
+              <p className="view-scope-subtitle">Select a Kubernetes context to begin observing your cluster.</p>
+            </div>
+          </div>
+        </div>
+        <div className="empty-state">
+          <h2>No active cluster context</h2>
+          <p>
+            Ìṣàkóso reads contexts from <code className="mono">KUBECONFIG</code> or{' '}
+            <code className="mono">~/.kube/config</code> directly via its native Rust Kubernetes client
+            without requiring <code className="mono">kubectl</code>.
+          </p>
+          <p>
+            You can add a kubeconfig path in Settings, or explicitly launch the local Demo Sandbox
+            (clearly labeled fixture data) to evaluate multi-context isolation, RBAC, and guarded changes.
+          </p>
+          <div className="toolbar-row" style={{ marginTop: 6 }}>
+            <button type="button" className="btn btn-primary" onClick={onEnableDemo}>
+              <Sparkles size={15} aria-hidden="true" />
+              Launch Demo Sandbox (opt-in)
+            </button>
+            <button type="button" className="btn" onClick={() => onNavigate('settings')}>
+              Configure kubeconfig in Settings
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // Strict context isolation: never render an overview belonging to a different context
+  const scopedOverview = overview && overview.contextId === context.id ? overview : null;
+  const busy = syncing || loading;
+  const effectiveState =
+    context.connectionState === 'offline'
+      ? 'offline'
+      : busy && !scopedOverview
+        ? 'loading'
+        : scopedOverview?.connectionState ?? context.connectionState;
+  const effectiveLastContact = context.lastContactAt ?? scopedOverview?.lastContactAt ?? null;
+  const effectiveError = scopedOverview?.error ?? context.lastError ?? null;
+  const isOffline = effectiveState === 'offline';
+
+  const canRead = (state: HomeOverview['podsState'] | undefined) =>
+    Boolean(scopedOverview && !isOffline && state && allowsNumericCount(state));
+
+  const fmtCount = (state: HomeOverview['podsState'] | undefined, val: number | null | undefined) =>
+    canRead(state) && val !== null && val !== undefined ? String(val) : '--';
+
+  const podsReadable = canRead(scopedOverview?.podsState);
+  const podsTotal = podsReadable ? scopedOverview?.podsTotal ?? 0 : 0;
+  const podsRunning = podsReadable ? scopedOverview?.podsRunning ?? 0 : 0;
+  const podsSucceeded = podsReadable ? scopedOverview?.podsSucceeded ?? 0 : 0;
+  const podsPending = podsReadable ? scopedOverview?.podsPending ?? 0 : 0;
+  const podsFailing = podsReadable ? scopedOverview?.podsFailing ?? 0 : 0;
+
+  const workloadsReadable = canRead(scopedOverview?.workloadsState);
+  const workloadsTotal = workloadsReadable ? scopedOverview?.workloadsTotal ?? 0 : 0;
+  const workloadsDegraded = workloadsReadable ? scopedOverview?.workloadsDegraded ?? 0 : 0;
+  const workloadsHealthy = Math.max(0, workloadsTotal - workloadsDegraded);
+
+  const nodesReadable = canRead(scopedOverview?.nodesState);
+  const nodesTotal = nodesReadable ? scopedOverview?.nodesTotal ?? 0 : 0;
+  const nodesReady = nodesReadable ? scopedOverview?.nodesReady ?? 0 : 0;
+  const nodesNotReady = Math.max(0, nodesTotal - nodesReady);
+
+  const overviewAvailable = Boolean(scopedOverview && !isOffline && allowsNumericCount(scopedOverview.connectionState));
+  const topIncidents = overviewAvailable ? scopedOverview?.topIncidents ?? [] : [];
+
+  return (
+    <div className="main-scroll">
+      <div className="view-header">
+        <div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            <h1 className="view-title">Cluster Overview</h1>
+            {context.isDemo && <span className="status-pill warning">Demo Sandbox Fixture</span>}
+          </div>
+          <p className="view-scope-subtitle">
+            Context: <strong className="mono">{context.name}</strong> · Scope:{' '}
+            <strong>{scopeLabel(scope)}</strong> · Kubernetes:{' '}
+            <span className="mono">
+              {!isOffline ? scopedOverview?.kubernetesVersion ?? context.kubernetesVersion ?? 'Unknown' : 'Unavailable'}
+            </span>
+          </p>
+        </div>
+      </div>
+
+      <RequestStateBanner
+        state={effectiveState}
+        resourceLabel="cluster overview"
+        scopeText={`${context.name} (${scopeLabel(scope)})`}
+        error={effectiveError}
+        lastSuccessAt={effectiveLastContact}
+        onRetry={onSync}
+        onOpenDiagnostics={() => onNavigate('diagnostics')}
+        onOpenRbac={() => onNavigate('rbac')}
+      />
+
+      {/* Tier 1: Executive SRE KPI Band */}
+      <div className="home-kpi-grid">
+        {/* 1. Incident & Health Ring Summary */}
+        <button
+          type="button"
+          className="card kpi-card-btn"
+          onClick={() => onNavigate('incidents')}
+        >
+          <div className="kpi-label">
+            <span>Incident Lens</span>
+            <ShieldAlert size={15} aria-hidden="true" />
+          </div>
+          <div className="health-ring-layout">
+            <HealthRing
+              incidentCount={scopedOverview?.incidentCount ?? null}
+              effectiveState={effectiveState}
+              available={overviewAvailable}
+            />
+            <div className="health-ring-list tabular">
+              <div className="health-ring-row">
+                <span className="health-ring-label">
+                  <span className="stat-dot danger" aria-hidden="true" />
+                  Active Incidents
+                </span>
+                <strong>
+                  {overviewAvailable && scopedOverview?.incidentCount !== null
+                    ? scopedOverview?.incidentCount
+                    : '--'}
+                </strong>
+              </div>
+              <div className="health-ring-row">
+                <span className="health-ring-label">
+                  <span className="stat-dot hygiene" aria-hidden="true" />
+                  Hygiene Advice
+                </span>
+                <strong>
+                  {overviewAvailable && scopedOverview?.hygieneCount !== null
+                    ? scopedOverview?.hygieneCount
+                    : '--'}
+                </strong>
+              </div>
+              <div className="health-ring-row">
+                <span className="health-ring-label">
+                  <span className="stat-dot warning" aria-hidden="true" />
+                  Warning Events
+                </span>
+                <strong>{overviewAvailable && podsReadable ? scopedOverview?.warningEvents.length ?? 0 : '--'}</strong>
+              </div>
+              <div className="health-ring-row">
+                <span className="health-ring-label">
+                  <span className="stat-dot healthy" aria-hidden="true" />
+                  Nodes Ready
+                </span>
+                <strong>
+                  {nodesReadable ? `${nodesReady}/${nodesTotal}` : '--'}
+                </strong>
+              </div>
+            </div>
+          </div>
+        </button>
+
+        {/* 2. Pods in Scope */}
+        <button
+          type="button"
+          className="card kpi-card-btn"
+          onClick={() => onNavigate('pods')}
+        >
+          <div className="kpi-label">
+            <span>Pods ({scopeLabel(scope)})</span>
+            <Box size={15} aria-hidden="true" />
+          </div>
+          <div className="kpi-value-row">
+            <span className="kpi-value">{fmtCount(scopedOverview?.podsState, scopedOverview?.podsTotal)}</span>
+            {podsReadable && (
+              <span className={`kpi-callout ${podsFailing > 0 ? 'danger' : 'healthy'}`}>
+                {podsFailing > 0 ? `${podsFailing} failing` : 'Healthy'}
+              </span>
+            )}
+          </div>
+          <div className="health-bar" aria-hidden="true">
+            {podsReadable && podsTotal > 0 && (
+              <>
+                {podsRunning > 0 && (
+                  <div className="health-seg healthy" style={{ flex: podsRunning }} />
+                )}
+                {podsSucceeded > 0 && (
+                  <div className="health-seg info" style={{ flex: podsSucceeded }} />
+                )}
+                {podsPending > 0 && (
+                  <div className="health-seg warning" style={{ flex: podsPending }} />
+                )}
+                {podsFailing > 0 && (
+                  <div className="health-seg danger" style={{ flex: podsFailing }} />
+                )}
+              </>
+            )}
+          </div>
+          <div className="kpi-stat-list">
+            <span className="kpi-stat-token">
+              <span className="stat-dot healthy" aria-hidden="true" />
+              Running: {fmtCount(scopedOverview?.podsState, scopedOverview?.podsRunning)}
+            </span>
+            {podsReadable && podsSucceeded > 0 && (
+              <span className="kpi-stat-token">
+                <span className="stat-dot info" aria-hidden="true" />
+                Succeeded: {podsSucceeded}
+              </span>
+            )}
+            <span className="kpi-stat-token">
+              <span className="stat-dot danger" aria-hidden="true" />
+              Failing: {fmtCount(scopedOverview?.podsState, scopedOverview?.podsFailing)}
+            </span>
+            <span className="kpi-stat-token">
+              <span className="stat-dot warning" aria-hidden="true" />
+              Pending: {fmtCount(scopedOverview?.podsState, scopedOverview?.podsPending)}
+            </span>
+          </div>
+        </button>
+
+        {/* 3. Workloads / Deployments */}
+        <button
+          type="button"
+          className="card kpi-card-btn"
+          onClick={() => onNavigate('workloads')}
+        >
+          <div className="kpi-label">
+            <span>Deployments</span>
+            <Layers size={15} aria-hidden="true" />
+          </div>
+          <div className="kpi-value-row">
+            <span className="kpi-value">
+              {fmtCount(scopedOverview?.workloadsState, scopedOverview?.workloadsTotal)}
+            </span>
+            {workloadsReadable && (
+              <span className={`kpi-callout ${workloadsDegraded > 0 ? 'warning' : 'healthy'}`}>
+                {workloadsDegraded > 0 ? `${workloadsDegraded} degraded` : 'All ready'}
+              </span>
+            )}
+          </div>
+          <div className="health-bar" aria-hidden="true">
+            {workloadsReadable && workloadsTotal > 0 && (
+              <>
+                {workloadsHealthy > 0 && (
+                  <div className="health-seg healthy" style={{ flex: workloadsHealthy }} />
+                )}
+                {workloadsDegraded > 0 && (
+                  <div className="health-seg warning" style={{ flex: workloadsDegraded }} />
+                )}
+              </>
+            )}
+          </div>
+          <div className="kpi-stat-list">
+            <span className="kpi-stat-token">
+              <span className="stat-dot healthy" aria-hidden="true" />
+              Available: {workloadsReadable ? workloadsHealthy : '--'}
+            </span>
+            <span className="kpi-stat-token">
+              <span className="stat-dot warning" aria-hidden="true" />
+              Degraded: {fmtCount(scopedOverview?.workloadsState, scopedOverview?.workloadsDegraded)}
+            </span>
+          </div>
+        </button>
+
+        {/* 4. Cluster Nodes */}
+        <button
+          type="button"
+          className="card kpi-card-btn"
+          onClick={() => onNavigate('nodes')}
+        >
+          <div className="kpi-label">
+            <span>Cluster Nodes</span>
+            <Server size={15} aria-hidden="true" />
+          </div>
+          <div className="kpi-value-row">
+            <span className="kpi-value">
+              {nodesReadable
+                ? `${fmtCount(scopedOverview?.nodesState, scopedOverview?.nodesReady)} / ${fmtCount(scopedOverview?.nodesState, scopedOverview?.nodesTotal)}`
+                : '--'}
+            </span>
+            {nodesReadable && (
+              <span className={`kpi-callout ${nodesNotReady > 0 ? 'danger' : 'healthy'}`}>
+                {nodesNotReady > 0 ? `${nodesNotReady} not ready` : 'Ready'}
+              </span>
+            )}
+          </div>
+          <div className="health-bar" aria-hidden="true">
+            {nodesReadable && nodesTotal > 0 && (
+              <>
+                {nodesReady > 0 && (
+                  <div className="health-seg healthy" style={{ flex: nodesReady }} />
+                )}
+                {nodesNotReady > 0 && (
+                  <div className="health-seg danger" style={{ flex: nodesNotReady }} />
+                )}
+              </>
+            )}
+          </div>
+          <div className="kpi-sub">
+            Ready / Total ·{' '}
+            <span className="mono">
+              {!isOffline ? scopedOverview?.kubernetesVersion ?? context.kubernetesVersion ?? 'Unknown' : 'Unavailable'}
+            </span>
+          </div>
+        </button>
+      </div>
+
+      {/* Tier 2: Actionable Triage Split */}
+      <div className="home-lower-grid">
+        {/* Left: Top Active Incidents */}
+        <section className="card">
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+            <h2 style={{ margin: 0, fontSize: '0.96rem', display: 'flex', alignItems: 'center', gap: 6 }}>
+              <ShieldAlert size={15} aria-hidden="true" />
+              Top Active Incidents
+            </h2>
+            <button type="button" className="btn btn-quiet" onClick={() => onNavigate('incidents')}>
+              Open Incident Lens
+            </button>
+          </div>
+          {!overviewAvailable ? (
+            <p style={{ margin: 0, color: 'var(--isakoso-ink-muted)', fontSize: '0.83rem' }}>
+              Incident findings unavailable until cluster contact succeeds.
+            </p>
+          ) : topIncidents.length === 0 ? (
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 8,
+                padding: '10px 12px',
+                borderRadius: 8,
+                background: 'var(--isakoso-healthy-bg)',
+                color: 'var(--isakoso-healthy-text)',
+                fontSize: '0.83rem',
+                fontWeight: 500,
+              }}
+            >
+              <CheckCircle2 size={15} aria-hidden="true" style={{ flexShrink: 0 }} />
+              <span>No active incidents detected in {scopeLabel(scope)}.</span>
+            </div>
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
+              {topIncidents.map((inc) => (
+                <button
+                  key={inc.id}
+                  type="button"
+                  className="incident-row"
+                  onClick={() => onSelectResource(inc.target)}
+                >
+                  <div className="incident-row-main">
+                    <div className="incident-row-title">
+                      <span
+                        className={`stat-dot ${inc.severity === 'critical' ? 'danger' : 'warning'}`}
+                        aria-hidden="true"
+                      />
+                      <span>{inc.title}</span>
+                      {inc.target.namespace && (
+                        <span className="status-pill stale mono" style={{ fontSize: '0.7rem', padding: '1px 6px' }}>
+                          {inc.target.namespace}
+                        </span>
+                      )}
+                    </div>
+                    <div className="incident-row-summary">{inc.summary}</div>
+                  </div>
+                  <ArrowRight size={14} aria-hidden="true" style={{ flexShrink: 0, color: 'var(--isakoso-ink-muted)' }} />
+                </button>
+              ))}
+            </div>
+          )}
+        </section>
+
+        {/* Right: Stacked Warning Events + Session Activity */}
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+          <section className="card">
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+              <h2 style={{ margin: 0, fontSize: '0.96rem', display: 'flex', alignItems: 'center', gap: 6 }}>
+                <AlertTriangle size={15} aria-hidden="true" />
+                Recent Warning Events
+              </h2>
+              <button type="button" className="btn btn-quiet" onClick={() => onNavigate('events')}>
+                View all
+              </button>
+            </div>
+            {!scopedOverview || isOffline || scopedOverview.warningEvents.length === 0 ? (
+              <p style={{ margin: 0, color: 'var(--isakoso-ink-muted)', fontSize: '0.83rem' }}>
+                {scopedOverview && !isOffline && allowsNumericCount(scopedOverview.podsState)
+                  ? `No Warning events in ${scopeLabel(scope)}.`
+                  : 'Event data unavailable until cluster contact succeeds.'}
+              </p>
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
+                {scopedOverview.warningEvents.slice(0, 5).map((ev) => (
+                  <div
+                    key={ev.uid}
+                    style={{
+                      padding: '8px 10px',
+                      borderRadius: 6,
+                      background: 'var(--isakoso-bg-sunken)',
+                      fontSize: '0.8rem',
+                    }}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                      <HealthBadge health="warning" label={ev.reason} />
+                      <span className="mono" style={{ color: 'var(--isakoso-ink-muted)', fontSize: '0.73rem' }}>
+                        {ev.involvedKind}/{ev.involvedName} (x{ev.count})
+                      </span>
+                    </div>
+                    <div style={{ marginTop: 4 }}>{ev.message}</div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+
+          <section className="card">
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+              <h2 style={{ margin: 0, fontSize: '0.96rem', display: 'flex', alignItems: 'center', gap: 6 }}>
+                <Activity size={15} aria-hidden="true" />
+                Recent Session Activity
+              </h2>
+              <button type="button" className="btn btn-quiet" onClick={() => onNavigate('activity')}>
+                Open Activity
+              </button>
+            </div>
+            {!scopedOverview || scopedOverview.recentActivity.length === 0 ? (
+              <p style={{ margin: 0, color: 'var(--isakoso-ink-muted)', fontSize: '0.83rem' }}>
+                No write operations recorded in this context yet. Ìṣàkóso defaults to Read-Only mode.
+              </p>
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                {scopedOverview.recentActivity.slice(0, 5).map((act) => (
+                  <div key={act.id} className="activity-row">
+                    <div style={{ minWidth: 0 }}>
+                      <strong className="mono" style={{ fontSize: '0.78rem' }}>
+                        {act.action} {act.kind}/{act.name}
+                      </strong>
+                      <div style={{ color: 'var(--isakoso-ink-muted)', fontSize: '0.74rem' }}>
+                        {new Date(act.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false })} · {act.summary}
+                        {act.correlationId ? ` · Ref ${act.correlationId.slice(0, 8)}` : ''}
+                      </div>
+                    </div>
+                    <HealthBadge
+                      health={act.outcome === 'succeeded' ? 'healthy' : act.outcome === 'blocked' ? 'warning' : 'danger'}
+                      label={act.outcome}
+                    />
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+        </div>
+      </div>
+    </div>
+  );
+}

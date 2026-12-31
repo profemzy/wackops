@@ -1,0 +1,17 @@
+[package]
+name = "isakoso-diagnostics"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+isakoso-domain = { path = "../isakoso-domain" }
+chrono.workspace = true
+directories.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+zip.workspace = true
+
+[dev-dependencies]
+uuid.workspace = true

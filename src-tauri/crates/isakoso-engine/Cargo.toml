@@ -1,0 +1,22 @@
+[package]
+name = "isakoso-engine"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+isakoso-diagnostics = { path = "../isakoso-diagnostics" }
+isakoso-domain = { path = "../isakoso-domain" }
+isakoso-graph = { path = "../isakoso-graph" }
+isakoso-kube = { path = "../isakoso-kube" }
+isakoso-storage = { path = "../isakoso-storage" }
+chrono.workspace = true
+futures.workspace = true
+k8s-openapi.workspace = true
+kube.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+uuid.workspace = true

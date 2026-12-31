@@ -1,0 +1,1169 @@
+use crate::KubeError;
+use crate::helm::decode_helm_secret;
+use crate::projection::{build_resource_detail, project_dynamic_object};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use chrono::Utc;
+use futures::AsyncBufReadExt;
+use isakoso_domain::{
+    ActionExecutionResult, ActionPreview, ApiResourceDescriptor, ContextId, DiffLineKind,
+    EventSummary, HelmListResult, MutationKind, MutationRequest, NamespaceScope, RbacCheckRequest,
+    RbacVerdict, ResourceDetail, ResourceRef, ResourceSummary, SemanticDiffLine,
+};
+use k8s_openapi::api::authorization::v1::{
+    ResourceAttributes, SelfSubjectAccessReview, SelfSubjectAccessReviewSpec,
+};
+use k8s_openapi::api::core::v1::{Event, Namespace, Pod, Secret};
+use kube::Client;
+use kube::api::{
+    Api, DeleteParams, DynamicObject, ListParams, LogParams, Patch, PatchParams, PostParams,
+};
+use kube::discovery::{ApiCapabilities, ApiResource, Discovery, Scope};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use uuid::Uuid;
+
+pub async fn fetch_kubernetes_version(client: &Client) -> Result<String, KubeError> {
+    let info = client
+        .apiserver_version()
+        .await
+        .map_err(KubeError::from_kube)?;
+    Ok(info.git_version)
+}
+
+pub async fn discover_api_resources(
+    client: &Client,
+) -> Result<Vec<ApiResourceDescriptor>, KubeError> {
+    let discovery = Discovery::new(client.clone())
+        .run_aggregated()
+        .await
+        .map_err(KubeError::from_kube)?;
+
+    let mut descriptors = Vec::new();
+    for group in discovery.groups() {
+        for (ar, caps) in group.recommended_resources() {
+            let is_crd = !ar.group.is_empty()
+                && !matches!(
+                    ar.group.as_str(),
+                    "apps"
+                        | "batch"
+                        | "networking.k8s.io"
+                        | "rbac.authorization.k8s.io"
+                        | "storage.k8s.io"
+                        | "policy"
+                        | "autoscaling"
+                        | "coordination.k8s.io"
+                        | "discovery.k8s.io"
+                        | "events.k8s.io"
+                        | "node.k8s.io"
+                        | "scheduling.k8s.io"
+                        | "certificates.k8s.io"
+                        | "admissionregistration.k8s.io"
+                        | "apiextensions.k8s.io"
+                        | "apiregistration.k8s.io"
+                        | "authentication.k8s.io"
+                        | "authorization.k8s.io"
+                );
+            let category = categorize_resource(&ar.group, &ar.kind, is_crd);
+            descriptors.push(ApiResourceDescriptor {
+                group: ar.group.clone(),
+                version: ar.version.clone(),
+                api_version: ar.api_version.clone(),
+                kind: ar.kind.clone(),
+                plural: ar.plural.clone(),
+                namespaced: caps.scope == Scope::Namespaced,
+                verbs: caps.operations.iter().map(|op| op.to_string()).collect(),
+                is_crd,
+                category,
+            });
+        }
+    }
+
+    descriptors.sort_by(|a, b| a.kind.cmp(&b.kind).then_with(|| a.group.cmp(&b.group)));
+    Ok(descriptors)
+}
+
+fn categorize_resource(group: &str, kind: &str, is_crd: bool) -> String {
+    if is_crd {
+        return "Custom Resources".to_string();
+    }
+    match kind {
+        "Node" | "Namespace" => "Cluster".into(),
+        "Pod" | "Deployment" | "ReplicaSet" | "StatefulSet" | "DaemonSet" | "Job" | "CronJob" => {
+            "Workloads".into()
+        }
+        "Service" | "Ingress" | "NetworkPolicy" | "EndpointSlice" | "Endpoints" => "Network".into(),
+        "ConfigMap" | "Secret" | "ResourceQuota" | "LimitRange" => "Configuration".into(),
+        "PersistentVolumeClaim" | "PersistentVolume" | "StorageClass" => "Storage".into(),
+        "ServiceAccount" | "Role" | "ClusterRole" | "RoleBinding" | "ClusterRoleBinding" => {
+            "Access".into()
+        }
+        "Event" => "Observe".into(),
+        _ if group.contains("rbac") => "Access".into(),
+        _ => "Other".into(),
+    }
+}
+
+pub async fn list_namespaces(client: &Client) -> Result<Vec<String>, KubeError> {
+    let api: Api<Namespace> = Api::all(client.clone());
+    let list = api
+        .list(&ListParams::default())
+        .await
+        .map_err(KubeError::from_kube)?;
+    let mut names: Vec<String> = list
+        .items
+        .into_iter()
+        .filter_map(|ns| ns.metadata.name)
+        .collect();
+    names.sort();
+    Ok(names)
+}
+
+pub fn api_resource_from_descriptor(desc: &ApiResourceDescriptor) -> ApiResource {
+    ApiResource {
+        group: desc.group.clone(),
+        version: desc.version.clone(),
+        api_version: desc.api_version.clone(),
+        kind: desc.kind.clone(),
+        plural: desc.plural.clone(),
+    }
+}
+
+pub fn dynamic_api(
+    client: &Client,
+    ar: &ApiResource,
+    namespaced: bool,
+    scope: &NamespaceScope,
+) -> Api<DynamicObject> {
+    if !namespaced {
+        Api::all_with(client.clone(), ar)
+    } else {
+        match scope {
+            NamespaceScope::Single { namespace } => {
+                Api::namespaced_with(client.clone(), namespace, ar)
+            }
+            NamespaceScope::AllNamespaces | NamespaceScope::ClusterScoped => {
+                Api::all_with(client.clone(), ar)
+            }
+        }
+    }
+}
+
+pub async fn list_dynamic_resources(
+    client: &Client,
+    context_id: &ContextId,
+    desc: &ApiResourceDescriptor,
+    scope: &NamespaceScope,
+) -> Result<Vec<ResourceSummary>, KubeError> {
+    let ar = api_resource_from_descriptor(desc);
+    let api = dynamic_api(client, &ar, desc.namespaced, scope);
+    let list = api
+        .list(&ListParams::default())
+        .await
+        .map_err(KubeError::from_kube)?;
+
+    let mut items: Vec<ResourceSummary> = list
+        .items
+        .iter()
+        .map(|obj| {
+            project_dynamic_object(context_id, &desc.api_version, &desc.kind, &desc.plural, obj)
+        })
+        .collect();
+    items.sort_by(|a, b| {
+        a.resource_ref
+            .namespace
+            .cmp(&b.resource_ref.namespace)
+            .then_with(|| a.resource_ref.name.cmp(&b.resource_ref.name))
+    });
+    Ok(items)
+}
+
+pub async fn get_resource_detail(
+    client: &Client,
+    target: &ResourceRef,
+    namespaced: bool,
+) -> Result<ResourceDetail, KubeError> {
+    let (group, version) = split_api_version(&target.api_version);
+    let ar = ApiResource {
+        group,
+        version,
+        api_version: target.api_version.clone(),
+        kind: target.kind.clone(),
+        plural: target.plural.clone(),
+    };
+    let api: Api<DynamicObject> = if namespaced {
+        let ns = target.namespace.as_deref().unwrap_or("default");
+        Api::namespaced_with(client.clone(), ns, &ar)
+    } else {
+        Api::all_with(client.clone(), &ar)
+    };
+
+    let obj = api.get(&target.name).await.map_err(KubeError::from_kube)?;
+    let events = list_events_for_object(
+        client,
+        target.namespace.as_deref(),
+        &target.kind,
+        &target.name,
+    )
+    .await
+    .unwrap_or_default();
+
+    Ok(build_resource_detail(
+        &target.context_id,
+        &target.api_version,
+        &target.kind,
+        &target.plural,
+        &obj,
+        events,
+    ))
+}
+
+pub async fn reveal_secret_key(
+    client: &Client,
+    namespace: &str,
+    secret_name: &str,
+    key: &str,
+) -> Result<String, KubeError> {
+    let api: Api<Secret> = Api::namespaced(client.clone(), namespace);
+    let secret = api.get(secret_name).await.map_err(KubeError::from_kube)?;
+    let bytes = secret
+        .data
+        .as_ref()
+        .and_then(|d| d.get(key))
+        .ok_or_else(|| {
+            KubeError::NotFound(format!("Key '{key}' not found in Secret '{secret_name}'"))
+        })?;
+    match String::from_utf8(bytes.0.clone()) {
+        Ok(text) => Ok(text),
+        Err(_) => Ok(format!(
+            "<binary {} bytes, base64>: {}",
+            bytes.0.len(),
+            STANDARD.encode(&bytes.0)
+        )),
+    }
+}
+
+pub async fn list_events(
+    client: &Client,
+    scope: &NamespaceScope,
+) -> Result<Vec<EventSummary>, KubeError> {
+    let api: Api<Event> = match scope {
+        NamespaceScope::Single { namespace } => Api::namespaced(client.clone(), namespace),
+        _ => Api::all(client.clone()),
+    };
+    let list = api
+        .list(&ListParams::default())
+        .await
+        .map_err(KubeError::from_kube)?;
+    let mut events: Vec<EventSummary> = list.items.into_iter().map(event_to_summary).collect();
+    events.sort_by(|a, b| b.last_seen.cmp(&a.last_seen));
+    Ok(events)
+}
+
+async fn list_events_for_object(
+    client: &Client,
+    namespace: Option<&str>,
+    kind: &str,
+    name: &str,
+) -> Result<Vec<EventSummary>, KubeError> {
+    let api: Api<Event> = match namespace {
+        Some(ns) => Api::namespaced(client.clone(), ns),
+        None => Api::all(client.clone()),
+    };
+    let selector = format!("involvedObject.kind={kind},involvedObject.name={name}");
+    let lp = ListParams::default().fields(&selector);
+    let list = api.list(&lp).await.map_err(KubeError::from_kube)?;
+    let mut out: Vec<EventSummary> = list.items.into_iter().map(event_to_summary).collect();
+    out.sort_by(|a, b| b.last_seen.cmp(&a.last_seen));
+    Ok(out)
+}
+
+fn event_to_summary(ev: Event) -> EventSummary {
+    EventSummary {
+        uid: ev
+            .metadata
+            .uid
+            .unwrap_or_else(|| Uuid::new_v4().to_string()),
+        event_type: ev.type_.unwrap_or_else(|| "Normal".to_string()),
+        reason: ev.reason.unwrap_or_else(|| "Event".to_string()),
+        message: ev.message.unwrap_or_default(),
+        count: ev.count.unwrap_or(1),
+        first_seen: ev.first_timestamp.map(|t| t.0.to_string()),
+        last_seen: ev
+            .last_timestamp
+            .map(|t| t.0.to_string())
+            .or_else(|| ev.event_time.map(|t| t.0.to_string())),
+        involved_kind: ev.involved_object.kind.unwrap_or_else(|| "Object".into()),
+        involved_name: ev.involved_object.name.unwrap_or_default(),
+        involved_namespace: ev.involved_object.namespace,
+        source_component: ev.source.and_then(|s| s.component),
+    }
+}
+
+pub async fn list_helm_releases(
+    client: &Client,
+    scope: &NamespaceScope,
+) -> Result<HelmListResult, KubeError> {
+    let api: Api<Secret> = match scope {
+        NamespaceScope::Single { namespace } => Api::namespaced(client.clone(), namespace),
+        _ => Api::all(client.clone()),
+    };
+    let lp = ListParams::default().labels("owner=helm");
+    let list = api.list(&lp).await.map_err(KubeError::from_kube)?;
+
+    let mut latest_by_key: BTreeMap<(String, String), isakoso_domain::HelmReleaseSummary> =
+        BTreeMap::new();
+    let mut warnings = Vec::new();
+
+    for secret in list.items {
+        if secret.type_.as_deref() != Some("helm.sh/release.v1") {
+            continue;
+        }
+        match decode_helm_secret(&secret) {
+            Ok(rel) => {
+                let key = (rel.namespace.clone(), rel.name.clone());
+                let replace = latest_by_key
+                    .get(&key)
+                    .is_none_or(|existing| rel.revision > existing.revision);
+                if replace {
+                    latest_by_key.insert(key, rel);
+                }
+            }
+            Err(w) => warnings.push(w),
+        }
+    }
+
+    Ok(HelmListResult {
+        releases: latest_by_key.into_values().collect(),
+        decode_warnings: warnings,
+        mode_label: "View-only (Helm v3 Secret decoder)".to_string(),
+    })
+}
+
+pub async fn check_rbac(client: &Client, req: &RbacCheckRequest) -> RbacVerdict {
+    let api: Api<SelfSubjectAccessReview> = Api::all(client.clone());
+    let ssar = SelfSubjectAccessReview {
+        spec: SelfSubjectAccessReviewSpec {
+            resource_attributes: Some(ResourceAttributes {
+                group: if req.group.is_empty() {
+                    None
+                } else {
+                    Some(req.group.clone())
+                },
+                namespace: req.namespace.clone(),
+                resource: Some(req.resource.clone()),
+                subresource: req.subresource.clone(),
+                verb: Some(req.verb.clone()),
+                name: req.name.clone(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    match api.create(&PostParams::default(), &ssar).await {
+        Ok(res) => {
+            if let Some(status) = res.status {
+                if status.allowed {
+                    RbacVerdict::Allowed
+                } else {
+                    RbacVerdict::Denied {
+                        reason: status.reason.unwrap_or_else(|| {
+                            format!(
+                                "API server denied '{}' on '{}' in namespace '{}'",
+                                req.verb,
+                                req.resource,
+                                req.namespace.as_deref().unwrap_or("<cluster>")
+                            )
+                        }),
+                    }
+                }
+            } else {
+                RbacVerdict::Unknown {
+                    error: "SelfSubjectAccessReview returned empty status".into(),
+                }
+            }
+        }
+        Err(e) => {
+            let ke = KubeError::from_kube(e);
+            RbacVerdict::Unknown {
+                error: ke.to_string(),
+            }
+        }
+    }
+}
+
+pub async fn fetch_pod_logs_once(
+    client: &Client,
+    namespace: &str,
+    pod_name: &str,
+    container: Option<String>,
+    previous: bool,
+    timestamps: bool,
+    tail_lines: i64,
+) -> Result<Vec<String>, KubeError> {
+    let api: Api<Pod> = Api::namespaced(client.clone(), namespace);
+    let lp = LogParams {
+        container,
+        previous,
+        timestamps,
+        tail_lines: Some(tail_lines.clamp(10, 5000)),
+        follow: false,
+        ..Default::default()
+    };
+    let text = api
+        .logs(pod_name, &lp)
+        .await
+        .map_err(KubeError::from_kube)?;
+    Ok(text.lines().map(String::from).collect())
+}
+
+pub async fn open_pod_log_stream(
+    client: &Client,
+    namespace: &str,
+    pod_name: &str,
+    container: Option<String>,
+    previous: bool,
+    timestamps: bool,
+    tail_lines: i64,
+) -> Result<impl futures::AsyncBufRead + Unpin + use<>, KubeError> {
+    let api: Api<Pod> = Api::namespaced(client.clone(), namespace);
+    let lp = LogParams {
+        container,
+        previous,
+        timestamps,
+        tail_lines: Some(tail_lines.clamp(10, 2000)),
+        follow: true,
+        ..Default::default()
+    };
+    api.log_stream(pod_name, &lp)
+        .await
+        .map_err(KubeError::from_kube)
+}
+
+pub async fn read_next_log_line<R: futures::AsyncBufRead + Unpin>(
+    reader: &mut R,
+) -> std::io::Result<Option<String>> {
+    let mut line = String::new();
+    let n = reader.read_line(&mut line).await?;
+    if n == 0 {
+        Ok(None)
+    } else {
+        while line.ends_with('\n') || line.ends_with('\r') {
+            line.pop();
+        }
+        Ok(Some(line))
+    }
+}
+
+pub async fn preview_mutation(
+    client: &Client,
+    req: &MutationRequest,
+    write_mode_active: bool,
+    namespaced: bool,
+) -> Result<ActionPreview, KubeError> {
+    let (group, version) = split_api_version(&req.target.api_version);
+    let ar = ApiResource {
+        group: group.clone(),
+        version,
+        api_version: req.target.api_version.clone(),
+        kind: req.target.kind.clone(),
+        plural: req.target.plural.clone(),
+    };
+    let api: Api<DynamicObject> = if namespaced {
+        Api::namespaced_with(
+            client.clone(),
+            req.target.namespace.as_deref().unwrap_or("default"),
+            &ar,
+        )
+    } else {
+        Api::all_with(client.clone(), &ar)
+    };
+
+    let rbac_verdict = check_rbac(
+        client,
+        &RbacCheckRequest {
+            context_id: req.context_id.clone(),
+            namespace: req.target.namespace.clone(),
+            verb: req.mutation_kind.k8s_verb().to_string(),
+            group,
+            resource: req.target.plural.clone(),
+            subresource: None,
+            name: if req.mutation_kind == MutationKind::CreateYaml {
+                None
+            } else {
+                Some(req.target.name.clone())
+            },
+        },
+    )
+    .await;
+
+    let mut diff_lines = Vec::new();
+    let mut impact_lines = Vec::new();
+    let mut is_noop = false;
+    let summary;
+
+    let dry_run_result: Result<String, KubeError> = match req.mutation_kind {
+        MutationKind::Scale => {
+            let desired = req.desired_replicas.unwrap_or(1).max(0);
+            let current_obj = api
+                .get(&req.target.name)
+                .await
+                .map_err(KubeError::from_kube)?;
+            let current = current_obj
+                .data
+                .pointer("/spec/replicas")
+                .and_then(Value::as_i64)
+                .unwrap_or(1) as i32;
+            is_noop = current == desired;
+            summary = format!(
+                "Scale {} '{}' desired replicas: {} -> {}",
+                req.target.kind, req.target.name, current, desired
+            );
+            diff_lines.push(SemanticDiffLine {
+                kind: if is_noop {
+                    DiffLineKind::Context
+                } else {
+                    DiffLineKind::Modified
+                },
+                path: "spec.replicas".into(),
+                old_value: Some(current.to_string()),
+                new_value: Some(desired.to_string()),
+                display: format!("spec.replicas: {current} -> {desired}"),
+            });
+            let delta = desired - current;
+            if delta > 0 {
+                impact_lines.push(format!(
+                    "Requests {delta} additional replica(s) (desired replicas {current} -> {desired})."
+                ));
+            } else if delta < 0 {
+                impact_lines.push(format!(
+                    "Terminates {} replica(s) (desired replicas {current} -> {desired}).",
+                    delta.abs()
+                ));
+            } else {
+                impact_lines.push("No change: desired replicas already match current spec.".into());
+            }
+            let patch = json!({ "spec": { "replicas": desired } });
+            if is_noop {
+                Ok("Skipped dry-run (no-op change).".into())
+            } else {
+                api.patch(
+                    &req.target.name,
+                    &PatchParams::apply("isakoso").dry_run(),
+                    &Patch::Merge(&patch),
+                )
+                .await
+                .map(|_| "Server-side dry-run passed.".to_string())
+                .map_err(KubeError::from_kube)
+            }
+        }
+        MutationKind::Restart => {
+            let now = Utc::now().to_rfc3339();
+            summary = format!("Rollout restart {} '{}'", req.target.kind, req.target.name);
+            diff_lines.push(SemanticDiffLine {
+                kind: DiffLineKind::Modified,
+                path: "spec.template.metadata.annotations['kubectl.kubernetes.io/restartedAt']"
+                    .into(),
+                old_value: None,
+                new_value: Some(now.clone()),
+                display: format!("spec.template.metadata.annotations.restartedAt = {now}"),
+            });
+            impact_lines.push(
+                "Triggers a rolling recreation of pods controlled by this workload according to its update strategy."
+                    .into(),
+            );
+            let patch = json!({
+                "spec": {
+                    "template": {
+                        "metadata": {
+                            "annotations": {
+                                "kubectl.kubernetes.io/restartedAt": now
+                            }
+                        }
+                    }
+                }
+            });
+            api.patch(
+                &req.target.name,
+                &PatchParams::apply("isakoso").dry_run(),
+                &Patch::Merge(&patch),
+            )
+            .await
+            .map(|_| "Server-side dry-run passed.".to_string())
+            .map_err(KubeError::from_kube)
+        }
+        MutationKind::SuspendCronJob | MutationKind::ResumeCronJob => {
+            let suspend = req.mutation_kind == MutationKind::SuspendCronJob;
+            let current_obj = api
+                .get(&req.target.name)
+                .await
+                .map_err(KubeError::from_kube)?;
+            let current = current_obj
+                .data
+                .pointer("/spec/suspend")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            is_noop = current == suspend;
+            summary = format!(
+                "{} CronJob '{}'",
+                if suspend { "Suspend" } else { "Resume" },
+                req.target.name
+            );
+            diff_lines.push(SemanticDiffLine {
+                kind: if is_noop {
+                    DiffLineKind::Context
+                } else {
+                    DiffLineKind::Modified
+                },
+                path: "spec.suspend".into(),
+                old_value: Some(current.to_string()),
+                new_value: Some(suspend.to_string()),
+                display: format!("spec.suspend: {current} -> {suspend}"),
+            });
+            impact_lines.push(if suspend {
+                "Prevents future scheduled Job executions; running Jobs are not terminated.".into()
+            } else {
+                "Re-enables future scheduled Job executions on this CronJob.".into()
+            });
+            let patch = json!({ "spec": { "suspend": suspend } });
+            if is_noop {
+                Ok("Skipped dry-run (no-op change).".into())
+            } else {
+                api.patch(
+                    &req.target.name,
+                    &PatchParams::apply("isakoso").dry_run(),
+                    &Patch::Merge(&patch),
+                )
+                .await
+                .map(|_| "Server-side dry-run passed.".to_string())
+                .map_err(KubeError::from_kube)
+            }
+        }
+        MutationKind::Delete => {
+            summary = format!("Delete {} '{}'", req.target.kind, req.target.name);
+            diff_lines.push(SemanticDiffLine {
+                kind: DiffLineKind::Removed,
+                path: format!("{}/{}", req.target.kind, req.target.name),
+                old_value: Some(req.target.name.clone()),
+                new_value: None,
+                display: format!("- {} {}", req.target.kind, req.target.name),
+            });
+            impact_lines.push(format!(
+                "Permanently deletes {} '{}' in {}. Dependent objects with ownerReferences may be garbage collected.",
+                req.target.kind,
+                req.target.name,
+                req.target.namespace.as_deref().unwrap_or("cluster scope")
+            ));
+            api.delete(&req.target.name, &DeleteParams::default().dry_run())
+                .await
+                .map(|_| "Server-side dry-run delete passed.".to_string())
+                .map_err(KubeError::from_kube)
+        }
+        MutationKind::PatchConfigMap => {
+            let new_data = req.config_map_data.clone().unwrap_or_default();
+            let current_obj = api
+                .get(&req.target.name)
+                .await
+                .map_err(KubeError::from_kube)?;
+            let mut old_data = BTreeMap::new();
+            if let Some(m) = current_obj.data.get("data").and_then(Value::as_object) {
+                for (k, v) in m {
+                    old_data.insert(k.clone(), v.as_str().unwrap_or("").to_string());
+                }
+            }
+            diff_lines = diff_string_maps("data", &old_data, &new_data);
+            is_noop = diff_lines.is_empty();
+            summary = format!(
+                "Update ConfigMap '{}' ({} key changes)",
+                req.target.name,
+                diff_lines.len()
+            );
+            impact_lines.push(
+                "Updates ConfigMap keys. Mounted volumes refresh asynchronously; env vars require Pod restart."
+                    .into(),
+            );
+            let patch = json!({ "data": new_data });
+            if is_noop {
+                Ok("Skipped dry-run (no-op change).".into())
+            } else {
+                api.patch(
+                    &req.target.name,
+                    &PatchParams::apply("isakoso").dry_run(),
+                    &Patch::Merge(&patch),
+                )
+                .await
+                .map(|_| "Server-side dry-run passed.".to_string())
+                .map_err(KubeError::from_kube)
+            }
+        }
+        MutationKind::ApplyYaml | MutationKind::CreateYaml => {
+            let yaml_str = req
+                .yaml_content
+                .as_deref()
+                .ok_or_else(|| KubeError::InvalidInput("YAML payload is required".into()))?;
+            let parsed: Value = serde_yaml_ng::from_str(yaml_str)
+                .map_err(|e| KubeError::InvalidInput(format!("Invalid YAML syntax: {e}")))?;
+            summary = format!(
+                "{} YAML for {} '{}'",
+                if req.mutation_kind == MutationKind::CreateYaml {
+                    "Create"
+                } else {
+                    "Apply"
+                },
+                req.target.kind,
+                req.target.name
+            );
+            diff_lines.push(SemanticDiffLine {
+                kind: DiffLineKind::Modified,
+                path: "manifest".into(),
+                old_value: None,
+                new_value: Some(format!("{} lines", yaml_str.lines().count())),
+                display: format!(
+                    "Manifest ({} lines) validated via server-side dry-run",
+                    yaml_str.lines().count()
+                ),
+            });
+            impact_lines.push("Applies manifest with Server-Side Apply (force: false) to surface field-manager conflicts.".into());
+            if req.mutation_kind == MutationKind::CreateYaml {
+                let dyn_obj: DynamicObject = serde_json::from_value(parsed).map_err(|e| {
+                    KubeError::InvalidInput(format!("Invalid Kubernetes manifest: {e}"))
+                })?;
+                api.create(
+                    &PostParams {
+                        dry_run: true,
+                        ..Default::default()
+                    },
+                    &dyn_obj,
+                )
+                .await
+                .map(|_| "Server-side dry-run create passed.".to_string())
+                .map_err(KubeError::from_kube)
+            } else {
+                api.patch(
+                    &req.target.name,
+                    &PatchParams::apply("isakoso").dry_run(),
+                    &Patch::Apply(&parsed),
+                )
+                .await
+                .map(|_| "Server-side dry-run apply passed.".to_string())
+                .map_err(KubeError::from_kube)
+            }
+        }
+        MutationKind::RolloutUndo => {
+            summary = format!("Rollout undo {} '{}'", req.target.kind, req.target.name);
+            impact_lines.push(
+                "Rollout undo requires selecting a target ReplicaSet revision and is not yet enabled."
+                    .into(),
+            );
+            Err(KubeError::InvalidInput(
+                "Rollout undo revision selection is not yet implemented.".into(),
+            ))
+        }
+    };
+
+    let (dry_run_passed, dry_run_message) = match dry_run_result {
+        Ok(msg) => (true, msg),
+        Err(e) => (false, e.to_string()),
+    };
+
+    let requires_typed_confirmation = req
+        .mutation_kind
+        .requires_typed_confirmation(&req.target.kind, req.desired_replicas);
+
+    let blocked_reason = if is_noop {
+        Some("No-op change: target already matches requested state.".to_string())
+    } else if !write_mode_active {
+        Some(
+            "Read-Only mode is active. Switch to Write Mode for this context to apply changes."
+                .to_string(),
+        )
+    } else if let RbacVerdict::Denied { ref reason } = rbac_verdict {
+        Some(format!("RBAC denied by API server: {reason}"))
+    } else if !dry_run_passed {
+        Some(format!("Server-side dry-run failed: {dry_run_message}"))
+    } else {
+        None
+    };
+
+    Ok(ActionPreview {
+        preview_id: Uuid::new_v4().to_string(),
+        context_id: req.context_id.clone(),
+        target: req.target.clone(),
+        mutation_kind: req.mutation_kind,
+        summary,
+        impact_lines,
+        diff_lines,
+        dry_run_passed,
+        dry_run_message,
+        rbac_verdict,
+        write_mode_active,
+        is_noop,
+        requires_typed_confirmation,
+        can_execute: blocked_reason.is_none(),
+        blocked_reason,
+    })
+}
+
+pub async fn execute_mutation(
+    client: &Client,
+    req: &MutationRequest,
+    namespaced: bool,
+) -> Result<ActionExecutionResult, KubeError> {
+    let (group, version) = split_api_version(&req.target.api_version);
+    let ar = ApiResource {
+        group,
+        version,
+        api_version: req.target.api_version.clone(),
+        kind: req.target.kind.clone(),
+        plural: req.target.plural.clone(),
+    };
+    let api: Api<DynamicObject> = if namespaced {
+        Api::namespaced_with(
+            client.clone(),
+            req.target.namespace.as_deref().unwrap_or("default"),
+            &ar,
+        )
+    } else {
+        Api::all_with(client.clone(), &ar)
+    };
+
+    let updated_rv = match req.mutation_kind {
+        MutationKind::Scale => {
+            let desired = req.desired_replicas.unwrap_or(1).max(0);
+            let mut patch = json!({ "spec": { "replicas": desired } });
+            if let Some(rv) = &req.target.resource_version {
+                patch["metadata"] = json!({ "resourceVersion": rv });
+            }
+            let res = api
+                .patch(
+                    &req.target.name,
+                    &PatchParams::default(),
+                    &Patch::Merge(&patch),
+                )
+                .await
+                .map_err(KubeError::from_kube)?;
+            res.metadata.resource_version
+        }
+        MutationKind::Restart => {
+            let now = Utc::now().to_rfc3339();
+            let patch = json!({
+                "spec": {
+                    "template": {
+                        "metadata": {
+                            "annotations": {
+                                "kubectl.kubernetes.io/restartedAt": now
+                            }
+                        }
+                    }
+                }
+            });
+            let res = api
+                .patch(
+                    &req.target.name,
+                    &PatchParams::default(),
+                    &Patch::Merge(&patch),
+                )
+                .await
+                .map_err(KubeError::from_kube)?;
+            res.metadata.resource_version
+        }
+        MutationKind::SuspendCronJob | MutationKind::ResumeCronJob => {
+            let suspend = req.mutation_kind == MutationKind::SuspendCronJob;
+            let patch = json!({ "spec": { "suspend": suspend } });
+            let res = api
+                .patch(
+                    &req.target.name,
+                    &PatchParams::default(),
+                    &Patch::Merge(&patch),
+                )
+                .await
+                .map_err(KubeError::from_kube)?;
+            res.metadata.resource_version
+        }
+        MutationKind::Delete => {
+            api.delete(&req.target.name, &DeleteParams::default())
+                .await
+                .map_err(KubeError::from_kube)?;
+            None
+        }
+        MutationKind::PatchConfigMap => {
+            let new_data = req.config_map_data.clone().unwrap_or_default();
+            let current_obj = api
+                .get(&req.target.name)
+                .await
+                .map_err(KubeError::from_kube)?;
+            let mut data_patch = serde_json::Map::new();
+            if let Some(existing) = current_obj.data.get("data").and_then(Value::as_object) {
+                for key in existing.keys() {
+                    if !new_data.contains_key(key) {
+                        data_patch.insert(key.clone(), Value::Null);
+                    }
+                }
+            }
+            for (k, v) in new_data {
+                data_patch.insert(k, Value::String(v));
+            }
+            let mut patch = json!({ "data": Value::Object(data_patch) });
+            if let Some(rv) = &req.target.resource_version {
+                patch["metadata"] = json!({ "resourceVersion": rv });
+            }
+            let res = api
+                .patch(
+                    &req.target.name,
+                    &PatchParams::default(),
+                    &Patch::Merge(&patch),
+                )
+                .await
+                .map_err(KubeError::from_kube)?;
+            res.metadata.resource_version
+        }
+        MutationKind::ApplyYaml => {
+            let yaml_str = req
+                .yaml_content
+                .as_deref()
+                .ok_or_else(|| KubeError::InvalidInput("YAML payload is required".into()))?;
+            let parsed: Value = serde_yaml_ng::from_str(yaml_str)
+                .map_err(|e| KubeError::InvalidInput(format!("Invalid YAML syntax: {e}")))?;
+            let res = api
+                .patch(
+                    &req.target.name,
+                    &PatchParams::apply("isakoso"),
+                    &Patch::Apply(&parsed),
+                )
+                .await
+                .map_err(KubeError::from_kube)?;
+            res.metadata.resource_version
+        }
+        MutationKind::CreateYaml => {
+            let yaml_str = req
+                .yaml_content
+                .as_deref()
+                .ok_or_else(|| KubeError::InvalidInput("YAML payload is required".into()))?;
+            let parsed: Value = serde_yaml_ng::from_str(yaml_str)
+                .map_err(|e| KubeError::InvalidInput(format!("Invalid YAML syntax: {e}")))?;
+            let dyn_obj: DynamicObject = serde_json::from_value(parsed).map_err(|e| {
+                KubeError::InvalidInput(format!("Invalid Kubernetes manifest: {e}"))
+            })?;
+            let res = api
+                .create(&PostParams::default(), &dyn_obj)
+                .await
+                .map_err(KubeError::from_kube)?;
+            res.metadata.resource_version
+        }
+        MutationKind::RolloutUndo => {
+            return Err(KubeError::InvalidInput(
+                "Rollout undo requires selecting a specific ReplicaSet revision.".into(),
+            ));
+        }
+    };
+
+    let action_label = match req.mutation_kind {
+        MutationKind::Scale => format!(
+            "Scaled {} '{}' to {} replicas",
+            req.target.kind,
+            req.target.name,
+            req.desired_replicas.unwrap_or(1).max(0)
+        ),
+        MutationKind::Restart => format!("Restarted {} '{}'", req.target.kind, req.target.name),
+        MutationKind::Delete => format!("Deleted {} '{}'", req.target.kind, req.target.name),
+        MutationKind::PatchConfigMap => format!("Updated ConfigMap '{}'", req.target.name),
+        MutationKind::ApplyYaml => {
+            format!("Applied YAML to {} '{}'", req.target.kind, req.target.name)
+        }
+        MutationKind::CreateYaml => {
+            format!("Created {} '{}' from YAML", req.target.kind, req.target.name)
+        }
+        MutationKind::SuspendCronJob => format!("Suspended CronJob '{}'", req.target.name),
+        MutationKind::ResumeCronJob => format!("Resumed CronJob '{}'", req.target.name),
+        MutationKind::RolloutUndo => format!("Rolled back {} '{}'", req.target.kind, req.target.name),
+    };
+
+    Ok(ActionExecutionResult {
+        activity_id: Uuid::new_v4().to_string(),
+        correlation_id: Uuid::new_v4().to_string(),
+        succeeded: true,
+        message: action_label,
+        error: None,
+        updated_resource_version: updated_rv,
+    })
+}
+
+pub fn diff_string_maps(
+    prefix: &str,
+    old_map: &BTreeMap<String, String>,
+    new_map: &BTreeMap<String, String>,
+) -> Vec<SemanticDiffLine> {
+    let mut lines = Vec::new();
+    for (k, old_v) in old_map {
+        match new_map.get(k) {
+            None => lines.push(SemanticDiffLine {
+                kind: DiffLineKind::Removed,
+                path: format!("{prefix}.{k}"),
+                old_value: Some(old_v.clone()),
+                new_value: None,
+                display: format!("- {prefix}.{k} = {old_v}"),
+            }),
+            Some(new_v) if new_v != old_v => lines.push(SemanticDiffLine {
+                kind: DiffLineKind::Modified,
+                path: format!("{prefix}.{k}"),
+                old_value: Some(old_v.clone()),
+                new_value: Some(new_v.clone()),
+                display: format!("~ {prefix}.{k}: {old_v} -> {new_v}"),
+            }),
+            _ => {}
+        }
+    }
+    for (k, new_v) in new_map {
+        if !old_map.contains_key(k) {
+            lines.push(SemanticDiffLine {
+                kind: DiffLineKind::Added,
+                path: format!("{prefix}.{k}"),
+                old_value: None,
+                new_value: Some(new_v.clone()),
+                display: format!("+ {prefix}.{k} = {new_v}"),
+            });
+        }
+    }
+    lines
+}
+
+pub fn split_api_version(api_version: &str) -> (String, String) {
+    match api_version.split_once('/') {
+        Some((g, v)) => (g.to_string(), v.to_string()),
+        None => (String::new(), api_version.to_string()),
+    }
+}
+
+pub fn standard_descriptors() -> Vec<ApiResourceDescriptor> {
+    let defs: &[(&str, &str, &str, &str, bool, &str)] = &[
+        ("", "v1", "Node", "nodes", false, "Cluster"),
+        ("", "v1", "Namespace", "namespaces", false, "Cluster"),
+        ("", "v1", "Pod", "pods", true, "Workloads"),
+        ("apps", "v1", "Deployment", "deployments", true, "Workloads"),
+        ("apps", "v1", "ReplicaSet", "replicasets", true, "Workloads"),
+        (
+            "apps",
+            "v1",
+            "StatefulSet",
+            "statefulsets",
+            true,
+            "Workloads",
+        ),
+        ("apps", "v1", "DaemonSet", "daemonsets", true, "Workloads"),
+        ("batch", "v1", "Job", "jobs", true, "Workloads"),
+        ("batch", "v1", "CronJob", "cronjobs", true, "Workloads"),
+        ("", "v1", "Service", "services", true, "Network"),
+        (
+            "networking.k8s.io",
+            "v1",
+            "Ingress",
+            "ingresses",
+            true,
+            "Network",
+        ),
+        (
+            "networking.k8s.io",
+            "v1",
+            "NetworkPolicy",
+            "networkpolicies",
+            true,
+            "Network",
+        ),
+        ("", "v1", "ConfigMap", "configmaps", true, "Configuration"),
+        ("", "v1", "Secret", "secrets", true, "Configuration"),
+        (
+            "",
+            "v1",
+            "PersistentVolumeClaim",
+            "persistentvolumeclaims",
+            true,
+            "Storage",
+        ),
+        (
+            "",
+            "v1",
+            "PersistentVolume",
+            "persistentvolumes",
+            false,
+            "Storage",
+        ),
+        (
+            "storage.k8s.io",
+            "v1",
+            "StorageClass",
+            "storageclasses",
+            false,
+            "Storage",
+        ),
+        (
+            "",
+            "v1",
+            "ServiceAccount",
+            "serviceaccounts",
+            true,
+            "Access",
+        ),
+        (
+            "rbac.authorization.k8s.io",
+            "v1",
+            "Role",
+            "roles",
+            true,
+            "Access",
+        ),
+        (
+            "rbac.authorization.k8s.io",
+            "v1",
+            "ClusterRole",
+            "clusterroles",
+            false,
+            "Access",
+        ),
+        (
+            "rbac.authorization.k8s.io",
+            "v1",
+            "RoleBinding",
+            "rolebindings",
+            true,
+            "Access",
+        ),
+        (
+            "rbac.authorization.k8s.io",
+            "v1",
+            "ClusterRoleBinding",
+            "clusterrolebindings",
+            false,
+            "Access",
+        ),
+        ("", "v1", "Event", "events", true, "Observe"),
+    ];
+    defs.iter()
+        .map(|(g, v, kind, plural, ns, cat)| ApiResourceDescriptor {
+            group: (*g).to_string(),
+            version: (*v).to_string(),
+            api_version: if g.is_empty() {
+                (*v).to_string()
+            } else {
+                format!("{g}/{v}")
+            },
+            kind: (*kind).to_string(),
+            plural: (*plural).to_string(),
+            namespaced: *ns,
+            verbs: vec![
+                "get".into(),
+                "list".into(),
+                "watch".into(),
+                "create".into(),
+                "update".into(),
+                "patch".into(),
+                "delete".into(),
+            ],
+            is_crd: false,
+            category: (*cat).to_string(),
+        })
+        .collect()
+}
+
+pub fn _unused_caps_marker(_: &ApiCapabilities) {}
