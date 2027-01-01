@@ -4,6 +4,7 @@ import { getApi } from '@/api/client';
 import { HealthBadge } from '@/components/StatusBadge';
 import { AiContextManifest } from '@/components/ai/AiContextManifest';
 import { AiAnalysisCard } from '@/components/ai/AiAnalysisCard';
+import { AiConversation } from '@/components/ai/AiConversation';
 import { useAiSession } from '@/components/ai/useAiSession';
 import { ResourceListView } from './ResourceListView';
 import type { InspectorTab } from '@/components/inspector/ResourceInspector';
@@ -268,6 +269,8 @@ export function RbacView({
               </div>
             )}
 
+            {aiReady && <AiConversation turns={aiSession.state.turns} onStartOver={() => void aiSession.clear()} />}
+
             {aiReady &&
               aiSession.state.manifest &&
               !aiSession.state.manifestConsumed &&
@@ -281,7 +284,7 @@ export function RbacView({
                   onSend={() =>
                     aiSession.state.manifest && void aiSession.sendManifest(aiSession.state.manifest)
                   }
-                  onCancel={() => void aiSession.clear()}
+                  onCancel={() => void aiSession.cancelQuestion()}
                 />
               )}
 
@@ -292,6 +295,7 @@ export function RbacView({
                 aiSession.state.errorDetail) && (
                 <AiAnalysisCard
                   title="RBAC Least-Privilege Diagnosis"
+                  question={aiSession.state.turns.length > 0 ? aiSession.state.question : null}
                   modelLabel={aiSession.state.manifest?.model}
                   endpointHost={aiSession.state.manifest?.endpointHost}
                   streaming={aiSession.state.streaming}
@@ -309,6 +313,7 @@ export function RbacView({
                   onStop={() => void aiSession.stopStream()}
                   onRegenerate={() => void aiSession.regenerate()}
                   onClear={() => void aiSession.clear()}
+                  onAsk={(question) => void aiSession.followUp(question)}
                   onPreviewDraftMutation={(req) => {
                     if (!context) return;
                     onPreviewMutation({

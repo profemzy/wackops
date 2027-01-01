@@ -5,6 +5,7 @@ import { HealthBadge } from '@/components/StatusBadge';
 import { RequestStateBanner } from '@/components/RequestStateBanner';
 import { AiContextManifest } from '@/components/ai/AiContextManifest';
 import { AiAnalysisCard } from '@/components/ai/AiAnalysisCard';
+import { AiConversation } from '@/components/ai/AiConversation';
 import { useAiSession } from '@/components/ai/useAiSession';
 import type {
   AiAvailability,
@@ -16,6 +17,7 @@ import type {
   IncidentReport,
   MutationRequest,
   NamespaceScope,
+  PrepareAiPromptRequest,
   RequestState,
   ResourceRef,
 } from '@/types/ipc';
@@ -80,7 +82,7 @@ export function IncidentLensView({
 }: IncidentLensViewProps) {
   const aiReady = aiAvailability === 'ready';
   const effectiveAiGen = aiGeneration ?? generation;
-  const aiSession = useAiSession(context?.id ?? null, effectiveAiGen);
+  const aiSession = useAiSession(context?.id ?? null, effectiveAiGen, scopeLabel(scope));
   const [state, setState] = useState<RequestState>('idle');
   const [report, setReport] = useState<IncidentReport | null>(null);
   const [error, setError] = useState<ErrorDetail | null>(null);
@@ -204,6 +206,17 @@ export function IncidentLensView({
   const totalHygiene = findings.filter((f) => f.category === 'hygiene').length;
 
   const gapNote = unread.length > 0 ? incidentGapNote(unread.map((u) => u.resource)) : null;
+  const askAboutIncidents = (question: string, followsUp = false) => {
+    if (!context) return;
+    const request: PrepareAiPromptRequest = {
+      contextId: context.id,
+      generation: effectiveAiGen,
+      taskKind: followsUp ? 'askQuestion' : 'diagnoseIncident',
+      userPrompt: [question, gapNote].filter(Boolean).join(' '),
+      attachments: [{ kind: 'incidents', findings: incidents }],
+    };
+    void aiSession.prepare(async () => ({ request, gaps: [], question }), { mode: followsUp ? 'followUp' : 'new' });
+  };
 
   const toggleRule = (rule: string) => {
     setCollapsedRules((prev) => ({ ...prev, [rule]: !prev[rule] }));
@@ -231,13 +244,9 @@ export function IncidentLensView({
               className="btn btn-ai"
               disabled={aiSession.state.preparing || aiSession.state.streaming}
               onClick={() =>
-                void aiSession.prepare({
-                  contextId: context.id,
-                  generation: effectiveAiGen,
-                  taskKind: 'diagnoseIncident',
-                  userPrompt: `Synthesize the ${incidents.length} active runtime incident(s) in ${scopeLabel(scope)}, group correlated failures, and prioritize safe investigation steps.${gapNote ? ` ${gapNote}` : ''}`,
-                  attachments: [{ kind: 'incidents', findings: incidents }],
-                })
+                askAboutIncidents(
+                  `Synthesize the ${incidents.length} active runtime incident(s) in ${scopeLabel(scope)}, group correlated failures, and prioritize safe investigation steps.`,
+                )
               }
             >
               <BrainCircuit size={14} aria-hidden="true" />
@@ -333,6 +342,8 @@ export function IncidentLensView({
         </div>
       )}
 
+      {aiReady && <AiConversation turns={aiSession.state.turns} onStartOver={() => void aiSession.clear()} />}
+
       {aiReady &&
         aiSession.state.manifest &&
         !aiSession.state.manifestConsumed &&
@@ -346,7 +357,7 @@ export function IncidentLensView({
             onSend={() =>
               aiSession.state.manifest && void aiSession.sendManifest(aiSession.state.manifest)
             }
-            onCancel={() => void aiSession.clear()}
+            onCancel={() => void aiSession.cancelQuestion()}
           />
         )}
 
@@ -357,6 +368,7 @@ export function IncidentLensView({
           aiSession.state.errorDetail) && (
           <AiAnalysisCard
             title={`Incident Synthesis (${scopeLabel(scope)})`}
+            question={aiSession.state.turns.length > 0 ? aiSession.state.question : null}
             modelLabel={aiSession.state.manifest?.model}
             endpointHost={aiSession.state.manifest?.endpointHost}
             streaming={aiSession.state.streaming}
@@ -374,6 +386,7 @@ export function IncidentLensView({
             onStop={() => void aiSession.stopStream()}
             onRegenerate={() => void aiSession.regenerate()}
             onClear={() => void aiSession.clear()}
+            onAsk={(question) => askAboutIncidents(question, true)}
             onClickCitation={(cite: AiCitation) => {
               if (cite.kind === 'resource' && cite.resourceKind && cite.resourceName) {
                 const match = findings.find(

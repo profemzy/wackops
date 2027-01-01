@@ -1,8 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { getApi } from '@/api/client';
+import type { AskedQuestion } from './evidence';
 import type {
   AiAnalysisStructuredResult,
   AiAnswerEnd,
+  AiAttachmentSpec,
+  AiConversationTurn,
   AiStreamEnvelope,
   AiTokenUsage,
   ContextId,
@@ -14,6 +17,14 @@ import type {
 } from '@/types/ipc';
 
 export interface AiSessionState {
+  /** The question of the current request and answer, without what the app adds to it. */
+  question: string | null;
+  /** Earlier questions and answers that the current question follows up on, oldest first. */
+  turns: AiConversationTurn[];
+  /** What a follow-up continues if the current question has no answer. */
+  kept: AiConversationTurn[];
+  /** How the evidence for the question was chosen, if it is about a resource. */
+  asked: AskedQuestion | null;
   preparing: boolean;
   /** What the answer would need but could not be read. */
   gaps: string[];
@@ -32,6 +43,10 @@ export interface AiSessionState {
 }
 
 const INITIAL_STATE: AiSessionState = {
+  question: null,
+  turns: [],
+  kept: [],
+  asked: null,
   preparing: false,
   gaps: [],
   manifest: null,
@@ -47,13 +62,46 @@ const INITIAL_STATE: AiSessionState = {
   startedGeneration: null,
 };
 
-export function useAiSession(contextId: ContextId | null, generation: Generation) {
+/** `same` repeats or changes the current request. `followUp` continues the conversation. */
+type PrepareMode = 'new' | 'followUp' | 'same';
+
+interface BuiltRequest {
+  request: PrepareAiPromptRequest;
+  gaps: string[];
+  question: string;
+  asked?: AskedQuestion;
+}
+
+/** The suggested questions become buttons when the answer is complete. */
+export function withoutSuggestedQuestions(answer: string): string {
+  return answer.replace(/(^|\n)(#{1,6} *|\*\*)ask next( questions)?[:* ]*(\n[\s\S]*)?$/i, '');
+}
+
+const answerOf = ({ result, streamText }: AiSessionState) =>
+  (result?.rawMarkdown || withoutSuggestedQuestions(streamText)).trim();
+
+/** The conversation with the current answer, if there is one. */
+function conversationOf(state: AiSessionState): AiConversationTurn[] {
+  const answer = answerOf(state);
+  if (!state.question || !answer) return state.kept;
+  const note = state.answerEnd === 'finished' ? '' : '\n\n(This answer is incomplete.)';
+  return [...state.turns, { question: state.question, answer: answer + note }];
+}
+
+/** `subject` is what the questions are about. Another one starts over. */
+export function useAiSession(contextId: ContextId | null, generation: Generation, subject = '') {
   const [state, setState] = useState<AiSessionState>(INITIAL_STATE);
   const streamIdRef = useRef<string | null>(null);
   const lastRequestRef = useRef<PrepareAiPromptRequest | null>(null);
   const activeContextRef = useRef<ContextId | null>(contextId);
   const activeGenRef = useRef<Generation>(generation);
   const runSeqRef = useRef(0);
+  const stateRef = useRef(state);
+  /** The last answer and its request, which come back if the next question is cancelled. */
+  const answeredRef = useRef<{ state: AiSessionState; request: PrepareAiPromptRequest | null } | null>(null);
+  /** The user's choice to hide names and addresses holds for the whole conversation. */
+  const scrubRef = useRef<boolean | null | undefined>(undefined);
+  stateRef.current = state;
 
   activeContextRef.current = contextId;
   activeGenRef.current = generation;
@@ -67,17 +115,24 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
     setState((prev) => (prev.streaming ? { ...prev, streaming: false } : prev));
   }, []);
 
-  // Cancel stream and clear volatile AI state on context switch or unmount
-  const prevCtxRef = useRef<ContextId | null>(contextId);
+  const clear = useCallback(async () => {
+    runSeqRef.current += 1;
+    lastRequestRef.current = null;
+    answeredRef.current = null;
+    scrubRef.current = undefined;
+    setState(INITIAL_STATE);
+    await stopStream();
+  }, [stopStream]);
+
+  // Cancel stream and clear volatile AI state when the context or subject changes
+  const subjectKey = `${contextId}\n${subject}`;
+  const prevSubjectRef = useRef(subjectKey);
   useEffect(() => {
-    if (prevCtxRef.current !== contextId) {
-      prevCtxRef.current = contextId;
-      runSeqRef.current += 1;
-      void stopStream();
-      lastRequestRef.current = null;
-      setState(INITIAL_STATE);
+    if (prevSubjectRef.current !== subjectKey) {
+      prevSubjectRef.current = subjectKey;
+      void clear();
     }
-  }, [contextId, stopStream]);
+  }, [subjectKey, clear]);
 
   useEffect(() => {
     return () => {
@@ -186,21 +241,27 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
 
   const prepare = useCallback(
     async (
-      request:
-        | PrepareAiPromptRequest
-        | (() => Promise<{ request: PrepareAiPromptRequest; gaps: string[] }>),
-      autoSendIfAllow = true,
+      request: PrepareAiPromptRequest | (() => Promise<BuiltRequest>),
+      { mode = 'new', autoSend = true }: { mode?: PrepareMode; autoSend?: boolean } = {},
     ) => {
       const seq = ++runSeqRef.current;
-      const isNew = typeof request === 'function';
-      lastRequestRef.current = isNew ? null : request;
+      const before = stateRef.current;
+      if (answerOf(before)) {
+        answeredRef.current = { state: { ...before, streaming: false }, request: lastRequestRef.current };
+      }
+      const kept = mode === 'new' ? [] : conversationOf(before);
+      const turns = mode === 'same' ? before.turns : kept;
+      if (mode === 'new') scrubRef.current = undefined;
+      lastRequestRef.current = mode === 'same' && typeof request !== 'function' ? request : null;
       await stopStream();
       if (seq !== runSeqRef.current) return null;
       setState((prev) => ({
         ...prev,
         preparing: true,
+        turns,
+        kept,
         // The manifest of an earlier question must not be sent in place of this one
-        ...(isNew ? { manifest: null, gaps: [] } : {}),
+        ...(mode === 'same' ? {} : { manifest: null, gaps: [], question: null, asked: null }),
         result: null,
         streamText: '',
         errorState: null,
@@ -211,14 +272,25 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
       }));
 
       try {
-        let req = request;
-        if (typeof req === 'function') {
-          const { request: built, gaps } = await req();
+        let req: PrepareAiPromptRequest;
+        if (mode === 'same' && typeof request !== 'function') {
+          req = request;
+        } else {
+          const built: BuiltRequest =
+            typeof request === 'function' ? await request() : { request, gaps: [], question: request.userPrompt };
           if (seq !== runSeqRef.current) return null;
-          setState((prev) => ({ ...prev, gaps }));
-          req = built;
-          lastRequestRef.current = built;
+          const { gaps, question, asked = null } = built;
+          setState((prev) => ({ ...prev, gaps, question, asked }));
+          const attachments: AiAttachmentSpec[] = built.request.attachments.filter((a) => a.kind !== 'conversation');
+          if (turns.length > 0) attachments.push({ kind: 'conversation', turns });
+          req = {
+            ...built.request,
+            attachments,
+            scrubNetworkAndPii: built.request.scrubNetworkAndPii ?? scrubRef.current,
+          };
+          lastRequestRef.current = req;
         }
+        scrubRef.current = req.scrubNetworkAndPii;
         const manifest = await getApi().prepareAiPrompt(req);
         if (seq !== runSeqRef.current) return null;
         setState((prev) => ({
@@ -227,7 +299,7 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
           manifest,
           manifestConsumed: false,
         }));
-        if (autoSendIfAllow && manifest.egressPolicy === 'allow') {
+        if (autoSend && manifest.egressPolicy === 'allow') {
           await sendManifest(manifest);
         }
         return manifest;
@@ -269,7 +341,7 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
           generation: activeGenRef.current,
           disabledAttachmentIds: Array.from(disabled),
         },
-        false,
+        { mode: 'same', autoSend: false },
       );
     },
     [prepare],
@@ -285,7 +357,7 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
           generation: activeGenRef.current,
           scrubNetworkAndPii: enabled,
         },
-        false,
+        { mode: 'same', autoSend: false },
       );
     },
     [prepare],
@@ -294,15 +366,32 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
   const regenerate = useCallback(async () => {
     const prevReq = lastRequestRef.current;
     if (!prevReq) return;
-    await prepare({ ...prevReq, generation: activeGenRef.current });
+    await prepare({ ...prevReq, generation: activeGenRef.current }, { mode: 'same' });
   }, [prepare]);
 
-  const clear = useCallback(async () => {
+  /** Asks another question about the same evidence. */
+  const followUp = useCallback(
+    async (question: string) => {
+      const base = lastRequestRef.current;
+      if (!base) return;
+      await prepare(
+        { ...base, generation: activeGenRef.current, taskKind: 'askQuestion', userPrompt: question },
+        { mode: 'followUp' },
+      );
+    },
+    [prepare],
+  );
+
+  /** Drops the question that is being prepared. The answer before it comes back. */
+  const cancelQuestion = useCallback(async () => {
+    const answered = answeredRef.current;
+    if (!answered) return clear();
     runSeqRef.current += 1;
-    lastRequestRef.current = null;
-    setState(INITIAL_STATE);
+    lastRequestRef.current = answered.request;
+    scrubRef.current ||= answered.request?.scrubNetworkAndPii;
+    setState({ ...answered.state, preparing: false });
     await stopStream();
-  }, [stopStream]);
+  }, [clear, stopStream]);
 
   const lastRequest = useCallback(() => lastRequestRef.current, []);
 
@@ -315,6 +404,8 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
     toggleAttachment,
     toggleScrubPii,
     regenerate,
+    followUp,
+    cancelQuestion,
     clear,
   };
 }

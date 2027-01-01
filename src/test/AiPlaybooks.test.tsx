@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { resetApiClient, setApiClientForTesting, type WackOpsApi } from '@/api/client';
 import { ResourceInspector, type InspectorAiTrigger } from '@/components/inspector/ResourceInspector';
-import { neighborhood } from '@/components/ai/evidence';
+import { buildResourceQuestion, neighborhood } from '@/components/ai/evidence';
 import { evidenceFor, playbooksFor } from '@/components/ai/playbooks';
 import type {
   AiStreamEnvelope,
@@ -166,7 +166,7 @@ describe('questions that fit the state of a Pod', () => {
         sidecar({ ready: false, state: 'Terminated', reason: 'Error' }),
       ]),
       'The work is done, but istio-proxy ended with Error',
-      ['api', false],
+      ['istio-proxy', false],
     ],
     [
       // What it does now explains why it does not stop, not an earlier crash
@@ -257,10 +257,16 @@ describe('questions that fit the state of a Pod', () => {
 });
 
 describe('questions for other resources', () => {
-  const workload = (health: 'warning' | 'danger', statusLabel: string, ready: number, updated: number) =>
+  const workload = (
+    health: 'warning' | 'danger',
+    statusLabel: string,
+    ready: number,
+    updated: number,
+    kind = 'Deployment',
+  ) =>
     playbooksFor(
-      'Deployment',
-      detailOf('Deployment', {
+      kind,
+      detailOf(kind, {
         health,
         statusLabel,
         replicasReady: ready,
@@ -277,6 +283,8 @@ describe('questions for other resources', () => {
     });
     expect(workload('warning', 'Progressing', 3, 1)?.label).toBe('Why is the rollout not done?');
     expect(workload('danger', 'Unavailable', 0, 3)?.label).toBe('Why is it down?');
+    // It has no rollout, and its updated Pods are the ready ones
+    expect(workload('warning', 'Progressing', 1, 1, 'ReplicaSet')?.label).toBe('Why are replicas not ready?');
     expect(workload('warning', 'Progressing', 1, 3)).toMatchObject({
       label: 'Why are replicas not ready?',
       reason: 'Status: Progressing, 1 of 3 ready',
@@ -579,6 +587,12 @@ describe('ready-made questions in the details panel', () => {
     await waitFor(() => expect(prepare).toHaveBeenCalledTimes(1));
     expect(kinds(prepare.mock.lastCall![0])).toContain('topologyNeighborhood');
     expect(prepare.mock.lastCall![0].userPrompt).toContain('The pods could not be read');
+
+    // The same question again is about the same things
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Prepare' })).toBeEnabled());
+    ask('Prepare');
+    await waitFor(() => expect(prepare).toHaveBeenCalledTimes(2));
+    expect(prepare.mock.lastCall![0]).toEqual(prepare.mock.calls[0]![0]);
   });
   const setupSecret = async () => {
     const { prepare } = await setup(detailOf('Secret'));
@@ -661,6 +675,7 @@ describe('ready-made questions in the details panel', () => {
               rootCauseHypotheses: [],
               recommendedChecks: [],
               citations: [cite],
+              followUps: [],
               drafts: [],
               rawMarkdown: 'It panics [Log L7].',
               structuredModeUsed: 'markdown',
@@ -689,6 +704,236 @@ describe('ready-made questions in the details panel', () => {
     await waitFor(() => expect(fetchPodLogs).toHaveBeenLastCalledWith(...cited.with(3, 'proxy')));
     ask('Log L7');
     await waitFor(() => expect(fetchPodLogs).toHaveBeenLastCalledWith(...cited));
+  });
+
+  describe('conversation', () => {
+    type Payload = AiStreamEnvelope['payload'];
+    const completed = (rawMarkdown: string, followUps: string[] = []) =>
+      ({
+        type: 'completed',
+        result: { summary: '', citations: [], drafts: [], followUps, rawMarkdown },
+        usage: null,
+        durationMs: 1,
+        end: 'finished',
+      }) as unknown as Payload;
+    /** Every question gets the next answer. */
+    const chat = (...answers: Payload[]): Partial<WackOpsApi> => ({
+      sendAiPrompt: async (_id, onEvent) => {
+        onEvent({ streamId: 's', contextId: 'ctx-1', generation: 1, payload: answers.shift()! } as AiStreamEnvelope);
+        return 's';
+      },
+      stopLogStream: async () => {},
+    });
+    const start = async (api: Partial<WackOpsApi>, trigger?: InspectorAiTrigger) => {
+      const asked: PrepareAiPromptRequest[] = [];
+      const fetchPodLogs = vi.fn(async () => [{ seq: 1, timestamp: null, text: 'panic: no database' }]);
+      await setup(
+        crashing,
+        {
+          fetchPodLogs,
+          prepareAiPrompt: async (req) => {
+            asked.push(req);
+            return manifestOf(req, 'allow');
+          },
+          ...api,
+        },
+        trigger,
+      );
+      return { asked, fetchPodLogs };
+    };
+    const turnsOf = (req: PrepareAiPromptRequest | undefined) =>
+      req?.attachments.flatMap((a) => (a.kind === 'conversation' ? a.turns : []));
+    const earlier = () => screen.queryByRole('region', { name: 'Earlier in this conversation' });
+    const box = () => screen.getByLabelText('Ask AI about this resource');
+    const type = (value: string) => {
+      fireEvent.change(box(), { target: { value } });
+      ask('Prepare');
+    };
+
+    it('asks a suggested question with the earlier answer and fresh logs, and then a typed one', async () => {
+      const { asked, fetchPodLogs } = await start(
+        chat(completed('No database.', ['Is the Service up?']), completed('It is not.'), completed('Start it.'), completed('Started.')),
+      );
+      fireEvent.click(await screen.findByRole('button', { name: /Why does it crash/ }));
+      const next = within(await screen.findByRole('group', { name: 'Ask next' }));
+      expect(earlier()).not.toBeInTheDocument();
+      const first = asked[0]!.userPrompt;
+      // The question moves to its answer, and the box is free for the next one
+      await waitFor(() => expect(box()).toHaveValue(''));
+      expect(screen.getByText(first)).toHaveClass('ai-question');
+
+      const button = next.getByRole('button', { name: 'Is the Service up?' });
+      button.focus();
+      fireEvent.click(button);
+      await screen.findByText('It is not.');
+      // The button is gone, but not the place of the keyboard
+      expect(within(earlier()!).getByText(first)).toHaveFocus();
+      expect(asked[1]).toMatchObject({ taskKind: 'askQuestion', userPrompt: 'Is the Service up?' });
+      expect(kinds(asked[1]!)).toEqual([
+        'resourceSummary',
+        'resourceEvents',
+        'resourceYaml',
+        'podLogs',
+        'conversation',
+      ]);
+      expect(fetchPodLogs).toHaveBeenCalledTimes(2);
+      const turns = [{ question: first, answer: 'No database.' }];
+      expect(turnsOf(asked[1])).toEqual(turns);
+      expect(within(earlier()!).getByText(first)).toBeInTheDocument();
+
+      type('What now?');
+      await screen.findByText('Start it.');
+      expect(turnsOf(asked[2])).toEqual([...turns, { question: 'Is the Service up?', answer: 'It is not.' }]);
+
+      // The same request again, without its own answer
+      fireEvent.click(screen.getByRole('button', { name: 'Regenerate' }));
+      await waitFor(() => expect(asked).toHaveLength(4));
+      expect(asked[3]).toEqual(asked[2]);
+      await screen.findByText('Started.');
+      expect(within(earlier()!).getAllByRole('group')).toHaveLength(2);
+    });
+
+    it.each(['a ready-made question', 'New conversation', 'Clear AI analysis'])('forgets everything with %s', async (way) => {
+      const { asked } = await start(chat(completed('One.', ['Go on?']), completed('Two.'), completed('Three.')));
+      fireEvent.click(await screen.findByRole('button', { name: /Why does it crash/ }));
+      fireEvent.click(await screen.findByRole('button', { name: 'Go on?' }));
+      await screen.findByText('Two.');
+      if (way === 'a ready-made question') {
+        ask(/Why does it crash/);
+      } else {
+        ask(way);
+        await waitFor(() => expect(screen.queryByText('Two.')).not.toBeInTheDocument());
+        type('Something else?');
+      }
+      await screen.findByText('Three.');
+      expect(earlier()).not.toBeInTheDocument();
+      expect(turnsOf(asked[2])).toEqual([]);
+    });
+
+    it('keeps the conversation if a question is cancelled', async () => {
+      let hold: Promise<void> = Promise.resolve();
+      const asked: PrepareAiPromptRequest[] = [];
+      await start({
+        ...chat(completed('One.'), completed('Two.')),
+        prepareAiPrompt: async (req) => {
+          asked.push(req);
+          await hold;
+          return manifestOf(req, 'allow');
+        },
+      });
+      fireEvent.click(await screen.findByRole('button', { name: /Why does it crash/ }));
+      await screen.findByText('One.');
+      hold = new Promise(() => {});
+      type('Never mind');
+      await waitFor(() => expect(asked).toHaveLength(2));
+      ask('Cancel');
+      // The answer is back, also after it was to be replaced
+      expect(screen.getByText('One.')).toBeInTheDocument();
+      expect(earlier()).not.toBeInTheDocument();
+      ask('Regenerate');
+      await waitFor(() => expect(asked).toHaveLength(3));
+      expect(screen.queryByText('One.')).not.toBeInTheDocument();
+      ask('Cancel');
+      expect(screen.getByText('One.')).toBeInTheDocument();
+      hold = Promise.resolve();
+      type('And now?');
+      await screen.findByText('Two.');
+      expect(turnsOf(asked[3])!.map((t) => t.answer)).toEqual(['One.']);
+    });
+
+    it('keeps the conversation if an answer could not be replaced', async () => {
+      const failed = { type: 'error', state: 'error', error: { code: 'X', message: 'gone' }, partialText: '' };
+      const { asked } = await start(chat(completed('One.'), failed as unknown as Payload, completed('Three.')));
+      fireEvent.click(await screen.findByRole('button', { name: /Why does it crash/ }));
+      await screen.findByText('One.');
+      ask('Regenerate');
+      await screen.findByText(/gone/);
+      type('And now?');
+      await screen.findByText('Three.');
+      expect(turnsOf(asked[2])!.map((t) => t.answer)).toEqual(['One.']);
+    });
+
+    it('follows up on a stopped answer, without the suggestions that are not shown', async () => {
+      const text = 'It panics.\n\n### Ask next door\nOK\n\n**Ask next:**\n- Why';
+      const stopped = { type: 'cancelled', partialText: text } as Payload;
+      const { asked } = await start(chat(stopped, completed('Two.')));
+      fireEvent.click(await screen.findByRole('button', { name: /Why does it crash/ }));
+      await screen.findByText('It panics.');
+      expect(screen.getByText('Ask next door')).toBeInTheDocument();
+      expect(screen.queryByText(/Ask next:/)).not.toBeInTheDocument();
+      type('Shorter please');
+      await screen.findByText('Two.');
+      expect(turnsOf(asked[1])!.map((t) => t.answer.trim())).toEqual([
+        'It panics.\n\n### Ask next door\nOK\n\n(This answer is incomplete.)',
+      ]);
+    });
+
+    it('reads the logs that the first question was about again', async () => {
+      const lines = [{ seq: 3, timestamp: null, text: 'old' }];
+      const { asked, fetchPodLogs } = await start(chat(completed('One.'), completed('Two.')), {
+        seq: 1,
+        taskKind: 'analyzeLogs',
+        prompt: 'Explain these logs',
+        extraAttachments: [
+          { kind: 'podLogs', namespace: 'shop', podName: 'api-0', container: 'proxy', previous: false, lines },
+        ],
+      });
+      await screen.findByText('One.');
+      expect(fetchPodLogs).not.toHaveBeenCalled();
+      // Also if the text box was emptied by hand before
+      fireEvent.change(box(), { target: { value: 'x' } });
+      fireEvent.change(box(), { target: { value: '' } });
+      type('Is it better now?');
+      await screen.findByText('Two.');
+      expect(fetchPodLogs.mock.calls).toEqual([['ctx-1', 'shop', 'api-0', 'proxy', false, true, 200]]);
+      expect(kinds(asked[1]!).filter((k) => k === 'podLogs')).toHaveLength(1);
+    });
+
+    it('keeps names and addresses hidden for the whole conversation', async () => {
+      const asked: PrepareAiPromptRequest[] = [];
+      await start({
+        ...chat(completed('One.'), completed('Two.')),
+        prepareAiPrompt: async (req) => {
+          asked.push(req);
+          return manifestOf(req, 'ask');
+        },
+      });
+      fireEvent.click(await screen.findByRole('button', { name: /Why does it crash/ }));
+      fireEvent.click(await screen.findByRole('checkbox'));
+      await waitFor(() => expect(asked).toHaveLength(2));
+      await waitFor(() => expect(screen.getByRole('button', { name: 'Send to ai.example' })).toBeEnabled());
+      ask('Send to ai.example');
+      await screen.findByText('One.');
+      type('And now?');
+      await waitFor(() => expect(asked).toHaveLength(3));
+      expect(asked[2]).toMatchObject({ userPrompt: 'And now?', scrubNetworkAndPii: asked[1]!.scrubNetworkAndPii });
+      expect(asked[1]!.scrubNetworkAndPii).toBe(true);
+      // Also after a question that was not sent
+      fireEvent.click(await screen.findByRole('button', { name: 'Dismiss' }));
+      type('And then?');
+      await waitFor(() => expect(asked).toHaveLength(4));
+      expect(asked[3]).toMatchObject({ userPrompt: 'And then?', scrubNetworkAndPii: true });
+      // A new conversation has the default again
+      fireEvent.click(await screen.findByRole('button', { name: 'Dismiss' }));
+      ask(/Why does it crash/);
+      await waitFor(() => expect(asked).toHaveLength(5));
+      expect(asked[4]!.scrubNetworkAndPii).toBeUndefined();
+    });
+  });
+
+  it.each([
+    ['Node', { kind: 'allNamespaces' }],
+    ['Service', { kind: 'single', namespace: 'shop' }],
+    ['Widget', null],
+  ])('reads the connections of a %s where the map knows them', async (kind, scope) => {
+    const detail = detailOf(kind);
+    const target = { ...detail.summary.resourceRef, namespace: kind === 'Node' ? null : 'shop' };
+    detail.summary.resourceRef = target;
+    const getDependencyGraph = vi.fn(async (..._args: unknown[]) => graphOf(target));
+    setApiClientForTesting(graphApi(getDependencyGraph) as WackOpsApi);
+    const question = { taskKind: 'analyzeBlastRadius' as const, prompt: 'Who needs it?', neighbors: true };
+    await buildResourceQuestion({ target, detail, generation: 1, question });
+    expect(getDependencyGraph.mock.calls.map((call) => call[2])).toEqual(scope ? [scope] : []);
   });
 
   it('does not ask for a resource that was left while its logs were read', async () => {

@@ -123,11 +123,24 @@ async function readNeighbors(target: ResourceRef, generation: Generation): Promi
   }
 }
 
+export interface ResourceQuestionSpec extends Pick<AiPlaybook, 'taskKind' | 'prompt' | 'neighbors' | 'withoutLogs'> {
+  /** Read these logs, whatever the state of the Pod calls for. */
+  logs?: LogSource;
+}
+
+/** A question with what was added to it, so that the next one can build on it. */
+export interface AskedQuestion {
+  question: ResourceQuestionSpec;
+  extraAttachments: AiAttachmentSpec[];
+  includeYaml: boolean;
+  followsUp: boolean;
+}
+
 interface ResourceQuestion {
   target: ResourceRef;
   detail: ResourceDetail | null;
   generation: Generation;
-  question: Pick<AiPlaybook, 'taskKind' | 'prompt' | 'neighbors' | 'withoutLogs'>;
+  question: ResourceQuestionSpec;
   extraAttachments?: AiAttachmentSpec[];
   includeYaml?: boolean;
 }
@@ -143,7 +156,7 @@ export async function buildResourceQuestion({
   question,
   extraAttachments = [],
   includeYaml = true,
-}: ResourceQuestion): Promise<{ request: PrepareAiPromptRequest; gaps: string[] }> {
+}: ResourceQuestion): Promise<{ request: PrepareAiPromptRequest; gaps: string[]; question: string }> {
   const known =
     detail ??
     (await getApi()
@@ -151,9 +164,10 @@ export async function buildResourceQuestion({
       .then((res) => res.data)
       .catch(() => null));
   const needs = known ? evidenceFor(known, question) : { logs: undefined, neighbors: question.neighbors };
+  const logs = question.logs ?? needs.logs;
   const has = (kind: AiAttachmentSpec['kind']) => extraAttachments.some((a) => a.kind === kind);
   const read = await Promise.all([
-    ...(needs.logs && !has('podLogs') ? [readLogs(target, needs.logs)] : []),
+    ...(logs && !has('podLogs') ? [readLogs(target, logs)] : []),
     ...(needs.neighbors && !has('topologyNeighborhood') ? [readNeighbors(target, generation)] : []),
   ]);
   const gaps = read.flatMap((r) => r.gaps);
@@ -173,6 +187,7 @@ export async function buildResourceQuestion({
         ...extraAttachments,
       ],
     },
+    question: question.prompt,
     gaps: gaps.map((g) => (g.detail ? `${g.what} ${g.detail}` : g.what)),
   };
 }

@@ -3468,6 +3468,59 @@ dialog::backdrop {
   font-weight: 400;
 }
 
+.ai-question {
+  margin: 0;
+  font-size: 0.8rem;
+  color: var(--wackops-ink-muted);
+  overflow-wrap: anywhere;
+}
+
+.ai-next,
+.ai-turns {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.ai-next > span,
+.ai-turns-header {
+  font-size: 0.73rem;
+  font-weight: 600;
+  color: var(--wackops-ink-muted);
+}
+
+.ai-next > .btn {
+  height: auto;
+  padding: 5px 10px;
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.ai-turns {
+  align-items: stretch;
+}
+
+.ai-turns-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ai-turn {
+  border: 1px solid var(--wackops-border-subtle);
+  border-radius: var(--wackops-radius-md);
+  padding: 6px 10px;
+  font-size: 0.8rem;
+}
+
+.ai-turn > summary {
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
 .ai-card {
   background: var(--wackops-bg-surface);
   border: 1px solid color-mix(in oklab, var(--wackops-ai-border) 42%, var(--wackops-border-subtle));

@@ -34,7 +34,8 @@ import { AiContextManifest } from '@/components/ai/AiContextManifest';
 import { AiAnalysisCard, formatShellCommand } from '@/components/ai/AiAnalysisCard';
 import { useAiSession } from '@/components/ai/useAiSession';
 import { AiPlaybooks } from '@/components/ai/AiPlaybooks';
-import { buildResourceQuestion } from '@/components/ai/evidence';
+import { AiConversation } from '@/components/ai/AiConversation';
+import { buildResourceQuestion, type AskedQuestion } from '@/components/ai/evidence';
 import { playbooksFor, type AiPlaybook, type LogSource } from '@/components/ai/playbooks';
 import { GpuDetailsCard } from './GpuDetailsCard';
 import { YamlViewer } from './YamlViewer';
@@ -148,7 +149,7 @@ export function ResourceInspector({
   const effectiveAiGen = aiGeneration ?? generation;
   const aiSession = useAiSession(target?.contextId ?? null, effectiveAiGen);
   const [aiPromptInput, setAiPromptInput] = useState('');
-  const [aiTemplate, setAiTemplate] = useState<AiPlaybook | null>(null);
+  const [aiAsked, setAiAsked] = useState<AskedQuestion | null>(null);
   const [citedLogs, setCitedLogs] = useState<(LogSource & { jump: number }) | null>(null);
   const [splitEvidence, setSplitEvidence] = useState(false);
   const [splitEvidenceTab, setSplitEvidenceTab] = useState<'logs' | 'yaml' | 'events'>('yaml');
@@ -269,7 +270,7 @@ export function ResourceInspector({
       prevTargetIdentityRef.current = targetIdentity;
       void aiSession.clear();
       setAiPromptInput('');
-      setAiTemplate(null);
+      setAiAsked(null);
       setYamlExternalDraft(null);
       setExecPrefill(null);
       setCitationReturn(null);
@@ -308,23 +309,26 @@ export function ResourceInspector({
     }
   }, [target, targetIdentity, requestedTab, tabRequestSeq, aiReady]);
 
+  // The card shows the question with its answer, so the box is free for the next one
+  const { result: aiResult, question: aiQuestion } = aiSession.state;
+  useEffect(() => {
+    if (aiResult) setAiPromptInput((text) => (text === aiQuestion ? '' : text));
+  }, [aiResult, aiQuestion]);
+
   // Handle external AI triggers (from Incident Lens / Dependency Map / Ctrl+Shift+A)
   useEffect(() => {
     if (!aiReady || !target || !aiTrigger) return;
     if (aiTrigger.seq <= handledAiTriggerSeqRef.current) return;
     handledAiTriggerSeqRef.current = aiTrigger.seq;
     setTab('ai');
-    setAiPromptInput(aiTrigger.prompt);
-    setAiTemplate(null);
-    void aiSession.prepare(() =>
-      buildResourceQuestion({
-        target,
-        detail: null,
-        generation: effectiveAiGen,
-        question: aiTrigger,
-        extraAttachments: aiTrigger.extraAttachments,
-      }),
-    );
+    const { taskKind, prompt, neighbors, extraAttachments = [] } = aiTrigger;
+    const asked = { question: { taskKind, prompt, neighbors }, extraAttachments, includeYaml: true, followsUp: false };
+    setAiPromptInput(prompt);
+    setAiAsked(asked);
+    void aiSession.prepare(async () => ({
+      ...(await buildResourceQuestion({ ...asked, target, detail: null, generation: effectiveAiGen })),
+      asked,
+    }));
   }, [aiReady, target, aiTrigger, effectiveAiGen, aiSession]);
 
   if (!target) return null;
@@ -375,35 +379,59 @@ export function ResourceInspector({
     </div>
   );
 
+  const askResource = (asked: AskedQuestion) => {
+    if (!aiReady) return;
+    setTab('ai');
+    setAiPromptInput(asked.question.prompt);
+    setAiAsked(asked);
+    void aiSession.prepare(
+      async () => ({
+        ...(await buildResourceQuestion({ ...asked, target: resolvedRef, detail, generation: effectiveAiGen })),
+        asked,
+      }),
+      { mode: asked.followsUp ? 'followUp' : 'new' },
+    );
+  };
   const triggerResourceAi = (
     taskKind: AiTaskKind,
     prompt: string,
     extraAttachments: AiAttachmentSpec[] = [],
     includeYaml = true,
-    template: AiPlaybook | null = null,
-  ) => {
-    if (!aiReady) return;
-    setTab('ai');
-    setAiPromptInput(prompt);
-    setAiTemplate(template);
-    void aiSession.prepare(() =>
-      buildResourceQuestion({
-        target: resolvedRef,
-        detail,
-        generation: effectiveAiGen,
-        question: { ...template, taskKind, prompt },
-        extraAttachments,
-        includeYaml,
-      }),
-    );
+  ) => askResource({ question: { taskKind, prompt }, extraAttachments, includeYaml, followsUp: false });
+  const askTemplate = ({ taskKind, prompt, neighbors, withoutLogs }: AiPlaybook) =>
+    askResource({
+      question: { taskKind, prompt, neighbors, withoutLogs },
+      extraAttachments: [],
+      includeYaml: true,
+      followsUp: false,
+    });
+  // Keeps the connections and the choice of logs, and reads them again
+  const askFollowUp = (prompt: string) => {
+    const base = aiSession.state.asked ?? aiAsked;
+    const extra = base?.extraAttachments ?? [];
+    const shown = extra.find((a) => a.kind === 'podLogs');
+    askResource({
+      question: {
+        taskKind: 'askQuestion',
+        prompt,
+        neighbors: base?.question.neighbors,
+        logs: shown?.container
+          ? { container: shown.container, previous: shown.previous ?? false }
+          : base?.question.logs,
+      },
+      extraAttachments: extra.filter((a) => a.kind !== 'podLogs'),
+      includeYaml: true,
+      followsUp: true,
+    });
   };
-  const askTemplate = (template: AiPlaybook) =>
-    triggerResourceAi(template.taskKind, template.prompt, [], true, template);
-  // An edited template still gets the connected resources. It may ask something else now, so it gets logs again.
   const askTyped = () => {
     const prompt = aiPromptInput.trim();
-    if (aiTemplate?.prompt === prompt) askTemplate(aiTemplate);
-    else triggerResourceAi('askQuestion', prompt, [], true, aiTemplate && { ...aiTemplate, withoutLogs: false });
+    if (aiAsked?.question.prompt === prompt) askResource(aiAsked);
+    else askFollowUp(prompt);
+  };
+  const startOver = () => {
+    setAiAsked(null);
+    void aiSession.clear();
   };
   const aiBusy = aiSession.state.preparing || aiSession.state.streaming;
 
@@ -1482,7 +1510,7 @@ export function ResourceInspector({
                     value={aiPromptInput}
                     onChange={(e) => {
                       setAiPromptInput(e.target.value);
-                      if (!e.target.value.trim()) setAiTemplate(null);
+                      if (!e.target.value.trim()) setAiAsked(null);
                     }}
                     onKeyDown={(e) => {
                       if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && aiPromptInput.trim()) {
@@ -1506,7 +1534,7 @@ export function ResourceInspector({
                 <div className="ai-preparing">
                   <span role="status">{aiSession.state.preparing && 'Reading what the answer needs...'}</span>
                   {aiSession.state.preparing && (
-                    <button type="button" className="btn btn-quiet" onClick={() => void aiSession.clear()}>
+                    <button type="button" className="btn btn-quiet" onClick={() => void aiSession.cancelQuestion()}>
                       Cancel
                     </button>
                   )}
@@ -1522,6 +1550,8 @@ export function ResourceInspector({
                   </div>
                 )}
 
+                <AiConversation turns={aiSession.state.turns} onStartOver={startOver} />
+
                 {aiSession.state.manifest &&
                   !aiSession.state.manifestConsumed &&
                   !aiSession.state.streaming &&
@@ -1534,7 +1564,7 @@ export function ResourceInspector({
                     onSend={() =>
                       aiSession.state.manifest && void aiSession.sendManifest(aiSession.state.manifest)
                     }
-                    onCancel={() => void aiSession.clear()}
+                    onCancel={() => void aiSession.cancelQuestion()}
                   />
                 )}
 
@@ -1544,6 +1574,7 @@ export function ResourceInspector({
                   aiSession.state.errorDetail) && (
                   <AiAnalysisCard
                     title={`${effectiveKind}/${target.name}`}
+                    question={aiSession.state.question}
                     modelLabel={aiSession.state.manifest?.model}
                     endpointHost={aiSession.state.manifest?.endpointHost}
                     streaming={aiSession.state.streaming}
@@ -1561,7 +1592,8 @@ export function ResourceInspector({
                     gitOpsOwner={gitOpsOwner}
                     onStop={() => void aiSession.stopStream()}
                     onRegenerate={() => void aiSession.regenerate()}
-                    onClear={() => void aiSession.clear()}
+                    onClear={startOver}
+                    onAsk={askFollowUp}
                     onClickCitation={handleCitationJump}
                     onOpenYamlDraft={
                       effectiveKind !== 'Secret'

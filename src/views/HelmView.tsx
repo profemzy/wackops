@@ -6,6 +6,7 @@ import { HealthBadge } from '@/components/StatusBadge';
 import { RequestStateBanner } from '@/components/RequestStateBanner';
 import { AiContextManifest } from '@/components/ai/AiContextManifest';
 import { AiAnalysisCard } from '@/components/ai/AiAnalysisCard';
+import { AiConversation } from '@/components/ai/AiConversation';
 import { useAiSession } from '@/components/ai/useAiSession';
 import type {
   AiAvailability,
@@ -56,7 +57,6 @@ export function HelmView({
 }: HelmViewProps) {
   const aiReady = aiAvailability === 'ready';
   const effectiveAiGen = aiGeneration ?? generation;
-  const aiSession = useAiSession(context?.id ?? null, effectiveAiGen);
   const [state, setState] = useState<RequestState>('idle');
   const [result, setResult] = useState<HelmListResult | null>(null);
   const [error, setError] = useState<ErrorDetail | null>(null);
@@ -66,12 +66,16 @@ export function HelmView({
   const [fromRev, setFromRev] = useState<number | null>(null);
   const [toRev, setToRev] = useState<number | null>(null);
   const [revDiff, setRevDiff] = useState<HelmRevisionDiff | null>(null);
+  const aiSession = useAiSession(
+    context?.id ?? null,
+    effectiveAiGen,
+    `${selected?.namespace}/${selected?.name} ${selected?.revision} ${fromRev} ${toRev}`,
+  );
   const [loadingDiff, setLoadingDiff] = useState(false);
   const searchInputRef = useRef<HTMLInputElement>(null);
 
   // Load revision history when a Helm release is selected
   useEffect(() => {
-    void aiSession.clear();
     setRevisions([]);
     setFromRev(null);
     setToRev(null);
@@ -434,7 +438,7 @@ export function HelmView({
                   <button
                     type="button"
                     className="btn btn-ai"
-                    disabled={aiSession.state.preparing || aiSession.state.streaming}
+                    disabled={loadingDiff || aiSession.state.preparing || aiSession.state.streaming}
                     onClick={() =>
                       void aiSession.prepare({
                         contextId: context.id,
@@ -503,6 +507,8 @@ export function HelmView({
             </div>
           )}
 
+          {aiReady && <AiConversation turns={aiSession.state.turns} onStartOver={() => void aiSession.clear()} />}
+
           {aiReady &&
             aiSession.state.manifest &&
             !aiSession.state.manifestConsumed &&
@@ -516,7 +522,7 @@ export function HelmView({
                 onSend={() =>
                   aiSession.state.manifest && void aiSession.sendManifest(aiSession.state.manifest)
                 }
-                onCancel={() => void aiSession.clear()}
+                onCancel={() => void aiSession.cancelQuestion()}
               />
             )}
 
@@ -527,6 +533,7 @@ export function HelmView({
               aiSession.state.errorDetail) && (
               <AiAnalysisCard
                 title={`Helm Upgrade Risk (${selected.name})`}
+                question={aiSession.state.turns.length > 0 ? aiSession.state.question : null}
                 modelLabel={aiSession.state.manifest?.model}
                 endpointHost={aiSession.state.manifest?.endpointHost}
                 streaming={aiSession.state.streaming}
@@ -544,6 +551,7 @@ export function HelmView({
                 onStop={() => void aiSession.stopStream()}
                 onRegenerate={() => void aiSession.regenerate()}
                 onClear={() => void aiSession.clear()}
+                onAsk={(question) => void aiSession.followUp(question)}
                 onOpenSettings={onOpenAiSettings}
               />
             )}

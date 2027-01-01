@@ -8,9 +8,9 @@ use wackops_diagnostics::{
     Pseudonymizer, RedactionOptions, redact_json_value_with_stats, redact_text_with_stats,
 };
 use wackops_domain::{
-    AiAnalysisStructuredResult, AiCitation, AiContextEgressPolicy, AiDraftRemediation,
-    AiEndpointClass, AiProviderProfile, AiSettings, AiTaskKind, PreparedAttachmentPreview,
-    PreparedPromptManifest, RedactionStats, ResourceRef,
+    AiAnalysisStructuredResult, AiCitation, AiContextEgressPolicy, AiConversationTurn,
+    AiDraftRemediation, AiEndpointClass, AiProviderProfile, AiSettings, AiTaskKind,
+    PreparedAttachmentPreview, PreparedPromptManifest, RedactionStats, ResourceRef,
 };
 
 pub const DEFAULT_MAX_CONTEXT_BYTES: usize = 64 * 1024;
@@ -22,6 +22,10 @@ static ANSI_OSC_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)").unwrap());
 static INLINE_LOG_CITE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\[(?:(Log)\s+)?L(\d+)(?:\s*(?:-|\.\.)\s*L?(\d+))?\]").unwrap());
+static PSEUDONYM_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\[((?:IP|HOST|EMAIL)_[0-9]+)\]").unwrap());
+static LIST_MARKER_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:[-*+]|[0-9]+[.)])\s+").unwrap());
 static INLINE_CODE_SPAN_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"`[^`\n]+`").unwrap());
 static INLINE_YAML_CITE_RE: LazyLock<Regex> =
@@ -229,6 +233,46 @@ fn keep_newest_log_lines(text: &str, max_bytes: usize) -> (String, u64) {
     (format!("{header}{NOTE}{kept}"), first_seq)
 }
 
+const MAX_FOLLOW_UPS: usize = 3;
+const MAX_FOLLOW_UP_CHARS: usize = 160;
+
+/// Log line numbers and the names of hidden values mean something else in every request, so a text
+/// that refers to an earlier answer names that answer.
+pub fn refer_to_answer(text: &str, number: usize) -> String {
+    let text = INLINE_LOG_CITE_RE.replace_all(text, format!("[a log line of answer {number}]"));
+    PSEUDONYM_RE
+        .replace_all(&text, format!("[$1 of answer {number}]"))
+        .into_owned()
+}
+
+/// Earlier questions and answers, newest first. Nothing is cut here: half a secret would not be
+/// recognized, so `build_staged_prompt` shortens the text after it has removed secrets.
+pub fn conversation_text(turns: &[AiConversationTurn]) -> String {
+    let mut text = String::new();
+    for (i, turn) in turns.iter().enumerate().rev() {
+        let number = i + 1;
+        // A question can only refer to the answer before it
+        let question = refer_to_answer(&turn.question, i.max(1));
+        let answer = refer_to_answer(&turn.answer, number);
+        text.push_str(&format!(
+            "Question {number}: {question}\nAnswer {number}:\n{answer}\n\n"
+        ));
+        if text.len() > HARD_MAX_CONTEXT_BYTES {
+            break;
+        }
+    }
+    text
+}
+
+fn truncate_with_note(text: &mut String, limit: usize, note: &str) {
+    let mut cut = limit.min(text.len());
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    text.truncate(cut);
+    text.push_str(note);
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn build_staged_prompt(
     context_id: wackops_domain::ContextId,
@@ -301,33 +345,41 @@ pub fn build_staged_prompt(
     let sanitized: Vec<_> = raw_attachments
         .into_iter()
         .map(|att| {
-        let mut att_stats = RedactionStats::default();
-        let sanitized_text = if let Some(ref json_val) = att.raw_json {
-            let outcome = redact_json_value_with_stats(json_val, &opts, &mut pseudo);
-            att_stats.merge(&outcome.stats);
-            let rendered = serde_json::to_string_pretty(&outcome.sanitized).unwrap_or_default();
-            strip_untrusted_control_chars(&rendered)
-        } else {
-            let pre_clean = strip_untrusted_control_chars(&att.raw_text);
-            let outcome = redact_text_with_stats(&pre_clean, &opts, &mut pseudo);
-            att_stats.merge(&outcome.stats);
-            outcome.sanitized
-        };
+            let mut att_stats = RedactionStats::default();
+            let mut sanitized_text = if let Some(ref json_val) = att.raw_json {
+                let outcome = redact_json_value_with_stats(json_val, &opts, &mut pseudo);
+                att_stats.merge(&outcome.stats);
+                let rendered = serde_json::to_string_pretty(&outcome.sanitized).unwrap_or_default();
+                strip_untrusted_control_chars(&rendered)
+            } else {
+                let pre_clean = strip_untrusted_control_chars(&att.raw_text);
+                let outcome = redact_text_with_stats(&pre_clean, &opts, &mut pseudo);
+                att_stats.merge(&outcome.stats);
+                outcome.sanitized
+            };
             let included = !disabled_ids.contains(&att.id);
-            (att, sanitized_text, att_stats, included)
+            // Earlier answers leave most of the room for the evidence
+            let truncated =
+                att.kind == "conversation" && sanitized_text.len() > token_budget as usize / 2;
+            if truncated {
+                truncate_with_note(
+                    &mut sanitized_text,
+                    token_budget as usize / 2,
+                    "\n...[older parts of the conversation left out]",
+                );
+            }
+            (att, sanitized_text, att_stats, included, truncated)
         })
         .collect();
     // What the attachments after one need. Long logs must not push out the YAML.
     let mut still_to_come: usize = sanitized
         .iter()
-        .filter(|(.., included)| *included)
+        .filter(|(.., included, _)| *included)
         .map(|(_, text, ..)| text.len())
         .sum();
     let mut omitted = Vec::new();
 
-    for (mut att, mut final_body, att_stats, mut included) in sanitized {
-        let mut truncated = false;
-
+    for (mut att, mut final_body, att_stats, mut included, mut truncated) in sanitized {
         if included {
             still_to_come -= final_body.len();
             let limit = remaining_bytes - still_to_come.min(remaining_bytes / 2);
@@ -344,13 +396,11 @@ pub fn build_staged_prompt(
                 att.log_seqs.retain(|seq| *seq >= first_seq);
                 truncated = true;
             } else if final_body.len() > limit {
-                // Trim cleanly on UTF-8 char boundary
-                let mut cut = limit.saturating_sub(64);
-                while cut > 0 && !final_body.is_char_boundary(cut) {
-                    cut -= 1;
-                }
-                final_body.truncate(cut);
-                final_body.push_str("\n...[truncated to fit context token budget]");
+                truncate_with_note(
+                    &mut final_body,
+                    limit.saturating_sub(64),
+                    "\n...[truncated to fit context token budget]",
+                );
                 truncated = true;
             }
         }
@@ -404,10 +454,18 @@ pub fn build_staged_prompt(
         });
     }
 
+    let continues = previews
+        .iter()
+        .any(|p| p.kind == "conversation" && p.included);
     let user_message = format!(
-        "Task: {}\nOperator request: {}{}\n\nAttached redacted cluster evidence:\n\n{}",
+        "Task: {}\nOperator request: {}{}{}\n\nAttached redacted cluster evidence:\n\n{}",
         task_kind.label(),
         user_prompt_redacted,
+        if continues {
+            "\nThis follows up on the attached conversation with your earlier answers. Do not repeat them. All other evidence is newer or still valid, and counts more: if it differs, say what changed."
+        } else {
+            ""
+        },
         if omitted.is_empty() {
             String::new()
         } else {
@@ -509,8 +567,9 @@ fn build_system_prompt(task_kind: AiTaskKind, nonce: &str) -> String {
          {task_focus}\n\n\
          RESPONSE FORMAT:\n\
          Markdown with these headings, in this order, and only those that have content: ### Verdict, ### Cause, ### Fix, ### Verify, ### Also worth fixing. Answer a simple question in a few sentences or bullets without headings.\n\
+         If something is still open, end with the heading ### Ask next and up to 3 short questions as bullets, which the operator can send to you as they are. Ask only what the same kinds of evidence can answer.\n\
          Commands go in ```bash blocks and only read (kubectl get, describe, logs, top, events). Changes go in ```yaml blocks with apiVersion, kind, metadata.name and metadata.namespace, plus only the fields to change. List entries keep their name, and null removes a field. Never write a placeholder such as [REDACTED]. Describe a rollback, restart or scaling in words. A Pod that a workload owns is changed through that workload.\n\
-         If the caller requests JSON schema / json_object output, return a JSON object with fields: summary (string, the verdict), rootCauseHypotheses (string[], empty if there is no problem), recommendedChecks (string[]), markdown (string, the whole answer in the format above), and optional drafts (array of {{kind: 'scale'|'restart'|'applyYamlPatch'|'createYaml'|'diagnosticExec', title, rationale, desiredReplicas?, yamlContent?, command?}})."
+         If the caller requests JSON schema / json_object output, return a JSON object with fields: summary (string, the verdict), rootCauseHypotheses (string[], empty if there is no problem), recommendedChecks (string[]), followUpQuestions (string[], the questions of ### Ask next), markdown (string, the whole answer in the format above), and optional drafts (array of {{kind: 'scale'|'restart'|'applyYamlPatch'|'createYaml'|'diagnosticExec', title, rationale, desiredReplicas?, yamlContent?, command?}})."
     )
 }
 
@@ -529,6 +588,7 @@ pub fn parse_and_verify_analysis(
     let mut checks = Vec::new();
     let mut drafts = Vec::new();
     let mut markdown = clean_raw.clone();
+    let mut follow_ups = Vec::new();
 
     if let Some(json_val) = try_parse_json_response(&clean_raw) {
         if let Some(s) = json_val.get("summary").and_then(Value::as_str) {
@@ -555,6 +615,13 @@ pub fn parse_and_verify_analysis(
                     checks.push(s.trim().to_string());
                 }
             }
+        }
+        if let Some(arr) = json_val
+            .get("followUpQuestions")
+            .or_else(|| json_val.get("follow_up_questions"))
+            .and_then(Value::as_array)
+        {
+            follow_ups.extend(arr.iter().filter_map(Value::as_str).filter_map(as_question));
         }
         if let Some(md) = json_val.get("markdown").and_then(Value::as_str)
             && !md.trim().is_empty()
@@ -586,6 +653,15 @@ pub fn parse_and_verify_analysis(
         }
     }
 
+    let (answer, mut asked_next) = split_follow_ups(&markdown);
+    if answer.is_empty() {
+        // Questions alone are the answer
+        asked_next.clear();
+    } else {
+        markdown = answer;
+    }
+    let follow_ups = clean_follow_ups(follow_ups.into_iter().chain(asked_next));
+
     if summary.is_empty() {
         summary = markdown
             .lines()
@@ -613,9 +689,71 @@ pub fn parse_and_verify_analysis(
         recommended_checks: checks,
         citations,
         drafts,
+        follow_ups,
         raw_markdown: markdown,
         structured_mode_used: structured_mode_used.to_string(),
     }
+}
+
+/// A plain question for a button, or nothing. A long one does not fit, and a button must show all
+/// that it sends. One without a question mark is a remark or was cut off.
+fn as_question(text: &str) -> Option<String> {
+    let text = LIST_MARKER_RE.replace(text.trim(), "");
+    let text = text.replace(['`', '*', '"'], "");
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let fits = (4..=MAX_FOLLOW_UP_CHARS).contains(&text.chars().count());
+    (fits && text.ends_with(['?', '？'])).then_some(text)
+}
+
+/// Takes the suggested questions out of an answer. Everything else stays in it.
+fn split_follow_ups(markdown: &str) -> (String, Vec<String>) {
+    let (mut answer, mut questions) = (Vec::new(), Vec::new());
+    let (mut in_code, mut in_section) = (false, false);
+    let mut heading_at = None;
+    for line in markdown.lines() {
+        let text = line.trim();
+        if text.starts_with("```") {
+            in_code = !in_code;
+            in_section = false;
+        } else if !in_code && text.starts_with(['#', '*']) {
+            let heading = text
+                .trim_matches(|c: char| matches!(c, '#' | '*' | ':' | ' '))
+                .to_ascii_lowercase();
+            if heading == "ask next" || heading == "ask next questions" {
+                in_section = true;
+                heading_at = Some(answer.len());
+            } else {
+                in_section &= !text.starts_with('#');
+            }
+        }
+        match as_question(text) {
+            Some(question) if in_section && LIST_MARKER_RE.is_match(text) => {
+                questions.push(question);
+            }
+            _ => answer.push(line),
+        }
+    }
+    if let Some(at) = heading_at
+        && !questions.is_empty()
+    {
+        // A list that stays still needs its heading
+        let rest = answer[at + 1..].iter().find(|line| !line.trim().is_empty());
+        if !rest.is_some_and(|line| LIST_MARKER_RE.is_match(line.trim())) {
+            answer.remove(at);
+        }
+    }
+    (answer.join("\n").trim().to_string(), questions)
+}
+
+fn clean_follow_ups(questions: impl Iterator<Item = String>) -> Vec<String> {
+    let mut clean: Vec<String> = Vec::new();
+    for question in questions {
+        if !clean.iter().any(|q| q.eq_ignore_ascii_case(&question)) {
+            clean.push(question);
+        }
+    }
+    clean.truncate(MAX_FOLLOW_UPS);
+    clean
 }
 
 fn try_parse_json_response(raw: &str) -> Option<Value> {
@@ -1215,6 +1353,131 @@ mod tests {
             &HashSet::new(),
             None,
         )
+    }
+
+    fn turn(question: &str, answer: &str) -> AiConversationTurn {
+        AiConversationTurn {
+            question: question.into(),
+            answer: answer.into(),
+        }
+    }
+
+    #[test]
+    fn a_conversation_keeps_the_newest_answers_and_no_old_references() {
+        let turns = [
+            turn("First?", &"old ".repeat(900)),
+            turn(
+                "Why?",
+                "It calls [HOST_1] at [IP_2] [Log L41], see [YAML spec.replicas].",
+            ),
+        ];
+        let text = conversation_text(&turns);
+        assert!(text.starts_with("Question 2: Why?\nAnswer 2:\nIt calls "));
+        assert!(text.contains("[HOST_1 of answer 2] at [IP_2 of answer 2]"));
+        assert!(!text.contains("L41") && text.contains("[YAML spec.replicas]"));
+        assert!(text.contains("Question 1: First?"));
+        // So does a question, which refers to the answer before it
+        let text =
+            conversation_text(&[turn("One?", "[IP_1]"), turn("Is [IP_1] up [Log L41]?", "")]);
+        assert!(text.contains("Is [IP_1 of answer 1] up [a log line of answer 1]?"));
+        // A draft must not write such a name into the cluster
+        assert!(wackops_diagnostics::has_placeholder("[IP_2 of answer 2]"));
+    }
+
+    fn conversation(turns: &[AiConversationTurn]) -> ContextAttachmentInput {
+        ContextAttachmentInput {
+            id: "conversation-1".into(),
+            label: "Earlier questions and answers".into(),
+            kind: "conversation".into(),
+            priority: 1,
+            raw_text: conversation_text(turns),
+            raw_json: None,
+            log_seqs: Vec::new(),
+            event_reasons: Vec::new(),
+            resource_refs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_long_conversation_is_cut_only_after_secrets_are_gone() {
+        // The secret moves across the place of the cut, among characters of several bytes
+        for before in 1900..2060 {
+            let secret = "postgres://admin:Sup3rS3cretPassw0rd@db.shop:5432/app";
+            let question = format!("{}{secret} {}", "x".repeat(before), "\u{1F600}".repeat(900));
+            let bundle = staged(4096, vec![conversation(&[turn(&question, "Yes.")])]);
+            assert!(!bundle.user_message.contains("admin"), "{before}");
+            let sent = &bundle.manifest.attachments[0];
+            assert!(sent.truncated && sent.redacted_preview.len() < 2048 + 64);
+            assert!(sent.redacted_preview.ends_with("left out]"));
+        }
+    }
+
+    #[test]
+    fn a_follow_up_tells_the_model_that_the_evidence_is_newer() {
+        let earlier = conversation(&[turn("Why?", "password=hunter2secret")]);
+        let bundle = staged(8192, vec![log_attachment(200, 260), earlier]);
+        let message = &bundle.user_message;
+        assert!(message.contains("follows up on the attached conversation"));
+        assert!(message.contains("Question 1: Why?") && !message.contains("hunter2secret"));
+        assert!(!staged(8192, Vec::new()).user_message.contains("follows up"));
+    }
+
+    #[test]
+    fn takes_the_suggested_questions_out_of_the_answer() {
+        let parse = |text: &str, mode: &str| {
+            let ctx = wackops_domain::ContextId::new("c");
+            parse_and_verify_analysis(text, mode, &CitationIndex::default(), None, &ctx)
+        };
+        let long = format!("{}?", "x".repeat(200));
+        let answer = format!(
+            "### Verdict\nDown.\n```bash\n### Ask next\n```\n\n### Ask next\n- Is `api` **exposed**?\n- {long}\n2. Who uses it?\n* who uses it?\n- Third one?\n- Fourth one?\n"
+        );
+        let result = parse(&answer, "prompt_only");
+        let asked = ["Is api exposed?", "Who uses it?", "Third one?"];
+        assert_eq!(result.follow_ups, asked);
+        let kept =
+            format!("### Verdict\nDown.\n```bash\n### Ask next\n```\n\n### Ask next\n- {long}");
+        assert_eq!(result.raw_markdown, kept);
+
+        // Only questions become buttons, and nothing else gets lost
+        for (rest, questions) in [
+            ("**Verify**\nRun it.\n- Check the port.", vec!["Why now?"]),
+            ("- None.\nLet me know if you need more.", vec![]),
+            ("- Is the Service api rea", vec![]),
+            ("Shall I go on?", vec![]),
+            ("### Verify\n- Does it answer?", vec!["Why now?"]),
+            ("```\n### Ask next\n- In a file?\n```", vec!["Why now?"]),
+        ] {
+            let list: String = questions.iter().map(|q| format!("- {q}\n")).collect();
+            let result = parse(
+                &format!("Down.\n### Ask Next Questions\n{list}{rest}"),
+                "prompt_only",
+            );
+            assert_eq!(result.follow_ups, questions);
+            assert!(
+                result.raw_markdown.starts_with("Down.") && result.raw_markdown.ends_with(rest)
+            );
+        }
+        let only = "### Ask next\n- Why now?";
+        let result = parse(only, "prompt_only");
+        assert_eq!(
+            (result.raw_markdown.as_str(), result.follow_ups.len()),
+            (only, 0)
+        );
+
+        // Whatever comes after the questions stays
+        let result = parse(
+            "**Ask next:**\n- Why now?\n\n### Fix\nRestart it.",
+            "prompt_only",
+        );
+        assert_eq!(result.follow_ups, ["Why now?"]);
+        assert_eq!(result.raw_markdown, "### Fix\nRestart it.");
+
+        let json = r#"{"summary":"Down.","followUpQuestions":["Who?"],"markdown":"Down.\n### Ask next\n- Why now?"}"#;
+        let result = parse(json, "json_schema");
+        assert_eq!(result.follow_ups, ["Who?", "Why now?"]);
+        assert_eq!(result.raw_markdown, "Down.");
+        assert!(parse("All good.", "prompt_only").follow_ups.is_empty());
     }
 
     #[test]
