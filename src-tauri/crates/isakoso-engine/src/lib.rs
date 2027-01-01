@@ -12,10 +12,11 @@ use isakoso_domain::{
     ActionExecutionResult, ActionPreview, ActivityEntry, ApiResourceDescriptor, ContextId,
     ContextInfo, DependencyGraph, DiagnosticsReport, DiffLineKind, ErrorDetail, EventSummary,
     FindingCategory, Generation, HelmListResult, HelmReleaseSummary, HelmRevisionDiff,
-    HomeOverview, IncidentFinding, LogBatch, LogLine, MutationKind, MutationRequest,
-    NamespaceScope, PortForwardInfo, ProjectDefinition, RbacCheckRequest, RbacCheckResult,
-    RbacVerdict, RequestState, ResourceDetail, ResourceRef, ResourceSummary, ScopedResponse,
-    SearchResultItem, SemanticDiffLine, UserPreferences, WriteModeState,
+    HomeOverview, IncidentFinding, IncidentReport, LogBatch, LogLine, MutationKind,
+    MutationRequest, NamespaceScope, PortForwardInfo, ProjectDefinition, RbacCheckRequest,
+    RbacCheckResult, RbacVerdict, RequestState, ResourceDetail, ResourceRef, ResourceSummary,
+    ScopedResponse, SearchResultItem, SemanticDiffLine, UnreadSource, UserPreferences,
+    WriteModeState,
 };
 use isakoso_graph::{analyze_incidents, build_dependency_graph};
 use isakoso_kube::KubeError;
@@ -2828,16 +2829,7 @@ impl IsakosoEngine {
         generation: Generation,
         scope: &NamespaceScope,
     ) -> HomeOverview {
-        let (
-            nodes_res,
-            pods_res,
-            deps_res,
-            sts_res,
-            ds_res,
-            cj_res,
-            jobs_res,
-            events_res,
-        ) = tokio::join!(
+        let (nodes_res, mut pods_res, deps_res, sts_res, ds_res, cj_res, jobs_res, events_res) = tokio::join!(
             self.list_resources(
                 context_id,
                 generation,
@@ -2976,6 +2968,50 @@ impl IsakosoEngine {
                 + cronjobs_total.unwrap_or(0)
         });
 
+        // One lost request does not make the cluster offline if there are Pods to show
+        let overview_state = if !pods_res.state.allows_numeric_count()
+            && [pods_res.state, nodes_res.state, deps_res.state].contains(&RequestState::Offline)
+        {
+            RequestState::Offline
+        } else if pods_res.state == RequestState::Stale
+            || nodes_res.state == RequestState::Stale
+            || deps_res.state == RequestState::Stale
+        {
+            RequestState::Stale
+        } else if pods_res.state.is_failure() {
+            pods_res.state
+        } else if deps_res.state.is_failure()
+            && deps_res.state != RequestState::Offline
+            && !nodes_res.state.allows_numeric_count()
+        {
+            deps_res.state
+        } else if pods_res.state == RequestState::Live
+            || nodes_res.state == RequestState::Live
+            || deps_res.state == RequestState::Live
+        {
+            RequestState::Live
+        } else {
+            conn_state
+        };
+
+        let overview_error = pods_res
+            .error
+            .clone()
+            .or(nodes_res.error.clone())
+            .or(deps_res.error.clone())
+            .or(ctx_err);
+
+        let nodes_state = nodes_res.state;
+        let workloads_state = deps_res.state;
+        let verified_at = pods_res
+            .last_success_at
+            .or(nodes_res.last_success_at)
+            .or(deps_res.last_success_at)
+            .or(last_contact);
+
+        let (findings, unread) =
+            find_incidents(&mut pods_res, nodes_res, deps_res, jobs_res, &events_res);
+        let incidents_unread = unread.into_iter().map(|u| u.resource).collect();
         let events_state = events_res.state;
         let all_events = events_res.data.unwrap_or_default();
         let all_warning_events: Vec<EventSummary> = all_events
@@ -2984,21 +3020,7 @@ impl IsakosoEngine {
             .collect();
 
         let (incident_count, hygiene_count, top_incidents, top_hygiene_rules) =
-            if pods_res.state.allows_numeric_count() {
-                let mut combined = Vec::new();
-                if let Some(n) = nodes_res.data {
-                    combined.extend(n);
-                }
-                if let Some(p) = pods_res.data {
-                    combined.extend(p);
-                }
-                if let Some(d) = deps_res.data {
-                    combined.extend(d);
-                }
-                if let Some(j) = jobs_res.data {
-                    combined.extend(j);
-                }
-                let findings = analyze_incidents(&combined, &all_warning_events);
+            if let Some(findings) = findings {
                 let active: Vec<IncidentFinding> = findings
                     .iter()
                     .filter(|f| f.category == FindingCategory::Incident)
@@ -3055,41 +3077,6 @@ impl IsakosoEngine {
             .list_activity(Some(context_id.as_str()), 8)
             .unwrap_or_default();
 
-        let overview_state = if pods_res.state == RequestState::Offline
-            || nodes_res.state == RequestState::Offline
-            || deps_res.state == RequestState::Offline
-        {
-            RequestState::Offline
-        } else if pods_res.state == RequestState::Stale
-            || nodes_res.state == RequestState::Stale
-            || deps_res.state == RequestState::Stale
-        {
-            RequestState::Stale
-        } else if pods_res.state.is_failure() {
-            pods_res.state
-        } else if deps_res.state.is_failure() && !nodes_res.state.allows_numeric_count() {
-            deps_res.state
-        } else if pods_res.state == RequestState::Live
-            || nodes_res.state == RequestState::Live
-            || deps_res.state == RequestState::Live
-        {
-            RequestState::Live
-        } else {
-            conn_state
-        };
-
-        let overview_error = pods_res
-            .error
-            .or(nodes_res.error)
-            .or(deps_res.error)
-            .or(ctx_err);
-
-        let verified_at = pods_res
-            .last_success_at
-            .or(nodes_res.last_success_at)
-            .or(deps_res.last_success_at)
-            .or(last_contact);
-
         HomeOverview {
             context_id: context_id.clone(),
             context_name: ctx_name,
@@ -3103,7 +3090,7 @@ impl IsakosoEngine {
             } else {
                 overview_error
             },
-            nodes_state: nodes_res.state,
+            nodes_state,
             nodes_total,
             nodes_ready,
             pods_state: pods_res.state,
@@ -3112,7 +3099,7 @@ impl IsakosoEngine {
             pods_succeeded,
             pods_failing,
             pods_pending,
-            workloads_state: deps_res.state,
+            workloads_state,
             workloads_total,
             workloads_degraded,
             primary_workloads_total,
@@ -3123,6 +3110,7 @@ impl IsakosoEngine {
             warning_events,
             recent_activity,
             top_incidents,
+            incidents_unread,
             top_hygiene_rules,
             incident_count,
             hygiene_count,
@@ -3245,9 +3233,9 @@ impl IsakosoEngine {
         context_id: &ContextId,
         generation: Generation,
         scope: &NamespaceScope,
-    ) -> ScopedResponse<Vec<IncidentFinding>> {
+    ) -> ScopedResponse<IncidentReport> {
         let start = Instant::now();
-        let (nodes, pods, deps, jobs, events) = tokio::join!(
+        let (nodes, mut pods, deps, jobs, events) = tokio::join!(
             self.list_resources(
                 context_id,
                 generation,
@@ -3267,55 +3255,28 @@ impl IsakosoEngine {
             self.list_events_scoped(context_id, generation, scope),
         );
 
-        for (st, err, last_ok) in [
-            (pods.state, pods.error.clone(), pods.last_success_at),
-            (nodes.state, nodes.error.clone(), nodes.last_success_at),
-            (deps.state, deps.error.clone(), deps.last_success_at),
-            (events.state, events.error.clone(), events.last_success_at),
-        ] {
-            if st.is_failure() || st == RequestState::Stale {
-                return ScopedResponse::failure(
-                    context_id.clone(),
-                    generation,
-                    scope.clone(),
-                    st,
-                    err.unwrap_or_else(|| {
-                        ErrorDetail::new(
-                            "INCIDENTS_ERROR",
-                            "Unable to analyze cluster state",
-                            None,
-                            true,
-                            None,
-                        )
-                    }),
-                    None,
-                    last_ok,
-                    start.elapsed().as_millis() as u64,
-                );
-            }
+        let (findings, unread) = find_incidents(&mut pods, nodes, deps, jobs, &events);
+        let report = findings.map(|findings| IncidentReport { findings, unread });
+        let duration_ms = start.elapsed().as_millis() as u64;
+        match report {
+            Some(report) if is_current(pods.state) => ScopedResponse::live(
+                context_id.clone(),
+                generation,
+                scope.clone(),
+                report,
+                duration_ms,
+            ),
+            report => ScopedResponse::failure(
+                context_id.clone(),
+                generation,
+                scope.clone(),
+                pods.state,
+                pods.error.unwrap_or_else(unreadable_error),
+                report,
+                pods.last_success_at,
+                duration_ms,
+            ),
         }
-
-        let mut all = Vec::new();
-        if let Some(n) = nodes.data {
-            all.extend(n);
-        }
-        if let Some(p) = pods.data {
-            all.extend(p);
-        }
-        if let Some(d) = deps.data {
-            all.extend(d);
-        }
-        if let Some(j) = jobs.data {
-            all.extend(j);
-        }
-        let findings = analyze_incidents(&all, &events.data.unwrap_or_default());
-        ScopedResponse::live(
-            context_id.clone(),
-            generation,
-            scope.clone(),
-            findings,
-            start.elapsed().as_millis() as u64,
-        )
     }
 
     pub async fn search_command_palette(
@@ -3540,6 +3501,53 @@ async fn forward_connection(
         }
     }
     Ok(())
+}
+
+fn unreadable_error() -> ErrorDetail {
+    ErrorDetail::new(
+        "INCIDENTS_ERROR",
+        "Unable to analyze cluster state",
+        None,
+        true,
+        None,
+    )
+}
+
+/// Whether the latest read succeeded. Stale data comes from an earlier one.
+fn is_current(state: RequestState) -> bool {
+    matches!(state, RequestState::Live | RequestState::Refreshing)
+}
+
+/// The incident findings, or `None` without any Pods, and the resources whose latest read failed.
+/// Items cached from an earlier read are still analyzed.
+fn find_incidents(
+    pods: &mut ScopedResponse<Vec<ResourceSummary>>,
+    nodes: ScopedResponse<Vec<ResourceSummary>>,
+    deployments: ScopedResponse<Vec<ResourceSummary>>,
+    jobs: ScopedResponse<Vec<ResourceSummary>>,
+    events: &ScopedResponse<Vec<EventSummary>>,
+) -> (Option<Vec<IncidentFinding>>, Vec<UnreadSource>) {
+    let unread = [
+        ("Pods", pods.state, &pods.error),
+        ("Nodes", nodes.state, &nodes.error),
+        ("Deployments", deployments.state, &deployments.error),
+        ("Jobs", jobs.state, &jobs.error),
+        ("Events", events.state, &events.error),
+    ]
+    .into_iter()
+    .filter(|(_, state, _)| !is_current(*state))
+    .map(|(resource, _, error)| UnreadSource {
+        resource: resource.into(),
+        error: error.clone().unwrap_or_else(unreadable_error),
+    })
+    .collect();
+    let findings = pods.data.take().map(|mut all| {
+        for other in [nodes, deployments, jobs] {
+            all.extend(other.data.unwrap_or_default());
+        }
+        analyze_incidents(&all, events.data.as_deref().unwrap_or_default())
+    });
+    (findings, unread)
 }
 
 fn mutation_payload_hash(req: &MutationRequest) -> String {
@@ -4694,10 +4702,16 @@ mod tests {
             .unwrap()
     }
 
-    /// An API server with one running Pod that refuses to list events.
-    async fn serve_pod_without_event_access(listener: TcpListener) {
+    /// An API server with one crashing Pod that refuses to read the `denied` resources.
+    /// It drops the connection for the `lost` ones.
+    async fn serve_pod_and_deny(
+        listener: TcpListener,
+        denied: &'static [&'static str],
+        lost: Arc<std::sync::Mutex<Vec<&'static str>>>,
+    ) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         while let Ok((mut socket, _)) = listener.accept().await {
+            let lost = Arc::clone(&lost);
             tokio::spawn(async move {
                 let mut raw = Vec::new();
                 while !raw.ends_with(b"\r\n\r\n") {
@@ -4707,18 +4721,31 @@ mod tests {
                 }
                 let request = String::from_utf8_lossy(&raw).to_string();
                 let path = request.split(' ').nth(1).unwrap_or("");
-                let (status, body) = if path.contains("/events") {
-                    let denied = serde_json::json!({
+                let resource = path.split('?').next().unwrap_or("");
+                if lost.lock().unwrap().iter().any(|l| resource.ends_with(l)) {
+                    return;
+                }
+                let pod = serde_json::json!({
+                    "apiVersion": "v1", "kind": "Pod",
+                    "metadata": { "name": "api-0", "namespace": "default", "uid": "u-pod" },
+                    "status": { "phase": "Running", "containerStatuses": [{
+                        "name": "api", "image": "api:1", "ready": false, "restartCount": 3,
+                        "state": { "waiting": { "reason": "CrashLoopBackOff" } }
+                    }] }
+                });
+                let (status, body) = if denied.iter().any(|d| resource.ends_with(d)) {
+                    let refusal = serde_json::json!({
                         "apiVersion": "v1", "kind": "Status", "metadata": {}, "status": "Failure",
-                        "reason": "Forbidden", "message": "events is forbidden", "code": 403
+                        "reason": "Forbidden", "message": "access is forbidden", "code": 403
                     });
-                    ("403 Forbidden", denied)
-                } else if path.contains("/pods/api-0") {
-                    let pod = serde_json::json!({
-                        "apiVersion": "v1", "kind": "Pod", "status": { "phase": "Running" },
-                        "metadata": { "name": "api-0", "namespace": "default", "uid": "u-pod" }
-                    });
+                    ("403 Forbidden", refusal)
+                } else if resource.ends_with("/pods/api-0") {
                     ("200 OK", pod)
+                } else if resource.ends_with("/pods") {
+                    let pods = serde_json::json!({
+                        "apiVersion": "v1", "kind": "PodList", "metadata": {}, "items": [pod]
+                    });
+                    ("200 OK", pods)
                 } else {
                     let empty = serde_json::json!({
                         "apiVersion": "v1", "kind": "List", "metadata": {}, "items": []
@@ -4739,7 +4766,7 @@ mod tests {
     async fn events_that_could_not_be_read_are_never_reported_as_none() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(serve_pod_without_event_access(listener));
+        tokio::spawn(serve_pod_and_deny(listener, &["/events"], Arc::default()));
         let engine = IsakosoEngine::new_for_test();
         let ctx = ContextId::new("prod");
         engine.apply_kubeconfigs(prod_kubeconfig(&url)).await;
@@ -4793,6 +4820,112 @@ mod tests {
             .await;
         assert_eq!(home.pods_state, RequestState::Live);
         assert_eq!(home.events_state, RequestState::Unauthorized);
+    }
+
+    #[tokio::test]
+    async fn incident_lens_shows_what_it_can_read_and_names_the_rest() {
+        let analyze = async |denied: &'static [&'static str]| {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(serve_pod_and_deny(listener, denied, Arc::default()));
+            let engine = IsakosoEngine::new_for_test();
+            let ctx = ContextId::new("prod");
+            engine.apply_kubeconfigs(prod_kubeconfig(&url)).await;
+            let (generation, _, _) = engine.select_context(ctx.clone()).await;
+            let scope = NamespaceScope::AllNamespaces;
+            let lens = engine.get_incidents(&ctx, generation, &scope).await;
+            (
+                lens,
+                engine.build_home_overview(&ctx, generation, &scope).await,
+            )
+        };
+
+        let (lens, home) = analyze(&["/nodes", "/jobs"]).await;
+        assert_eq!(lens.state, RequestState::Live);
+        let report = lens.data.unwrap();
+        assert!(report.findings.iter().any(|f| f.target.name == "api-0"));
+        let unread: Vec<&str> = report.unread.iter().map(|u| u.resource.as_str()).collect();
+        assert_eq!(unread, ["Nodes", "Jobs"]);
+        assert_eq!(report.unread[0].error.http_status, Some(403));
+        assert_eq!(home.incidents_unread, ["Nodes", "Jobs"]);
+
+        let (lens, home) = analyze(&[]).await;
+        assert!(lens.data.unwrap().unread.is_empty());
+        assert!(home.incidents_unread.is_empty());
+
+        let (_, home) = analyze(&["/nodes", "/deployments"]).await;
+        assert_eq!(home.pods_state, RequestState::Live);
+        assert_eq!(home.incident_count, Some(1));
+        assert_eq!(home.incidents_unread, ["Nodes", "Deployments"]);
+
+        // Without any Pods there is nothing useful to show
+        let (lens, home) = analyze(&["/pods"]).await;
+        assert_eq!(home.incident_count, None);
+        assert_eq!(lens.state, RequestState::Unauthorized);
+        assert!(lens.data.is_none());
+    }
+
+    #[tokio::test]
+    async fn stale_jobs_count_as_unread_for_incidents() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let lost = Arc::new(std::sync::Mutex::new(Vec::new()));
+        tokio::spawn(serve_pod_and_deny(listener, &[], Arc::clone(&lost)));
+        let engine = IsakosoEngine::new_for_test();
+        let ctx = ContextId::new("prod");
+        engine.apply_kubeconfigs(prod_kubeconfig(&url)).await;
+        let (generation, _, _) = engine.select_context(ctx.clone()).await;
+        let scope = NamespaceScope::AllNamespaces;
+        let home = engine.build_home_overview(&ctx, generation, &scope).await;
+        assert!(home.incidents_unread.is_empty());
+
+        lost.lock().unwrap().push("/jobs");
+        let jobs = engine
+            .list_resources(&ctx, generation, "jobs", Some("batch/v1"), &scope)
+            .await;
+        assert_eq!(jobs.state, RequestState::Stale);
+        let home = engine.build_home_overview(&ctx, generation, &scope).await;
+        assert_eq!(home.incidents_unread, ["Jobs"]);
+        let lens = engine.get_incidents(&ctx, generation, &scope).await;
+        assert_eq!(lens.data.unwrap().unread[0].resource, "Jobs");
+
+        // Cached Pods are still shown, but never as current
+        lost.lock().unwrap().push("/pods");
+        let lens = engine.get_incidents(&ctx, generation, &scope).await;
+        assert_eq!(lens.state, RequestState::Stale);
+        let report = lens.data.unwrap();
+        assert!(report.findings.iter().any(|f| f.target.name == "api-0"));
+        assert_eq!(report.unread[0].resource, "Pods");
+        let home = engine.build_home_overview(&ctx, generation, &scope).await;
+        assert_eq!(home.connection_state, RequestState::Stale);
+        assert_eq!(home.incident_count, Some(1));
+        assert_eq!(home.incidents_unread, ["Pods", "Jobs"]);
+    }
+
+    #[tokio::test]
+    async fn home_shows_incidents_when_other_reads_get_no_answer() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let lost = Arc::new(std::sync::Mutex::new(vec!["/nodes", "/deployments"]));
+        tokio::spawn(serve_pod_and_deny(listener, &[], Arc::clone(&lost)));
+        let engine = IsakosoEngine::new_for_test();
+        let ctx = ContextId::new("prod");
+        engine.apply_kubeconfigs(prod_kubeconfig(&url)).await;
+        let (generation, _, _) = engine.select_context(ctx.clone()).await;
+        let scope = NamespaceScope::AllNamespaces;
+        let home = engine.build_home_overview(&ctx, generation, &scope).await;
+        assert_eq!(home.nodes_state, RequestState::Offline);
+        assert_eq!(home.connection_state, RequestState::Live);
+        assert_eq!(home.incident_count, Some(1));
+        assert_eq!(home.incidents_unread, ["Nodes", "Deployments"]);
+
+        lost.lock().unwrap().push("/pods");
+        let engine = IsakosoEngine::new_for_test();
+        engine.apply_kubeconfigs(prod_kubeconfig(&url)).await;
+        let (generation, _, _) = engine.select_context(ctx.clone()).await;
+        let home = engine.build_home_overview(&ctx, generation, &scope).await;
+        assert_eq!(home.connection_state, RequestState::Offline);
+        assert_eq!(home.incident_count, None);
     }
 
     #[tokio::test]

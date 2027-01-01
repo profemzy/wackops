@@ -22,7 +22,7 @@ import type {
   HelmReleaseSummary,
   HelmRevisionDiff,
   HomeOverview,
-  IncidentFinding,
+  IncidentReport,
   LogBatch,
   LogLine,
   MutationRequest,
@@ -110,7 +110,7 @@ export interface IsakosoApi {
     contextId: ContextId,
     generation: Generation,
     scope: NamespaceScope,
-  ): Promise<ScopedResponse<IncidentFinding[]>>;
+  ): Promise<ScopedResponse<IncidentReport>>;
   checkRbac(request: RbacCheckRequest): Promise<RbacCheckResult>;
   setWriteMode(
     contextId: ContextId,
@@ -243,7 +243,7 @@ const tauriApi: IsakosoApi = {
   getDependencyGraph: (contextId, generation, scope) =>
     invoke<ScopedResponse<DependencyGraph>>('get_dependency_graph', { contextId, generation, scope }),
   getIncidents: (contextId, generation, scope) =>
-    invoke<ScopedResponse<IncidentFinding[]>>('get_incidents', { contextId, generation, scope }),
+    invoke<ScopedResponse<IncidentReport>>('get_incidents', { contextId, generation, scope }),
   checkRbac: (request) => invoke<RbacCheckResult>('check_rbac', { request }),
   setWriteMode: (contextId, enabled, reason) =>
     invoke<WriteModeState>('set_write_mode', { contextId, enabled, reason }),

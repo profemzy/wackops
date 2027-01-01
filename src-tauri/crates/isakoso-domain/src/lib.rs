@@ -755,6 +755,21 @@ pub struct IncidentFinding {
     pub occurrence_count: u32,
 }
 
+/// Findings from the resources that could be read, and the ones that could not.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IncidentReport {
+    pub findings: Vec<IncidentFinding>,
+    pub unread: Vec<UnreadSource>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnreadSource {
+    pub resource: String,
+    pub error: ErrorDetail,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectDefinition {
@@ -897,6 +912,8 @@ pub struct HomeOverview {
     pub recent_activity: Vec<ActivityEntry>,
     #[serde(default)]
     pub top_incidents: Vec<IncidentFinding>,
+    /// Resources that the incident check needs but could not read.
+    pub incidents_unread: Vec<String>,
     #[serde(default)]
     pub top_hygiene_rules: Vec<HygieneRuleSummary>,
     pub incident_count: Option<usize>,
