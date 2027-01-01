@@ -618,6 +618,11 @@ fn summarize(target: &ResourceRef, object: &DynamicObject) -> ResourceSummary {
     )
 }
 
+/// Deletes dependent objects too, like kubectl. By default the API keeps the Pods of a Job.
+fn delete_params() -> DeleteParams {
+    DeleteParams::background()
+}
+
 pub async fn preview_mutation(
     client: &Client,
     req: &MutationRequest,
@@ -830,7 +835,7 @@ pub async fn preview_mutation(
                     req.target.kind
                 )))
             } else {
-                api.delete(&req.target.name, &DeleteParams::default().dry_run())
+                api.delete(&req.target.name, &delete_params().dry_run())
                     .await
                     .map(|_| "Server-side dry-run delete passed.".to_string())
                     .map_err(KubeError::from_kube)
@@ -1082,7 +1087,7 @@ pub async fn execute_mutation(
                     uid: Some(req.target.uid.clone()).filter(|uid| !uid.is_empty()),
                     resource_version: None,
                 }),
-                ..Default::default()
+                ..delete_params()
             };
             api.delete(&req.target.name, &params)
                 .await

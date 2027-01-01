@@ -4402,7 +4402,9 @@ mod tests {
     }
 
     /// A Deployment at version 7 with UID live-uid. Its API rejects writes that do not name them,
-    /// or answers every write with 503 if `overloaded`. Returns its address and a write counter.
+    /// or answers every write with 503 if `overloaded`. It also rejects a delete that would leave
+    /// the Pods of a Job behind, which is the default of Kubernetes. Returns its address and a
+    /// write counter.
     async fn serve_deployment(overloaded: bool) -> (String, Arc<AtomicUsize>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -4434,7 +4436,9 @@ mod tests {
                         break text;
                     }
                 };
-                let (is_write, names_live_object) = match request.split(' ').next() {
+                let deletes_dependents = request.contains(r#""propagationPolicy":"Background""#);
+                let (is_write, is_accepted) = match request.split(' ').next() {
+                    Some("DELETE") if !deletes_dependents => (false, false),
                     _ if request.contains("dryRun") => (false, true),
                     Some("PATCH") => (true, request.contains(r#""resourceVersion":"7""#)),
                     Some("DELETE") => (true, request.contains(r#""uid":"live-uid""#)),
@@ -4455,7 +4459,7 @@ mod tests {
                         "reason": "ServiceUnavailable", "message": "etcd leader changed", "code": 503
                     });
                     ("503 Service Unavailable", busy)
-                } else if !names_live_object {
+                } else if !is_accepted {
                     let conflict = serde_json::json!({
                         "apiVersion": "v1", "kind": "Status", "metadata": {}, "status": "Failure",
                         "reason": "Conflict", "message": "the object has been modified", "code": 409
