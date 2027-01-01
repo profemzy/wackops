@@ -116,6 +116,7 @@ pub fn project_dynamic_object(
     let mut selector = BTreeMap::new();
     let mut config_refs = Vec::new();
     let mut ingress_backends = Vec::new();
+    let mut scale_target = None;
     let mut gpu = None;
 
     match kind.as_str() {
@@ -1026,6 +1027,15 @@ pub fn project_dynamic_object(
             if api_version.starts_with("serving.kserve.io/") {
                 gpu = Some(service_facts(data));
             }
+            if api_version.starts_with("gateway.networking.k8s.io/") {
+                ingress_backends = route_backends(data, namespace.as_deref());
+            }
+            if api_version.starts_with("autoscaling/") {
+                let target = |field| str_at(data, &["spec", "scaleTargetRef", field]);
+                scale_target = target("kind")
+                    .zip(target("name"))
+                    .map(|(kind, name)| (kind.to_string(), name.to_string()));
+            }
             if let Some(phase) = str_at(data, &["status", "phase"]) {
                 status_label = phase.to_string();
             } else if matches!(gpu, Some(GpuFacts::Service { .. }))
@@ -1124,8 +1134,26 @@ pub fn project_dynamic_object(
         selector,
         config_refs,
         ingress_backends,
+        scale_target,
         gpu,
     }
+}
+
+/// The Services that the rules of a route of the Gateway API name.
+fn route_backends(data: &Value, own_namespace: Option<&str>) -> Vec<String> {
+    let list = |value: &Value, key: &str| value[key].as_array().cloned().unwrap_or_default();
+    list(&data["spec"], "rules")
+        .iter()
+        .flat_map(|rule| list(rule, "backendRefs"))
+        .filter(|backend| backend["kind"].as_str().unwrap_or("Service") == "Service")
+        .filter_map(|backend| {
+            let name = backend["name"].as_str()?;
+            Some(match backend["namespace"].as_str() {
+                Some(other) if Some(other) != own_namespace => format!("{other}/{name}"),
+                _ => name.to_string(),
+            })
+        })
+        .collect()
 }
 
 pub fn build_resource_detail(
@@ -1535,6 +1563,37 @@ mod tests {
             "test fixture must mirror Kubernetes List item with omitted apiVersion/kind"
         );
         obj
+    }
+
+    #[test]
+    fn reads_what_routes_lead_to_and_what_autoscalers_scale() {
+        let project = |api_version: &str, kind: &str, spec: Value| {
+            let object = dyn_obj_without_types(json!({
+                "metadata": { "name": "a", "namespace": "shop", "uid": "a" }, "spec": spec
+            }));
+            project_dynamic_object(&ContextId::new("live"), api_version, kind, "", &object)
+        };
+        let route = project(
+            "gateway.networking.k8s.io/v1",
+            "HTTPRoute",
+            json!({ "rules": [
+                { "backendRefs": [{ "name": "web" }, { "name": "api", "namespace": "shop" }] },
+                { "backendRefs": [
+                    { "name": "chat", "namespace": "ai" },
+                    { "name": "files", "kind": "Bucket", "group": "example.com" }
+                ] },
+                {}
+            ] }),
+        );
+        assert_eq!(route.ingress_backends, ["web", "api", "ai/chat"]);
+
+        let scaler = project(
+            "autoscaling/v2",
+            "HorizontalPodAutoscaler",
+            json!({ "scaleTargetRef": { "kind": "Deployment", "name": "api" } }),
+        );
+        let expected = ("Deployment".to_string(), "api".to_string());
+        assert_eq!(scaler.scale_target, Some(expected));
     }
 
     #[test]

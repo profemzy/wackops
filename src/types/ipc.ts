@@ -788,6 +788,21 @@ export function gitOpsDriftWarning(owner: GitOpsOwner): string {
     : `${owner.tool} can undo a live change. Change it in Git to keep it.${where}`;
 }
 
+export interface AffectedObject {
+  resource: ResourceRef;
+  effect: string;
+  /** It can stop working, or is deleted. */
+  isLoss: boolean;
+}
+
+/** What else a change affects. */
+export interface BlastRadius {
+  facts: string[];
+  affected: AffectedObject[];
+  /** Kinds that could not be read, so objects of them can be missing. */
+  unread: string[];
+}
+
 /** A change as text for Git. WackOps does not write to Git. */
 export interface GitPatch {
   kustomize: string;

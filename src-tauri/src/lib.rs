@@ -11,13 +11,13 @@ use wackops_diagnostics::AppPaths;
 use wackops_domain::{
     ActionExecutionResult, ActionPreview, ActivityEntry, AiConnectionTestResult,
     AiContextEgressPolicy, AiContextPolicyEntry, AiModelsResult, AiProviderProfile,
-    AiProviderProfileInput, AiSettings, AiStreamEnvelope, ApiResourceDescriptor, ContextId,
-    ContextInfo, DependencyGraph, DiagnosticsReport, ErrorDetail, EventSummary, Generation,
-    GpuLive, GpuOverview, HelmListResult, HelmReleaseSummary, HelmRevisionDiff, HomeOverview,
-    IncidentReport, LogBatch, LogLine, MutationRequest, NamespaceScope, PortForwardInfo,
-    PrepareAiPromptRequest, PreparedPromptManifest, ProjectDefinition, RbacCheckRequest,
-    RbacCheckResult, ResourceDetail, ResourceRef, ResourceSummary, ScopedResponse,
-    SearchResultItem, StorageProblem, UserPreferences, WriteModeState,
+    AiProviderProfileInput, AiSettings, AiStreamEnvelope, ApiResourceDescriptor, BlastRadius,
+    ContextId, ContextInfo, DependencyGraph, DiagnosticsReport, ErrorDetail, EventSummary,
+    Generation, GpuLive, GpuOverview, HelmListResult, HelmReleaseSummary, HelmRevisionDiff,
+    HomeOverview, IncidentReport, LogBatch, LogLine, MutationRequest, NamespaceScope,
+    PortForwardInfo, PrepareAiPromptRequest, PreparedPromptManifest, ProjectDefinition,
+    RbacCheckRequest, RbacCheckResult, ResourceDetail, ResourceRef, ResourceSummary,
+    ScopedResponse, SearchResultItem, StorageProblem, UserPreferences, WriteModeState,
 };
 use wackops_engine::WackOpsEngine;
 
@@ -315,6 +315,14 @@ async fn preview_mutation(
     request: MutationRequest,
 ) -> Result<ActionPreview, ErrorDetail> {
     state.engine.preview_action(request).await
+}
+
+#[tauri::command]
+async fn get_blast_radius(
+    state: State<'_, AppState>,
+    preview_id: String,
+) -> Result<Option<BlastRadius>, ErrorDetail> {
+    state.engine.get_blast_radius(&preview_id).await
 }
 
 #[tauri::command]
@@ -709,6 +717,7 @@ pub fn run() {
             set_write_mode,
             get_write_mode,
             preview_mutation,
+            get_blast_radius,
             execute_mutation,
             fetch_pod_logs,
             start_log_stream,

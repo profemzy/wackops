@@ -1,4 +1,5 @@
 pub mod ai_orchestrator;
+mod blast;
 pub mod demo;
 mod gpu;
 mod gpu_live;
@@ -101,6 +102,7 @@ struct CachedPreviewEntry {
     payload_hash: String,
     requires_typed_confirmation: bool,
     can_execute: bool,
+    change: Option<wackops_graph::Change>,
     created_at: Instant,
 }
 
@@ -2293,6 +2295,7 @@ impl WackOpsEngine {
                 payload_hash: hash,
                 requires_typed_confirmation: preview.requires_typed_confirmation,
                 can_execute: preview.can_execute,
+                change: blast::change_of(req, preview),
                 created_at: now,
             },
         );
@@ -4016,6 +4019,88 @@ mod tests {
         let again = engine.preview_action(suspend).await.unwrap();
         assert!(again.is_noop);
         assert_eq!(again.git_patch, None);
+    }
+
+    #[tokio::test]
+    async fn shows_what_a_previewed_change_affects() {
+        let engine = WackOpsEngine::new_for_test();
+        engine.enable_demo_mode().await;
+        let context_id = ContextId::new(DEMO_CTX_PRIMARY);
+        engine.select_context(context_id.clone()).await;
+        let target = {
+            let demos = engine.demo_clusters.read().await;
+            let found = demos[&context_id].resources.iter().find(|r| {
+                r.resource_ref.kind == "Deployment" && r.resource_ref.name == "checkout-api"
+            });
+            found.unwrap().resource_ref.clone()
+        };
+        let mut request = MutationRequest {
+            context_id,
+            target,
+            mutation_kind: MutationKind::Scale,
+            desired_replicas: Some(0),
+            yaml_content: None,
+            config_map_data: None,
+            target_revision: None,
+            preview_id: None,
+            ai_attribution: None,
+        };
+        let preview = engine.preview_action(request.clone()).await.unwrap();
+        let radius = engine.get_blast_radius(&preview.preview_id).await.unwrap();
+        let radius = radius.unwrap();
+        assert!(radius.facts[0].starts_with("Stops"), "{radius:?}");
+        for kind in ["Service", "Ingress"] {
+            let mut affected = radius.affected.iter();
+            assert!(
+                affected.any(|a| a.resource.kind == kind && a.is_loss),
+                "{radius:?}"
+            );
+        }
+        assert!(radius.unread.is_empty(), "{radius:?}");
+
+        request.desired_replicas = Some(2);
+        let preview = engine.preview_action(request).await.unwrap();
+        assert!(preview.is_noop);
+        let radius = engine.get_blast_radius(&preview.preview_id).await;
+        assert_eq!(radius.unwrap(), None);
+        assert!(engine.get_blast_radius("gone").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn says_which_kinds_it_could_not_read() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(serve_pod_and_deny(listener, &["/services"], Arc::default()));
+        let engine = WackOpsEngine::new_for_test();
+        let context_id = ContextId::new("prod");
+        engine.apply_kubeconfigs(prod_kubeconfig(&url)).await;
+        engine.select_context(context_id.clone()).await;
+        let request = MutationRequest {
+            context_id: context_id.clone(),
+            target: ResourceRef {
+                context_id,
+                api_version: "v1".into(),
+                kind: "Pod".into(),
+                plural: "pods".into(),
+                namespace: Some("default".into()),
+                name: "api-0".into(),
+                uid: "u-pod".into(),
+                resource_version: None,
+            },
+            mutation_kind: MutationKind::Delete,
+            desired_replicas: None,
+            yaml_content: None,
+            config_map_data: None,
+            target_revision: None,
+            preview_id: None,
+            ai_attribution: None,
+        };
+        let preview = engine.preview_action(request).await.unwrap();
+        let radius = engine.get_blast_radius(&preview.preview_id).await.unwrap();
+        let radius = radius.unwrap();
+        assert_eq!(radius.facts, ["Stops 1 running Pod."]);
+        // This server does not tell which APIs it has
+        assert_eq!(radius.unread, ["Services", "HorizontalPodAutoscalers"]);
     }
 
     /// What loading a kubeconfig file gives when its only context, "prod", points at `server`.

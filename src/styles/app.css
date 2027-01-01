@@ -3429,3 +3429,53 @@ dialog::backdrop {
   min-height: 0;
   overflow-y: auto;
 }
+
+.blast-radius h2 {
+  margin: 0 0 6px;
+  font-size: 0.85rem;
+}
+
+.blast-radius-facts,
+.blast-radius-list {
+  margin: 0 0 6px;
+  font-size: 0.83rem;
+}
+
+.blast-radius-facts {
+  padding-left: 18px;
+}
+
+.blast-radius-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 0;
+  list-style: none;
+}
+
+.blast-radius-list li {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  overflow-wrap: anywhere;
+}
+
+.blast-radius-list svg {
+  flex-shrink: 0;
+  margin-top: 3px;
+  color: var(--wackops-ink-muted);
+}
+
+.blast-radius-list .loss svg {
+  color: var(--wackops-warning-icon);
+}
+
+.blast-radius .btn {
+  margin-bottom: 8px;
+}
+
+.blast-radius-note {
+  margin: 0;
+  font-size: 0.78rem;
+  color: var(--wackops-ink-muted);
+}

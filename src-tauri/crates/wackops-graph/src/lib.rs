@@ -1,4 +1,6 @@
+mod blast;
 mod gpu;
+pub use blast::{Change, blast_radius};
 pub use gpu::{PodsRead, build_gpu_overview, gpu_repair_findings, gpu_totals};
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -838,7 +840,12 @@ mod tests {
     use super::*;
     use wackops_domain::{ContainerSummary, OwnerRefSummary, ResourceRef};
 
-    fn make_resource(kind: &str, ns: Option<&str>, name: &str, uid: &str) -> ResourceSummary {
+    pub(crate) fn make_resource(
+        kind: &str,
+        ns: Option<&str>,
+        name: &str,
+        uid: &str,
+    ) -> ResourceSummary {
         ResourceSummary {
             resource_ref: ResourceRef {
                 context_id: ContextId::new("ctx-1"),
@@ -870,6 +877,7 @@ mod tests {
             selector: BTreeMap::new(),
             config_refs: Vec::new(),
             ingress_backends: Vec::new(),
+            scale_target: None,
             gpu: None,
         }
     }

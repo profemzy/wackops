@@ -1125,6 +1125,7 @@ fn base_resource(
         selector: BTreeMap::new(),
         config_refs: Vec::new(),
         ingress_backends: Vec::new(),
+        scale_target: None,
         gpu: None,
     }
 }

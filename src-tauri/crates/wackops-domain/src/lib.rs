@@ -1,7 +1,9 @@
 pub mod ai;
+pub mod blast;
 pub mod gitops;
 pub mod gpu;
 pub use ai::*;
+pub use blast::*;
 pub use gitops::*;
 pub use gpu::*;
 
@@ -335,7 +337,12 @@ pub struct ResourceSummary {
     pub containers: Vec<ContainerSummary>,
     pub selector: BTreeMap<String, String>,
     pub config_refs: Vec<ConfigRefTarget>,
+    /// Services that an Ingress or a route of the Gateway API leads to: `name`, or
+    /// `namespace/name` for one in another namespace.
     pub ingress_backends: Vec<String>,
+    /// Kind and name of the object that a HorizontalPodAutoscaler scales.
+    #[serde(skip)]
+    pub scale_target: Option<(String, String)>,
     #[serde(skip)]
     pub gpu: Option<GpuFacts>,
 }
