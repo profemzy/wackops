@@ -946,12 +946,8 @@ pub async fn preview_mutation(
         }
     };
 
-    // Other errors, such as a timeout or a missing permission, say nothing about the change
-    let change_rejected = match &dry_run_result {
-        Err(KubeError::Api { status: 403, .. }) => rbac_verdict.is_allowed(),
-        Err(KubeError::Api { status, .. }) => matches!(status, 400 | 422),
-        _ => false,
-    };
+    let may_write = rbac_verdict.is_allowed();
+    let change_rejected = matches!(&dry_run_result, Err(e) if e.rejects_change(may_write));
     let (dry_run_passed, dry_run_message) = match dry_run_result {
         Ok(msg) => (true, msg),
         // The YAML carries the version it was loaded at, so refreshing the preview cannot fix this

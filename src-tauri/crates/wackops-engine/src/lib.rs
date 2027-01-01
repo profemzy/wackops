@@ -5,7 +5,7 @@ mod gpu_live;
 pub mod search;
 
 use crate::ai_orchestrator::StagedManifestRecord;
-use crate::demo::{DEMO_CTX_PRIMARY, DEMO_CTX_RESTRICTED, DemoCluster};
+use crate::demo::{DEMO_CTX_PRIMARY, DEMO_CTX_RESTRICTED, DemoCluster, is_suspended};
 use chrono::{Duration as ChronoDuration, Utc};
 use k8s_openapi::api::core::v1::Pod;
 use kube::Client;
@@ -2440,7 +2440,32 @@ impl WackOpsEngine {
                         req.target.name
                     )
                 }
-                _ => {
+                MutationKind::SuspendCronJob | MutationKind::ResumeCronJob => {
+                    let suspend = req.mutation_kind == MutationKind::SuspendCronJob;
+                    let current = demo
+                        .detail_for(&req.target)
+                        .is_some_and(|detail| is_suspended(&detail.summary));
+                    is_noop = current == suspend;
+                    diff_lines.push(SemanticDiffLine {
+                        kind: if is_noop {
+                            DiffLineKind::Context
+                        } else {
+                            DiffLineKind::Modified
+                        },
+                        path: "spec.suspend".into(),
+                        old_value: Some(current.to_string()),
+                        new_value: Some(suspend.to_string()),
+                        display: format!("spec.suspend: {current} -> {suspend}"),
+                    });
+                    impact_lines.push(if suspend {
+                        "Prevents future scheduled Job executions; running Jobs are not terminated."
+                            .into()
+                    } else {
+                        "Re-enables future scheduled Job executions on this CronJob.".into()
+                    });
+                    format_mutation_summary(&req)
+                }
+                MutationKind::RolloutUndo => {
                     impact_lines.push("Validated manifest change in demo sandbox.".into());
                     format!(
                         "{:?} on {} '{}'",
@@ -2744,6 +2769,23 @@ impl WackOpsEngine {
                     let new_data = req.config_map_data.clone().unwrap_or_default();
                     demo.config_maps
                         .insert((ns, req.target.name.clone()), new_data);
+                }
+                MutationKind::SuspendCronJob | MutationKind::ResumeCronJob => {
+                    let suspend = req.mutation_kind == MutationKind::SuspendCronJob;
+                    if let Some(r) = demo.resources.iter_mut().find(|r| {
+                        r.resource_ref.name == req.target.name
+                            && r.resource_ref.kind == req.target.kind
+                            && r.resource_ref.namespace == req.target.namespace
+                    }) {
+                        let (field, label, health) = if suspend {
+                            ("Yes", "Suspended", wackops_domain::HealthStatus::Warning)
+                        } else {
+                            ("No", "Scheduled", wackops_domain::HealthStatus::Healthy)
+                        };
+                        r.summary_fields.insert("Suspended".into(), field.into());
+                        r.status_label = label.into();
+                        r.health = health;
+                    }
                 }
                 _ => {}
             }
@@ -3789,8 +3831,13 @@ mod tests {
     }
 
     /// An API server with the Deployment `api`, which has no `spec.replicas`. It answers every
-    /// write with an error.
-    async fn serve_deployment_and_reject(listener: TcpListener, may_write: bool) {
+    /// write with the error `code` and `message`.
+    async fn serve_deployment_and_reject(
+        listener: TcpListener,
+        may_write: bool,
+        code: u16,
+        message: &'static str,
+    ) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         while let Ok((mut socket, _)) = listener.accept().await {
             tokio::spawn(async move {
@@ -3809,26 +3856,21 @@ mod tests {
                 }
                 let (status, body) = match raw.split(|b| *b == b' ').next() {
                     Some(b"POST") => (
-                        "201 Created",
+                        "201 Created".to_string(),
                         serde_json::json!({
                             "apiVersion": "authorization.k8s.io/v1", "kind": "SelfSubjectAccessReview",
                             "metadata": {}, "spec": {}, "status": { "allowed": may_write }
                         }),
                     ),
                     Some(b"PATCH") => (
-                        if may_write {
-                            "422 Unprocessable Entity"
-                        } else {
-                            "403 Forbidden"
-                        },
+                        format!("{code} Error"),
                         serde_json::json!({
                             "apiVersion": "v1", "kind": "Status", "metadata": {}, "status": "Failure",
-                            "reason": if may_write { "Invalid" } else { "Forbidden" },
-                            "message": "rejected-by-quota", "code": if may_write { 422 } else { 403 }
+                            "reason": "", "message": message, "code": code
                         }),
                     ),
                     _ => (
-                        "200 OK",
+                        "200 OK".to_string(),
                         serde_json::json!({
                             "apiVersion": "apps/v1", "kind": "Deployment",
                             "metadata": { "name": "api", "namespace": "shop", "uid": "u", "resourceVersion": "1" },
@@ -3846,10 +3888,17 @@ mod tests {
         }
     }
 
-    async fn preview_scale(may_write: bool, replicas: i32) -> ActionPreview {
+    async fn preview_scale(
+        replicas: i32,
+        may_write: bool,
+        code: u16,
+        message: &'static str,
+    ) -> ActionPreview {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(serve_deployment_and_reject(listener, may_write));
+        tokio::spawn(serve_deployment_and_reject(
+            listener, may_write, code, message,
+        ));
         let engine = WackOpsEngine::new_for_test();
         let context_id = ContextId::new("prod");
         engine.apply_kubeconfigs(prod_kubeconfig(&url)).await;
@@ -3879,29 +3928,94 @@ mod tests {
 
     #[tokio::test]
     async fn gives_no_patch_for_git_if_nothing_changes() {
-        let preview = preview_scale(true, 1).await;
+        let preview = preview_scale(1, true, 422, "").await;
         assert!(preview.is_noop);
         assert_eq!(preview.git_patch, None);
     }
 
     #[tokio::test]
     async fn the_patch_for_git_says_if_the_cluster_rejected_the_change() {
-        let preview = preview_scale(true, 3).await;
-        assert!(!preview.dry_run_passed);
-        let patch = preview.git_patch.unwrap();
-        assert!(patch.notes[0].contains("rejected this change"), "{patch:?}");
-        assert!(
-            patch.description.contains("rejected this change"),
-            "{patch:?}"
-        );
-        // The reason can contain values of the object
-        assert!(!format!("{patch:?}").contains("rejected-by-quota"));
+        for (may_write, code, message, rejected) in [
+            (true, 422, "Deployment is invalid: field is immutable", true),
+            (
+                true,
+                400,
+                "admission webhook \"a\" denied the request",
+                true,
+            ),
+            (true, 403, "exceeded quota: a", true),
+            (
+                true,
+                500,
+                "failed to create typed patch object: field not declared in schema",
+                true,
+            ),
+            // These say nothing about the change
+            (false, 403, "cannot patch resource", false),
+            (
+                true,
+                400,
+                "admission webhook \"a\" does not support dry run",
+                false,
+            ),
+            (true, 409, "Apply failed with 1 conflict", false),
+            (true, 500, "etcdserver: leader changed", false),
+        ] {
+            let preview = preview_scale(3, may_write, code, message).await;
+            assert!(!preview.dry_run_passed);
+            assert!(preview.dry_run_message.contains(message), "{preview:?}");
+            let patch = preview.git_patch.unwrap();
+            let warns = |text: &String| text.contains("rejected this change");
+            assert_eq!(patch.notes.iter().any(warns), rejected, "{code} {message}");
+            assert_eq!(warns(&patch.description), rejected, "{code} {message}");
+            // The reason can contain values of the object
+            assert!(!format!("{patch:?}").contains(message), "{patch:?}");
+        }
+    }
 
-        // Without permission to write, the dry-run says nothing about the change
-        let preview = preview_scale(false, 3).await;
-        assert!(!preview.dry_run_passed);
-        let patch = preview.git_patch.unwrap();
-        assert!(!format!("{patch:?}").contains("rejected"), "{patch:?}");
+    #[tokio::test]
+    async fn demo_cron_jobs_can_be_suspended_and_resumed() {
+        let engine = WackOpsEngine::new_for_test();
+        engine.enable_demo_mode().await;
+        let context_id = ContextId::new(DEMO_CTX_PRIMARY);
+        engine.select_context(context_id.clone()).await;
+        engine.set_write_mode(context_id.clone(), true, None).await;
+        let target = {
+            let demos = engine.demo_clusters.read().await;
+            let mut all = demos[&context_id].resources.iter();
+            let found = all.find(|r| r.resource_ref.kind == "CronJob");
+            found.unwrap().resource_ref.clone()
+        };
+        let request = |mutation_kind| MutationRequest {
+            context_id: context_id.clone(),
+            target: target.clone(),
+            mutation_kind,
+            desired_replicas: None,
+            yaml_content: None,
+            config_map_data: None,
+            target_revision: None,
+            preview_id: None,
+            ai_attribution: None,
+        };
+        let resume = engine.preview_action(request(MutationKind::ResumeCronJob));
+        let resume = resume.await.unwrap();
+        assert!(resume.is_noop);
+        assert_eq!(resume.git_patch, None);
+
+        let mut suspend = request(MutationKind::SuspendCronJob);
+        let preview = engine.preview_action(suspend.clone()).await.unwrap();
+        let ops: serde_json::Value =
+            serde_json::from_str(&preview.git_patch.unwrap().json_patch).unwrap();
+        assert_eq!(
+            ops,
+            serde_json::json!([{ "op": "add", "path": "/spec/suspend", "value": true }])
+        );
+        suspend.preview_id = Some(preview.preview_id);
+        assert!(engine.execute_action(suspend.clone(), None).await.succeeded);
+        suspend.preview_id = None;
+        let again = engine.preview_action(suspend).await.unwrap();
+        assert!(again.is_noop);
+        assert_eq!(again.git_patch, None);
     }
 
     /// What loading a kubeconfig file gives when its only context, "prod", points at `server`.
