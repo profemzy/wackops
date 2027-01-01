@@ -199,8 +199,8 @@ export function LogViewer({
   const loadLogs = async () => {
     const seq = ++loadSeqRef.current;
     await stopActiveStream();
-    setFollowing(false);
     if (seq !== loadSeqRef.current) return;
+    setFollowing(false);
     setLoading(true);
     setError(null);
     setStreamEnded(false);
@@ -246,7 +246,11 @@ export function LogViewer({
       setFollowing(false);
       return;
     }
+    // The stream sends the last lines itself, so a load that still runs must not replace them
+    const loadSeq = ++loadSeqRef.current;
+    setLoading(true);
     await stopActiveStream();
+    if (loadSeq !== loadSeqRef.current) return;
     const followSeq = ++followSeqRef.current;
     setError(null);
     setStreamEnded(false);
@@ -289,6 +293,7 @@ export function LogViewer({
         await getApi().stopLogStream(sid).catch(() => {});
         return;
       }
+      setLoading(false);
       if (endedEarly) return;
       streamIdRef.current = sid;
       setFollowing(true);
@@ -299,6 +304,7 @@ export function LogViewer({
           ? String((err as { message: unknown }).message)
           : String(err);
       setError(msg);
+      setLoading(false);
       setFollowing(false);
     }
   };
