@@ -27,7 +27,9 @@ use isakoso_kube::client::{
     read_next_log_line, reveal_secret_key, standard_descriptors, validate_manifest_target_identity,
 };
 use isakoso_kube::helm::diff_helm_revisions;
-use isakoso_kube::kubeconfig::{ClientUse, build_client_for_context, load_kubeconfigs};
+use isakoso_kube::kubeconfig::{
+    ClientUse, LoadedKubeconfigs, build_client_for_context, load_kubeconfigs,
+};
 use isakoso_storage::AppStorage;
 use k8s_openapi::api::core::v1::Pod;
 use kube::Client;
@@ -46,6 +48,8 @@ use uuid::Uuid;
 
 struct ContextRuntime {
     info: ContextInfo,
+    /// Every client of this context is built from this, so they all reach the same cluster.
+    kubeconfig: Arc<Kubeconfig>,
     client: Option<Client>,
     stream_client: Option<Client>,
     descriptors: Vec<ApiResourceDescriptor>,
@@ -58,6 +62,10 @@ struct ContextRuntime {
 }
 
 impl ContextRuntime {
+    fn is_connected(&self) -> bool {
+        self.client.is_some() || self.stream_client.is_some()
+    }
+
     fn client_slot(&mut self, client_use: ClientUse) -> &mut Option<Client> {
         match client_use {
             ClientUse::Requests => &mut self.client,
@@ -94,7 +102,6 @@ pub struct IsakosoEngine {
     app_version: String,
     pub(crate) storage: Arc<AppStorage>,
     pub(crate) diagnostics: Arc<DiagnosticsStore>,
-    kubeconfig: RwLock<Option<Kubeconfig>>,
     kubeconfig_sources: RwLock<Vec<String>>,
     pub(crate) contexts: RwLock<HashMap<ContextId, ContextRuntime>>,
     demo_clusters: RwLock<HashMap<ContextId, DemoCluster>>,
@@ -132,7 +139,6 @@ impl IsakosoEngine {
             app_version: app_version.into(),
             storage: Arc::new(storage),
             diagnostics: Arc::new(diagnostics),
-            kubeconfig: RwLock::new(None),
             kubeconfig_sources: RwLock::new(Vec::new()),
             contexts: RwLock::new(HashMap::new()),
             demo_clusters: RwLock::new(HashMap::new()),
@@ -172,11 +178,17 @@ impl IsakosoEngine {
     /// Does NOT silently replace missing/failed kubeconfigs with demo data, and never duplicates demo entries.
     pub async fn reload_kubeconfigs(&self) -> Vec<ContextInfo> {
         let prefs = self.storage.load_preferences().unwrap_or_default();
+        self.apply_kubeconfigs(load_kubeconfigs(&prefs.extra_kubeconfig_paths))
+            .await;
+        self.list_contexts().await
+    }
+
+    async fn apply_kubeconfigs(&self, loaded: Result<LoadedKubeconfigs, KubeError>) {
         let demo_ids: std::collections::HashSet<ContextId> =
             self.demo_clusters.read().await.keys().cloned().collect();
-        match load_kubeconfigs(&prefs.extra_kubeconfig_paths) {
+        match loaded {
             Ok(loaded) => {
-                *self.kubeconfig.write().await = Some(loaded.merged);
+                let kubeconfig = Arc::new(loaded.merged);
                 *self.kubeconfig_sources.write().await = loaded
                     .sources
                     .iter()
@@ -188,8 +200,20 @@ impl IsakosoEngine {
                 map.retain(|id, _| demo_ids.contains(id) || fresh_ids.contains(id));
                 for ctx in loaded.contexts {
                     let id = ctx.id.clone();
-                    map.entry(id.clone()).or_insert_with(|| ContextRuntime {
-                        info: ctx.clone(),
+                    if let Some(rt) = map.get_mut(&id) {
+                        if !rt.is_connected() {
+                            rt.info = ContextInfo {
+                                connection_state: rt.info.connection_state,
+                                last_error: rt.info.last_error.take(),
+                                ..ctx
+                            };
+                            rt.kubeconfig = kubeconfig.clone();
+                        }
+                        continue;
+                    }
+                    let runtime = ContextRuntime {
+                        info: ctx,
+                        kubeconfig: kubeconfig.clone(),
                         client: None,
                         stream_client: None,
                         descriptors: standard_descriptors(),
@@ -199,14 +223,20 @@ impl IsakosoEngine {
                         cached_events: Vec::new(),
                         last_good_at: None,
                         write_mode: WriteModeState {
-                            context_id: id,
+                            context_id: id.clone(),
                             enabled: false,
                             enabled_at: None,
                             expires_at: None,
                             reason: None,
                         },
-                    });
+                    };
+                    map.insert(id, runtime);
                 }
+                self.pending_previews
+                    .write()
+                    .await
+                    .retain(|_, p| map.contains_key(&p.context_id));
+                drop(map);
                 self.diagnostics.record(
                     "INFO",
                     "kubeconfig",
@@ -218,8 +248,6 @@ impl IsakosoEngine {
                     .record("WARN", "kubeconfig", &e.to_string());
             }
         }
-
-        self.list_contexts().await
     }
 
     /// Explicitly enables the local opt-in demo sandbox contexts (never enabled silently).
@@ -236,6 +264,7 @@ impl IsakosoEngine {
         for (id, demo) in self.demo_clusters.read().await.iter() {
             map.entry(id.clone()).or_insert_with(|| ContextRuntime {
                 info: demo.context.clone(),
+                kubeconfig: Arc::default(),
                 client: None,
                 stream_client: None,
                 descriptors: demo.descriptors.clone(),
@@ -448,26 +477,26 @@ impl IsakosoEngine {
         context_id: &ContextId,
         client_use: ClientUse,
     ) -> Result<Client, KubeError> {
-        if let Some(client) = self
-            .contexts
-            .write()
-            .await
-            .get_mut(context_id)
-            .and_then(|rt| rt.client_slot(client_use).clone())
-        {
-            return Ok(client);
+        let name = context_id.as_str();
+        let not_loaded = || KubeError::Kubeconfig(format!("Context '{name}' is not loaded"));
+        loop {
+            let kubeconfig = {
+                let mut contexts = self.contexts.write().await;
+                let rt = contexts.get_mut(context_id).ok_or_else(not_loaded)?;
+                if let Some(client) = rt.client_slot(client_use) {
+                    return Ok(client.clone());
+                }
+                rt.kubeconfig.clone()
+            };
+            let client = build_client_for_context(&kubeconfig, name, client_use).await?;
+            let mut contexts = self.contexts.write().await;
+            let rt = contexts.get_mut(context_id).ok_or_else(not_loaded)?;
+            // A reload during the build may have moved this context to another cluster.
+            if Arc::ptr_eq(&rt.kubeconfig, &kubeconfig) {
+                *rt.client_slot(client_use) = Some(client.clone());
+                return Ok(client);
+            }
         }
-        let kc = self
-            .kubeconfig
-            .read()
-            .await
-            .clone()
-            .ok_or_else(|| KubeError::Kubeconfig("No kubeconfig loaded".into()))?;
-        let client = build_client_for_context(&kc, context_id.as_str(), client_use).await?;
-        if let Some(rt) = self.contexts.write().await.get_mut(context_id) {
-            *rt.client_slot(client_use) = Some(client.clone());
-        }
-        Ok(client)
     }
 
     /// Probes cluster connectivity, API version, discovery catalog, and namespaces truthfully.
@@ -3569,6 +3598,52 @@ fn format_mutation_summary(req: &MutationRequest) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use isakoso_kube::kubeconfig::load_kubeconfig_from_file;
+
+    /// What loading a kubeconfig file gives when its only context, "prod", points at `server`.
+    fn prod_kubeconfig(server: &str) -> Result<LoadedKubeconfigs, KubeError> {
+        let file = std::env::temp_dir().join(format!("isakoso-test-{}.yaml", Uuid::new_v4()));
+        let yaml = format!(
+            "{{apiVersion: v1, kind: Config, current-context: prod, \
+             clusters: [{{name: c, cluster: {{server: '{server}'}}}}], \
+             contexts: [{{name: prod, context: {{cluster: c, user: u}}}}], \
+             users: [{{name: u, user: {{}}}}]}}"
+        );
+        std::fs::write(&file, yaml).unwrap();
+        let loaded = load_kubeconfig_from_file(&file);
+        std::fs::remove_file(&file).unwrap();
+        loaded
+    }
+
+    #[tokio::test]
+    async fn reload_never_splits_a_connected_context_between_two_clusters() {
+        let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let second = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let first_url = format!("http://{}", first.local_addr().unwrap());
+        let second_url = format!("http://{}", second.local_addr().unwrap());
+        let prod = ContextId::new("prod");
+
+        let connected = IsakosoEngine::new_for_test();
+        connected
+            .apply_kubeconfigs(prod_kubeconfig(&first_url))
+            .await;
+        connected.get_or_build_client(&prod).await.unwrap();
+        let unused = IsakosoEngine::new_for_test();
+        unused.apply_kubeconfigs(prod_kubeconfig(&first_url)).await;
+
+        for (engine, url, listener) in [
+            (&connected, &first_url, &first),
+            (&unused, &second_url, &second),
+        ] {
+            engine.apply_kubeconfigs(prod_kubeconfig(&second_url)).await;
+            assert_eq!(&engine.list_contexts().await[0].server, url);
+            let client = engine.get_or_build_stream_client(&prod).await.unwrap();
+            let request = tokio::spawn(async move { client.apiserver_version().await });
+            let reached = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await;
+            assert!(reached.is_ok(), "expected a connection to {url}");
+            request.abort();
+        }
+    }
 
     #[tokio::test]
     async fn multi_context_isolation_and_write_mode_reset_on_switch() {
