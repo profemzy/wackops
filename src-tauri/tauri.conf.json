@@ -36,8 +36,8 @@
     "category": "DeveloperTool",
     "publisher": "InfoTitans",
     "homepage": "https://wackops.com",
-    "shortDescription": "WackOps by InfoTitans - native Kubernetes operations desktop app built in Rust, with read-only-by-default guarded writes and optional private AI",
-    "longDescription": "WackOps (wackops.com) by InfoTitans (infotitans.com): fast, truthful, zero-account native desktop Kubernetes workbench built in Rust, featuring read-only-by-default guarded writes and optional private OpenAI-compatible AI triage.",
+    "shortDescription": "WackOps by InfoTitans - native Kubernetes desktop workbench in Rust for GPU and AI clusters: preview of what a change affects, GitOps-safe patches, optional private AI",
+    "longDescription": "WackOps (wackops.com) by InfoTitans (infotitans.com): native desktop Kubernetes workbench built in Rust for general, GPU and AI clusters, without an account. Shows what a change affects before you make it, exports patches for GitOps, is read-only by default, and can use your own OpenAI-compatible model.",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
