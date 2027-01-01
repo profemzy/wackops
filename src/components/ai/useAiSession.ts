@@ -74,7 +74,10 @@ interface BuiltRequest {
 
 /** The suggested questions become buttons when the answer is complete. */
 export function withoutSuggestedQuestions(answer: string): string {
-  return answer.replace(/(^|\n)(#{1,6} *|\*\*)ask next( questions)?[:* ]*(\n[\s\S]*)?$/i, '');
+  return answer.replace(
+    /(^|\n)((#+ *|\*\*)ask next( questions)?( *\([^)\n]*\))?[:* ]*|ask next( questions)?: *)(\n[\s\S]*)?$/i,
+    '',
+  );
 }
 
 const answerOf = ({ result, streamText }: AiSessionState) =>
