@@ -18,7 +18,7 @@ pub enum PodsRead<'a> {
 }
 
 impl<'a> PodsRead<'a> {
-    fn items(self) -> Option<&'a [ResourceSummary]> {
+    pub(crate) fn items(self) -> Option<&'a [ResourceSummary]> {
         match self {
             Self::AllNamespaces(pods) | Self::Partial(pods) => Some(pods),
             Self::Unread => None,
@@ -140,11 +140,11 @@ fn node_slots(node: &ResourceSummary, pods: PodsRead<'_>) -> Vec<GpuSlots> {
         .collect()
 }
 
-fn label<'a>(node: &'a ResourceSummary, key: &str) -> Option<&'a str> {
+pub(crate) fn label<'a>(node: &'a ResourceSummary, key: &str) -> Option<&'a str> {
     node.labels.get(key).map(String::as_str)
 }
 
-fn model_label(node: &ResourceSummary) -> Option<&str> {
+pub(crate) fn model_label(node: &ResourceSummary) -> Option<&str> {
     MODEL_LABELS.iter().find_map(|key| label(node, key))
 }
 
@@ -357,7 +357,7 @@ fn platform_pods(node: &ResourceSummary, pods: &[ResourceSummary]) -> Vec<GpuPla
     found
 }
 
-fn belongs_to(pod: &ResourceSummary, service: &ResourceSummary) -> bool {
+pub(crate) fn belongs_to(pod: &ResourceSummary, service: &ResourceSummary) -> bool {
     let target = &service.resource_ref;
     let group = target.api_version.split('/').next().unwrap_or_default();
     pod.resource_ref.namespace == target.namespace
@@ -379,7 +379,7 @@ fn service_row(service: &ResourceSummary, pods: Option<&[ResourceSummary]>) -> G
             .collect()
     });
     let load_failure = match &service.gpu {
-        Some(GpuFacts::Service { load_failure }) => load_failure.clone(),
+        Some(GpuFacts::Service { load_failure, .. }) => load_failure.clone(),
         _ => None,
     };
     let starting = service.health == HealthStatus::Danger
@@ -408,7 +408,7 @@ fn service_row(service: &ResourceSummary, pods: Option<&[ResourceSummary]>) -> G
 }
 
 /// A container failed, or runs again after it ended and is not ready yet, or the Pod was ready before.
-fn is_failing(pod: &ResourceSummary) -> bool {
+pub(crate) fn is_failing(pod: &ResourceSummary) -> bool {
     pod.health == HealthStatus::Danger
         || pod
             .containers
