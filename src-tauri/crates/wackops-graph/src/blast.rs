@@ -54,7 +54,6 @@ const KNOWN_KINDS: [&str; 19] = [
 
 pub fn blast_radius(target: &ResourceRef, change: Change, all: &[Object]) -> BlastRadius {
     let mut radius = Radius::new(target, change, all);
-    let group = api_group(&target.api_version);
     if change == Change::Delete {
         let owned_by_node = radius.manager().is_some_and(|owner| owner.kind == "Node");
         if target.kind == "Pod" && owned_by_node {
@@ -63,15 +62,6 @@ pub fn blast_radius(target: &ResourceRef, change: Change, all: &[Object]) -> Bla
         }
     }
     radius.add_general_facts();
-    if change == Change::Delete && (group, target.kind.as_str()) == ("batch", "Job") {
-        radius.fact("Kubernetes does not delete the Pods of this Job.");
-        match radius.owned.iter().filter(|o| is_running(o)).count() {
-            0 => {}
-            1 => radius.fact("1 Pod has not ended and stays."),
-            count => radius.fact(format!("{count} Pods have not ended and stay.")),
-        }
-        return radius.result;
-    }
     radius.add_deleted();
     radius.add_users();
     let pods = radius.add_pods();
@@ -950,7 +940,7 @@ mod tests {
     }
 
     #[test]
-    fn deleting_a_job_leaves_its_pods() {
+    fn deleting_a_job_deletes_its_pods() {
         let cron = object("CronJob", "nightly");
         let job = owned(object("Job", "train"), &cron);
         let mut ended = owned(pod("train-x"), &job);
@@ -958,19 +948,15 @@ mod tests {
             facts.finished = true;
         }
         let mut all = vec![ended, job.clone(), cron];
-        let leaves = "Kubernetes does not delete the Pods of this Job.";
-        let (facts, effects) = run(&all, "Job", "train", Change::Delete);
         let owner = "CronJob nightly can still create new Jobs.";
-        assert_eq!(facts, [owner, leaves]);
-        assert!(effects.is_empty(), "{effects:?}");
+        let (facts, effects) = run(&all, "Job", "train", Change::Delete);
+        assert_eq!(facts, [owner]);
+        assert_eq!(effects, ["!Pod/train-x: Is deleted too."]);
 
         all.push(owned(pod("train-y"), &job));
         let (facts, effects) = run(&all, "Job", "train", Change::Delete);
-        assert_eq!(facts, [owner, leaves, "1 Pod has not ended and stays."]);
-        assert!(effects.is_empty(), "{effects:?}");
-        all.push(owned(pod("train-z"), &job));
-        let (facts, _) = run(&all, "Job", "train", Change::Delete);
-        assert_eq!(facts[2], "2 Pods have not ended and stay.");
+        assert_eq!(facts, [owner, "Stops 1 Pod.", "Frees 1 x nvidia.com/gpu."]);
+        assert_eq!(effect_on(&effects, "Pod/train-y"), "Is deleted too.");
     }
 
     #[test]
