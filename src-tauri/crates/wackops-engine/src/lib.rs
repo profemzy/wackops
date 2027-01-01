@@ -2466,7 +2466,7 @@ impl WackOpsEngine {
                 None
             };
             let detail = demo.detail_for(&req.target);
-            let git_patch = detail.as_ref().and_then(|detail| {
+            let git_patch = detail.as_ref().filter(|_| !is_noop).and_then(|detail| {
                 let live = parse_single_yaml_document(&detail.yaml).ok()?;
                 let now = Utc::now().to_rfc3339();
                 build_git_patch(&live, &detail.summary, &req, &summary, &now).ok()
@@ -3788,6 +3788,122 @@ mod tests {
         );
     }
 
+    /// An API server with the Deployment `api`, which has no `spec.replicas`. It answers every
+    /// write with an error.
+    async fn serve_deployment_and_reject(listener: TcpListener, may_write: bool) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let complete = |raw: &[u8]| {
+                    let text = String::from_utf8_lossy(raw).to_lowercase();
+                    let (head, body) = text.split_once("\r\n\r\n")?;
+                    let length = head.split("content-length: ").nth(1);
+                    let length = length.and_then(|l| l.lines().next()?.trim().parse().ok());
+                    (body.len() >= length.unwrap_or(0)).then_some(())
+                };
+                while complete(&raw).is_none() {
+                    if socket.read_buf(&mut raw).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                }
+                let (status, body) = match raw.split(|b| *b == b' ').next() {
+                    Some(b"POST") => (
+                        "201 Created",
+                        serde_json::json!({
+                            "apiVersion": "authorization.k8s.io/v1", "kind": "SelfSubjectAccessReview",
+                            "metadata": {}, "spec": {}, "status": { "allowed": may_write }
+                        }),
+                    ),
+                    Some(b"PATCH") => (
+                        if may_write {
+                            "422 Unprocessable Entity"
+                        } else {
+                            "403 Forbidden"
+                        },
+                        serde_json::json!({
+                            "apiVersion": "v1", "kind": "Status", "metadata": {}, "status": "Failure",
+                            "reason": if may_write { "Invalid" } else { "Forbidden" },
+                            "message": "rejected-by-quota", "code": if may_write { 422 } else { 403 }
+                        }),
+                    ),
+                    _ => (
+                        "200 OK",
+                        serde_json::json!({
+                            "apiVersion": "apps/v1", "kind": "Deployment",
+                            "metadata": { "name": "api", "namespace": "shop", "uid": "u", "resourceVersion": "1" },
+                            "spec": {}
+                        }),
+                    ),
+                };
+                let body = body.to_string();
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    }
+
+    async fn preview_scale(may_write: bool, replicas: i32) -> ActionPreview {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(serve_deployment_and_reject(listener, may_write));
+        let engine = WackOpsEngine::new_for_test();
+        let context_id = ContextId::new("prod");
+        engine.apply_kubeconfigs(prod_kubeconfig(&url)).await;
+        engine.select_context(context_id.clone()).await;
+        let request = MutationRequest {
+            context_id: context_id.clone(),
+            target: ResourceRef {
+                context_id,
+                api_version: "apps/v1".into(),
+                kind: "Deployment".into(),
+                plural: "deployments".into(),
+                namespace: Some("shop".into()),
+                name: "api".into(),
+                uid: "u".into(),
+                resource_version: None,
+            },
+            mutation_kind: MutationKind::Scale,
+            desired_replicas: Some(replicas),
+            yaml_content: None,
+            config_map_data: None,
+            target_revision: None,
+            preview_id: None,
+            ai_attribution: None,
+        };
+        engine.preview_action(request).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn gives_no_patch_for_git_if_nothing_changes() {
+        let preview = preview_scale(true, 1).await;
+        assert!(preview.is_noop);
+        assert_eq!(preview.git_patch, None);
+    }
+
+    #[tokio::test]
+    async fn the_patch_for_git_says_if_the_cluster_rejected_the_change() {
+        let preview = preview_scale(true, 3).await;
+        assert!(!preview.dry_run_passed);
+        let patch = preview.git_patch.unwrap();
+        assert!(patch.notes[0].contains("rejected this change"), "{patch:?}");
+        assert!(
+            patch.description.contains("rejected this change"),
+            "{patch:?}"
+        );
+        // The reason can contain values of the object
+        assert!(!format!("{patch:?}").contains("rejected-by-quota"));
+
+        // Without permission to write, the dry-run says nothing about the change
+        let preview = preview_scale(false, 3).await;
+        assert!(!preview.dry_run_passed);
+        let patch = preview.git_patch.unwrap();
+        assert!(!format!("{patch:?}").contains("rejected"), "{patch:?}");
+    }
+
     /// What loading a kubeconfig file gives when its only context, "prod", points at `server`.
     pub(crate) fn prod_kubeconfig(server: &str) -> Result<LoadedKubeconfigs, KubeError> {
         let file = std::env::temp_dir().join(format!("wackops-test-{}.yaml", Uuid::new_v4()));
@@ -4031,6 +4147,7 @@ mod tests {
             .unwrap();
         assert!(noop.is_noop);
         assert!(!noop.can_execute);
+        assert_eq!(noop.git_patch, None);
 
         // Real scale 2 -> 4 succeeds and writes Session Activity
         let mut req = MutationRequest {
