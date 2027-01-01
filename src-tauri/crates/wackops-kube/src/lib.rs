@@ -1,5 +1,6 @@
 pub mod client;
 mod gpu;
+pub mod gpu_live;
 pub mod helm;
 pub mod kubeconfig;
 pub mod projection;

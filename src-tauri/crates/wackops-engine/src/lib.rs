@@ -1,6 +1,7 @@
 pub mod ai_orchestrator;
 pub mod demo;
 mod gpu;
+mod gpu_live;
 pub mod search;
 
 use crate::ai_orchestrator::StagedManifestRecord;
@@ -2875,7 +2876,18 @@ impl WackOpsEngine {
         generation: Generation,
         scope: &NamespaceScope,
     ) -> HomeOverview {
-        let (nodes_res, mut pods_res, deps_res, sts_res, ds_res, cj_res, jobs_res, events_res) = tokio::join!(
+        let (
+            gpu_faults,
+            nodes_res,
+            mut pods_res,
+            deps_res,
+            sts_res,
+            ds_res,
+            cj_res,
+            jobs_res,
+            events_res,
+        ) = tokio::join!(
+            self.gpu_faults(context_id),
             self.list_resources(
                 context_id,
                 generation,
@@ -3071,8 +3083,14 @@ impl WackOpsEngine {
                 gpu_totals(nodes, pods)
             });
 
-        let (findings, unread) =
-            find_incidents(&mut pods_res, nodes_res, deps_res, jobs_res, &events_res);
+        let (findings, unread) = find_incidents(
+            &mut pods_res,
+            nodes_res,
+            deps_res,
+            jobs_res,
+            &events_res,
+            gpu_faults,
+        );
         let incidents_unread = unread.into_iter().map(|u| u.resource).collect();
         let events_state = events_res.state;
         let all_events = events_res.data.unwrap_or_default();
@@ -3298,7 +3316,8 @@ impl WackOpsEngine {
         scope: &NamespaceScope,
     ) -> ScopedResponse<IncidentReport> {
         let start = Instant::now();
-        let (nodes, mut pods, deps, jobs, events) = tokio::join!(
+        let (gpu_faults, nodes, mut pods, deps, jobs, events) = tokio::join!(
+            self.gpu_faults(context_id),
             self.list_resources(
                 context_id,
                 generation,
@@ -3318,7 +3337,7 @@ impl WackOpsEngine {
             self.list_events_scoped(context_id, generation, scope),
         );
 
-        let (findings, unread) = find_incidents(&mut pods, nodes, deps, jobs, &events);
+        let (findings, unread) = find_incidents(&mut pods, nodes, deps, jobs, &events, gpu_faults);
         let report = findings.map(|findings| IncidentReport { findings, unread });
         let duration_ms = start.elapsed().as_millis() as u64;
         match report {
@@ -3589,6 +3608,7 @@ fn find_incidents(
     deployments: ScopedResponse<Vec<ResourceSummary>>,
     jobs: ScopedResponse<Vec<ResourceSummary>>,
     events: &ScopedResponse<Vec<EventSummary>>,
+    mut gpu_faults: Vec<IncidentFinding>,
 ) -> (Option<Vec<IncidentFinding>>, Vec<UnreadSource>) {
     let unread = [
         ("Pods", pods.state, &pods.error),
@@ -3618,11 +3638,20 @@ fn find_incidents(
         for other in [nodes, deployments, jobs] {
             all.extend(other.data.unwrap_or_default());
         }
-        analyze_incidents(
+        let found = analyze_incidents(
             &all,
             events.data.as_deref().unwrap_or_default(),
             &complete_kinds,
-        )
+        );
+        for fault in &mut gpu_faults {
+            let is_node = |r: &&ResourceSummary| {
+                r.resource_ref.kind == "Node" && r.resource_ref.name == fault.target.name
+            };
+            if let Some(node) = all.iter().find(is_node) {
+                fault.target = node.resource_ref.clone();
+            }
+        }
+        gpu_faults.into_iter().chain(found).collect()
     });
     (findings, unread)
 }
@@ -4494,8 +4523,8 @@ mod tests {
         let overview = engine
             .build_home_overview(&ctx_a, cur_gen, &NamespaceScope::AllNamespaces)
             .await;
-        assert_eq!(overview.pods_total, Some(9));
-        assert_eq!(overview.pods_running, Some(6));
+        assert_eq!(overview.pods_total, Some(10));
+        assert_eq!(overview.pods_running, Some(7));
         assert_eq!(overview.pods_succeeded, Some(1));
         assert_eq!(overview.pods_failing, Some(1));
     }

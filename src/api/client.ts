@@ -18,6 +18,7 @@ import type {
   DiagnosticsReport,
   EventSummary,
   Generation,
+  GpuLive,
   GpuOverview,
   HelmListResult,
   HelmReleaseSummary,
@@ -119,6 +120,8 @@ export interface WackOpsApi {
     generation: Generation,
     scope: NamespaceScope,
   ): Promise<ScopedResponse<GpuOverview>>;
+  getGpuLive(contextId: ContextId, generation: Generation): Promise<ScopedResponse<GpuLive>>;
+  setGpuLive(contextId: ContextId, enabled: boolean): Promise<void>;
   checkRbac(request: RbacCheckRequest): Promise<RbacCheckResult>;
   setWriteMode(
     contextId: ContextId,
@@ -255,6 +258,9 @@ const tauriApi: WackOpsApi = {
     invoke<ScopedResponse<IncidentReport>>('get_incidents', { contextId, generation, scope }),
   getGpuOverview: (contextId, generation, scope) =>
     invoke<ScopedResponse<GpuOverview>>('get_gpu_overview', { contextId, generation, scope }),
+  getGpuLive: (contextId, generation) =>
+    invoke<ScopedResponse<GpuLive>>('get_gpu_live', { contextId, generation }),
+  setGpuLive: (contextId, enabled) => invoke<void>('set_gpu_live', { contextId, enabled }),
   checkRbac: (request) => invoke<RbacCheckResult>('check_rbac', { request }),
   setWriteMode: (contextId, enabled, reason) =>
     invoke<WriteModeState>('set_write_mode', { contextId, enabled, reason }),

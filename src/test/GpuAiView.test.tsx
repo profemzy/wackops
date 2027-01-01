@@ -7,6 +7,7 @@ import type {
   GpuNode,
   GpuOverview,
   GpuPod,
+  GpuReading,
   GpuWorkload,
   NamespaceScope,
   RequestState,
@@ -95,8 +96,35 @@ function workload(name: string, changes: Partial<GpuWorkload> = {}): GpuWorkload
   };
 }
 
-function show(data: GpuOverview | null, state: RequestState = 'live') {
+const noLive = { enabled: false, nodes: [] };
+
+/** An answer of the API with this data. */
+function answer<T>(contextId: string, generation: number, data: T, state: RequestState = 'live') {
+  const error = state === 'live' ? null : forbidden;
+  return { contextId, generation, scope: allNamespaces, state, data, lastSuccessAt: null, error, durationMs: 1 };
+}
+
+function reading(changes: Partial<GpuReading> = {}): GpuReading {
+  return {
+    id: 'GPU-a',
+    name: 'GPU 0',
+    memoryUsedMib: 23743,
+    memoryTotalMib: 24564,
+    loadPercent: 97,
+    temperatureCelsius: 61,
+    powerWatts: 319,
+    repairFailed: false,
+    lastErrorCode: null,
+    pods: ['ai/chat-0'],
+    partitions: [],
+    ...changes,
+  };
+}
+
+function show(data: GpuOverview | null, state: RequestState = 'live', api: Partial<WackOpsApi> = {}) {
   setApiClientForTesting({
+    getGpuLive: async (contextId, generation) => answer(contextId, generation, noLive),
+    ...api,
     getGpuOverview: async (contextId, generation, scope) => ({
       contextId,
       generation,
@@ -219,6 +247,96 @@ describe('GPU & AI view', () => {
     expect(screen.queryByText('Available to Pods')).not.toBeInTheDocument();
   });
 
+  it('reads live data only after the user turns it on', async () => {
+    let enabled = false;
+    const getGpuLive = vi.fn(async (contextId: string, generation: number) =>
+      answer(contextId, generation, {
+        enabled,
+        nodes: enabled ? [{ node: 'gpu-1', exporter: 'gpu-operator/dcgm', gpus: [reading()], error: null }] : [],
+      }),
+    );
+    const setGpuLive = vi.fn(async (_: string, on: boolean) => {
+      enabled = on;
+    });
+    show({ ...empty, nodes: [gpuNode()] }, 'live', { getGpuLive, setGpuLive });
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Show live GPU data' }));
+    const gpus = await screen.findByRole('list', { name: 'Live GPU data of gpu-1' });
+    expect(setGpuLive).toHaveBeenCalledWith(context.id, true);
+    expect(gpus).toHaveTextContent('GPU 0 ai/chat-0Memory23.2 of 24 GiBLoad97%Temperature61 °CPower319 W');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Turn off live data' }));
+    expect(await screen.findByRole('button', { name: 'Show live GPU data' })).toBeInTheDocument();
+    expect(screen.queryByRole('list', { name: 'Live GPU data of gpu-1' })).not.toBeInTheDocument();
+  });
+
+  it('says for each node why live data is missing, and names broken memory', async () => {
+    const nodes = ['gpu-1', 'gpu-2', 'gpu-3'].map((name) => gpuNode({ target: ref('Node', name) }));
+    const nothing = {
+      memoryUsedMib: null,
+      memoryTotalMib: null,
+      loadPercent: null,
+      temperatureCelsius: null,
+      powerWatts: null,
+    };
+    show({ ...empty, nodes }, 'live', {
+      getGpuLive: async (contextId, generation) =>
+        answer(contextId, generation, {
+          enabled: true,
+          nodes: [
+            { node: 'gpu-1', exporter: 'gpu-operator/dcgm', gpus: [reading({ ...nothing, repairFailed: true, lastErrorCode: 31 })], error: null },
+            { node: 'gpu-2', exporter: 'gpu-operator/dcgm', gpus: [], error: forbidden },
+          ],
+        }),
+    });
+    const gpus = await screen.findByRole('list', { name: 'Live GPU data of gpu-1' });
+    expect(gpus).toHaveTextContent('Memory--Load--Temperature--Power--');
+    expect(gpus).toHaveTextContent('This GPU could not repair its memory.');
+    expect(gpus).toHaveTextContent('Last driver error: XID 31.');
+    expect(screen.getByText('No live data. access is forbidden')).toBeInTheDocument();
+    expect(screen.getByText('No live data. WackOps found no NVIDIA DCGM exporter on this node.')).toBeInTheDocument();
+  });
+
+  it('shows temperature and power once for a GPU in partitions', async () => {
+    const partition = (id: string) => ({
+      id,
+      name: `1g.10gb, ID ${id}`,
+      memoryUsedMib: 1024,
+      memoryTotalMib: 9728,
+      loadPercent: 50,
+      pods: [`ai/p${id}`],
+    });
+    const split = reading({ memoryUsedMib: null, loadPercent: null, pods: [], partitions: ['7', '8'].map(partition) });
+    show({ ...empty, nodes: [gpuNode()] }, 'live', {
+      getGpuLive: async (contextId, generation) =>
+        answer(contextId, generation, {
+          enabled: true,
+          nodes: [{ node: 'gpu-1', exporter: 'gpu-operator/dcgm', gpus: [split], error: null }],
+        }),
+    });
+    const gpus = await screen.findByRole('list', { name: 'Live GPU data of gpu-1' });
+    expect(gpus).toHaveTextContent(
+      'GPU 0 Temperature61 °CPower319 W1g.10gb, ID 7 ai/p7Memory1 of 9.5 GiBLoad50%1g.10gb, ID 8 ai/p8Memory1 of 9.5 GiBLoad50%',
+    );
+  });
+
+  it('keeps live data off the screen when it can no longer be read', async () => {
+    let state: RequestState = 'live';
+    show({ ...empty, nodes: [gpuNode()] }, 'live', {
+      getGpuLive: async (contextId, generation) =>
+        answer(contextId, generation, {
+          enabled: true,
+          nodes: state === 'live' ? [{ node: 'gpu-1', exporter: 'gpu-operator/dcgm', gpus: [reading()], error: null }] : [],
+        }, state),
+    });
+    await screen.findByRole('list', { name: 'Live GPU data of gpu-1' });
+    state = 'offline';
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+    expect(await screen.findByText('No live data. access is forbidden')).toBeInTheDocument();
+    expect(screen.queryByText('61 °C')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Turn off live data' })).toBeInTheDocument();
+  });
+
   it('shows nodes with a problem first and the rest on request', async () => {
     const healthy = Array.from({ length: 14 }, (_, i) => gpuNode({ target: ref('Node', `gpu-${i}`) }));
     show({ ...empty, nodes: [...healthy, gpuNode({ target: ref('Node', 'broken'), slots: [] })] });
@@ -234,6 +352,7 @@ describe('GPU & AI view', () => {
   it('keeps the data during a refresh and drops the late answer of another cluster', async () => {
     const answers: Array<() => void> = [];
     setApiClientForTesting({
+      getGpuLive: async (contextId, generation) => answer(contextId, generation, noLive),
       getGpuOverview: (contextId, generation, scope) =>
         new Promise((resolve) => {
           const data = { ...empty, workloads: [workload(`model-${contextId}-${generation}`)] };

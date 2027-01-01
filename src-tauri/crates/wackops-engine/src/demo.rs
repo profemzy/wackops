@@ -3,9 +3,9 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use wackops_domain::{
     ApiResourceDescriptor, AuthMode, ConditionSummary, ConfigRefTarget, ContainerSummary,
-    ContainerTermination, ContextId, ContextInfo, EventSummary, HealthStatus, HelmListResult,
-    HelmReleaseSummary, MaskedSecretKey, NamespaceScope, OwnerRefSummary, RbacVerdict,
-    RequestState, ResourceDetail, ResourceRef, ResourceSummary,
+    ContainerTermination, ContextId, ContextInfo, EventSummary, GpuNodeReadings, GpuReading,
+    HealthStatus, HelmListResult, HelmReleaseSummary, MaskedSecretKey, NamespaceScope,
+    OwnerRefSummary, RbacVerdict, RequestState, ResourceDetail, ResourceRef, ResourceSummary,
 };
 use wackops_kube::client::standard_descriptors;
 use wackops_kube::projection::project_dynamic_object;
@@ -28,6 +28,46 @@ pub struct DemoCluster {
 }
 
 impl DemoCluster {
+    /// Readings that fit the GPU Pods of the demo cluster.
+    pub fn gpu_readings(&self) -> Vec<GpuNodeReadings> {
+        let node = "k8s-gpu-01";
+        if !self.resources.iter().any(|r| r.resource_ref.name == node) {
+            return Vec::new();
+        }
+        let chat = Some("ai-serving/chat-70b-predictor-5d9f7c-x2kqp");
+        let gpus = [
+            (74_310, 91, 64, 352, chat),
+            (74_296, 88, 62, 347, chat),
+            (
+                21_774,
+                0,
+                41,
+                88,
+                Some("ai-serving/embeddings-predictor-84b6d9-7hwzn"),
+            ),
+            (4, 0, 33, 57, None),
+        ];
+        let gpus = gpus.into_iter().enumerate();
+        vec![GpuNodeReadings {
+            node: node.into(),
+            exporter: "monitoring/nvidia-dcgm-exporter-7c2lx".into(),
+            gpus: gpus
+                .map(|(i, (used, load, temperature, power, pod))| GpuReading {
+                    id: format!("demo-gpu-{i}"),
+                    name: format!("GPU {i}"),
+                    memory_used_mib: Some(used),
+                    memory_total_mib: Some(81_920),
+                    load_percent: Some(load),
+                    temperature_celsius: Some(temperature),
+                    power_watts: Some(power),
+                    pods: pod.map(String::from).into_iter().collect(),
+                    ..Default::default()
+                })
+                .collect(),
+            error: None,
+        }]
+    }
+
     pub fn primary() -> Self {
         let ctx_id = ContextId::new(DEMO_CTX_PRIMARY);
         let now = Utc::now();
@@ -987,6 +1027,24 @@ fn gpu_resources(ctx_id: &ContextId, now: DateTime<Utc>) -> Vec<ResourceSummary>
                     "phase": "Running", "podIP": "10.42.3.2",
                     "conditions": [{ "type": "Ready", "status": "True" }],
                     "containerStatuses": [{ "name": "plugin", "image": "nvcr.io/nvidia/k8s-device-plugin:v0.18.0", "ready": true, "restartCount": 0,
+                        "state": { "running": { "startedAt": ago(42 * 86_400) } } }]
+                }
+            }),
+        ),
+        (
+            "Pod",
+            json!({
+                "metadata": {
+                    "name": "nvidia-dcgm-exporter-7c2lx", "namespace": "monitoring", "uid": "demo-ai-dcgm-exporter",
+                    "creationTimestamp": ago(42 * 86_400), "resourceVersion": "1001",
+                    "ownerReferences": [{ "apiVersion": "apps/v1", "kind": "DaemonSet", "name": "nvidia-dcgm-exporter", "uid": "demo-ds-dcgm-exporter" }]
+                },
+                "spec": { "nodeName": "k8s-gpu-01", "containers": [{ "name": "exporter", "image": "nvcr.io/nvidia/k8s/dcgm-exporter:4.7.0-4.9.0-distroless",
+                    "resources": { "requests": { "cpu": "50m" }, "limits": { "memory": "128Mi" } } }] },
+                "status": {
+                    "phase": "Running", "podIP": "10.42.3.3",
+                    "conditions": [{ "type": "Ready", "status": "True" }],
+                    "containerStatuses": [{ "name": "exporter", "image": "nvcr.io/nvidia/k8s/dcgm-exporter:4.7.0-4.9.0-distroless", "ready": true, "restartCount": 0,
                         "state": { "running": { "startedAt": ago(42 * 86_400) } } }]
                 }
             }),

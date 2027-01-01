@@ -4,6 +4,7 @@ import { getApi } from '@/api/client';
 import { DataTable, type ColumnDef } from '@/components/DataTable';
 import { RequestStateBanner } from '@/components/RequestStateBanner';
 import { HealthBadge } from '@/components/StatusBadge';
+import { useGpuLive, type GpuLiveState } from '@/components/useGpuLive';
 import type {
   AppRoute,
   ContextInfo,
@@ -11,7 +12,9 @@ import type {
   Generation,
   GpuNode,
   GpuOverview,
+  GpuPartition,
   GpuPod,
+  GpuReading,
   GpuSharing,
   GpuSlots,
   GpuTotals,
@@ -216,7 +219,140 @@ function HolderTile({
   );
 }
 
-function NodeCard({ node, onSelect }: { node: GpuNode; onSelect: (ref: ResourceRef) => void }) {
+/** Memory in use needs no second unit, such as "23.2 of 24 GiB". */
+function describeMemory(gpu: GpuReading | GpuPartition): string {
+  if (gpu.memoryUsedMib === null) return '--';
+  const used = formatMemory(gpu.memoryUsedMib);
+  return gpu.memoryTotalMib === null ? used : `${used.replace(' GiB', '')} of ${formatMemory(gpu.memoryTotalMib)}`;
+}
+
+function describePods(pods: string[]): string | null {
+  if (pods.length === 0) return null;
+  return pods.length <= 3 ? pods.join(', ') : `${pods.slice(0, 3).join(', ')} and ${pods.length - 3} more`;
+}
+
+/** The numbers of a GPU, or the ones that a partition of it has for itself. */
+function LiveNumbers({ of }: { of: GpuReading | GpuPartition }) {
+  const value = (number: number | null, unit: string) => (number === null ? '--' : `${number}${unit}`);
+  const used = of.memoryUsedMib;
+  const share = used !== null && of.memoryTotalMib ? Math.min(100, (used / of.memoryTotalMib) * 100) : null;
+  const numbers: [string, string][] = [];
+  // A GPU in partitions often reports memory and load only for them
+  const isSplit = 'partitions' in of && of.partitions.length > 0;
+  if (!isSplit || used !== null) numbers.push(['Memory', describeMemory(of)]);
+  if (!isSplit || of.loadPercent !== null) numbers.push(['Load', value(of.loadPercent, '%')]);
+  if ('partitions' in of) {
+    numbers.push(['Temperature', value(of.temperatureCelsius, ' °C')], ['Power', value(of.powerWatts, ' W')]);
+  }
+  const pods = describePods(of.pods);
+  return (
+    <>
+      <p className="gpu-live-name">
+        <strong>{of.name}</strong> {pods}
+      </p>
+      <dl>
+        {numbers.map(([label, text]) => (
+          <div key={label}>
+            <dt>{label}</dt>
+            <dd className="tabular">{text}</dd>
+            {label === 'Memory' && share !== null && (
+              <dd className="gpu-live-bar" aria-hidden="true">
+                <span style={{ width: `${share}%` }} />
+              </dd>
+            )}
+          </div>
+        ))}
+      </dl>
+    </>
+  );
+}
+
+function LiveGpu({ gpu }: { gpu: GpuReading }) {
+  return (
+    <li className="gpu-live">
+      <LiveNumbers of={gpu} />
+      {gpu.partitions.length > 0 && (
+        <ul className="gpu-live-list gpu-live-partitions" aria-label={`Partitions of ${gpu.name}`}>
+          {gpu.partitions.map((partition) => (
+            <li key={partition.id} className="gpu-live">
+              <LiveNumbers of={partition} />
+            </li>
+          ))}
+        </ul>
+      )}
+      {gpu.repairFailed && (
+        <p className="gpu-node-note danger">
+          <TriangleAlert size={13} aria-hidden="true" />
+          This GPU could not repair its memory. Move the work to another GPU and run NVIDIA&apos;s field diagnostic.
+        </p>
+      )}
+      {gpu.lastErrorCode !== null && (
+        <p className="gpu-node-note">
+          Last driver error: XID {gpu.lastErrorCode}. It may be old, and a program can cause it too.
+        </p>
+      )}
+    </li>
+  );
+}
+
+function LiveGpus({ node, live }: { node: string; live: GpuLiveState }) {
+  if (live.status !== 'on') return null;
+  const readings = live.nodes.find((n) => n.node === node);
+  if (!readings || readings.error) {
+    return (
+      <p className="gpu-node-note">
+        No live data. {readings?.error?.message ?? 'WackOps found no NVIDIA DCGM exporter on this node.'}
+      </p>
+    );
+  }
+  return (
+    <>
+      <ul className="gpu-live-list" aria-label={`Live GPU data of ${node}`}>
+        {readings.gpus.map((gpu) => (
+          <LiveGpu key={gpu.id} gpu={gpu} />
+        ))}
+      </ul>
+      <p className="gpu-node-note">Live data from the Pod {readings.exporter}.</p>
+    </>
+  );
+}
+
+function describeLive(live: GpuLiveState): string {
+  switch (live.status) {
+    case 'loading':
+      return 'Reading live GPU data...';
+    case 'off':
+      return 'Kubernetes knows which Pod holds a GPU, but not its load, memory in use or temperature. The NVIDIA DCGM exporter does, if the cluster runs it.';
+    case 'on':
+      return 'Memory, load, temperature and power come from the NVIDIA DCGM exporter on each node, every 15 seconds.';
+    case 'failed':
+      return `No live data. ${live.error}`;
+  }
+}
+
+function LiveSwitch({ live, onTurn }: { live: GpuLiveState; onTurn: (on: boolean) => void }) {
+  const { enabled } = live;
+  return (
+    <>
+      <p role="status">{describeLive(live)}</p>
+      {enabled !== null && (
+        <button type="button" className="btn" onClick={() => onTurn(!enabled)}>
+          {enabled ? 'Turn off live data' : 'Show live GPU data'}
+        </button>
+      )}
+    </>
+  );
+}
+
+function NodeCard({
+  node,
+  live,
+  onSelect,
+}: {
+  node: GpuNode;
+  live: GpuLiveState;
+  onSelect: (ref: ResourceRef) => void;
+}) {
   const sharing = node.sharing ? SHARING[node.sharing] : null;
   const allocatable = sum(node.slots.map((s) => s.allocatable));
   const offered = node.slots.some((s) => s.capacity > 0);
@@ -302,6 +438,8 @@ function NodeCard({ node, onSelect }: { node: GpuNode; onSelect: (ref: ResourceR
           })}
         </div>
       )}
+
+      <LiveGpus node={node.target.name} live={live} />
 
       {sharing && (
         <p className="gpu-node-note">
@@ -420,6 +558,7 @@ export function GpuAiView({
   const [allNodesShown, setAllNodesShown] = useState(false);
   const seqRef = useRef(0);
   const prevQueryRef = useRef<string | null>(null);
+  const { live, refresh: refreshLive, turn: turnLive } = useGpuLive(context?.id ?? null, generation);
 
   const shown = allowsNumericCount(state) ? overview : null;
 
@@ -470,6 +609,11 @@ export function GpuAiView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [context?.id, generation, scope.kind, scope.kind === 'single' ? scope.namespace : '']);
 
+  const refreshAll = () => {
+    void load();
+    void refreshLive();
+  };
+
   const totals = shown?.totals ?? null;
   const usageKnown = totals !== null && totals.requested !== null;
   const nodes = [...(shown?.nodes ?? [])].sort((a, b) => Number(needsAttention(b)) - Number(needsAttention(a)));
@@ -495,7 +639,7 @@ export function GpuAiView({
             workloads are from <strong>{scopeLabel(scope)}</strong>.
           </p>
         </div>
-        <button type="button" className="btn" onClick={() => void load()} disabled={!context || state === 'refreshing'}>
+        <button type="button" className="btn" onClick={refreshAll} disabled={!context || state === 'refreshing'}>
           <RefreshCw size={14} aria-hidden="true" />
           Refresh
         </button>
@@ -642,11 +786,11 @@ export function GpuAiView({
                   <MemoryStick size={15} aria-hidden="true" />
                   GPU nodes
                 </h2>
-                <p>Kubernetes knows which Pod holds a GPU, but not its load, memory in use or temperature.</p>
+                <LiveSwitch live={live} onTurn={(on) => void turnLive(on)} />
               </div>
               <div className="gpu-nodes">
                 {visibleNodes.map((node) => (
-                  <NodeCard key={node.target.uid} node={node} onSelect={onSelectResource} />
+                  <NodeCard key={node.target.uid} node={node} live={live} onSelect={onSelectResource} />
                 ))}
               </div>
               {visibleNodes.length < nodes.length && (

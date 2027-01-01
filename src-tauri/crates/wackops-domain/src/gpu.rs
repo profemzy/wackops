@@ -1,6 +1,6 @@
 //! GPUs, what holds them and the AI services on them, as far as Kubernetes itself reports it.
 
-use crate::{HealthStatus, ResourceRef, UnreadSource};
+use crate::{ErrorDetail, HealthStatus, ResourceRef, UnreadSource};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -197,6 +197,59 @@ pub struct GpuOverview {
     /// Whether every kind of AI service that the cluster has could be read.
     pub services_complete: bool,
     pub unread: Vec<UnreadSource>,
+}
+
+/// A part of a GPU with its own memory (MIG). Temperature and power exist only for the whole GPU.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GpuPartition {
+    pub id: String,
+    pub name: String,
+    pub memory_used_mib: Option<i64>,
+    pub memory_total_mib: Option<i64>,
+    pub load_percent: Option<i64>,
+    pub pods: Vec<String>,
+}
+
+/// What the exporter on a node reports about one GPU right now. `None` stands for a value that it
+/// does not report.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GpuReading {
+    pub id: String,
+    pub name: String,
+    pub memory_used_mib: Option<i64>,
+    pub memory_total_mib: Option<i64>,
+    pub load_percent: Option<i64>,
+    pub temperature_celsius: Option<i64>,
+    pub power_watts: Option<i64>,
+    /// The GPU could not replace a broken part of its memory with a spare one.
+    pub repair_failed: bool,
+    /// Code of the last error that the driver reported (XID). It stays after the problem is over.
+    pub last_error_code: Option<i64>,
+    /// Pods on this GPU, as `namespace/name`.
+    pub pods: Vec<String>,
+    pub partitions: Vec<GpuPartition>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GpuNodeReadings {
+    pub node: String,
+    /// The Pod that reports them, as `namespace/name`.
+    pub exporter: String,
+    pub gpus: Vec<GpuReading>,
+    /// Why the GPUs of this node could not be read.
+    pub error: Option<ErrorDetail>,
+}
+
+/// Live readings of the nodes that run an exporter.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GpuLive {
+    /// Whether the user turned this on for the cluster. If not, nothing is read.
+    pub enabled: bool,
+    pub nodes: Vec<GpuNodeReadings>,
 }
 
 /// A custom resource that stands for an AI service, and how to recognize its Pods.

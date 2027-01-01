@@ -628,6 +628,48 @@ export interface GpuOverview {
   unread: UnreadSource[];
 }
 
+/** A part of a GPU with its own memory (MIG). Temperature and power exist only for the whole GPU. */
+export interface GpuPartition {
+  id: string;
+  name: string;
+  memoryUsedMib: number | null;
+  memoryTotalMib: number | null;
+  loadPercent: number | null;
+  pods: string[];
+}
+
+/** What the exporter reports about one GPU right now. `null` if it does not report it. */
+export interface GpuReading {
+  id: string;
+  name: string;
+  memoryUsedMib: number | null;
+  memoryTotalMib: number | null;
+  loadPercent: number | null;
+  temperatureCelsius: number | null;
+  powerWatts: number | null;
+  /** The GPU could not replace a broken part of its memory with a spare one. */
+  repairFailed: boolean;
+  /** The last error of the driver (XID). It stays after the problem is over. */
+  lastErrorCode: number | null;
+  /** Pods on this GPU, as `namespace/name`. */
+  pods: string[];
+  partitions: GpuPartition[];
+}
+
+export interface GpuNodeReadings {
+  node: string;
+  /** The Pod that reports them, as `namespace/name`. */
+  exporter: string;
+  gpus: GpuReading[];
+  error: ErrorDetail | null;
+}
+
+export interface GpuLive {
+  /** Whether the user turned this on for the cluster. */
+  enabled: boolean;
+  nodes: GpuNodeReadings[];
+}
+
 /** Set if the app could not open its database: this session keeps everything in memory only. */
 export interface StorageProblem {
   reason: string;
