@@ -426,7 +426,12 @@ fn is_starting(facts: &PodGpuFacts) -> bool {
 fn pod_row(pod: &ResourceSummary, facts: &PodGpuFacts) -> GpuWorkload {
     GpuWorkload {
         target: pod.resource_ref.clone(),
-        health: pod.health,
+        // The containers of a Pod on a dead node still look healthy
+        health: if pod.health == HealthStatus::Healthy && !facts.ready {
+            HealthStatus::Warning
+        } else {
+            pod.health
+        },
         status_label: pod.status_label.clone(),
         server: facts.server.clone(),
         load_failure: None,

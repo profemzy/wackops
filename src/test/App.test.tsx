@@ -1399,6 +1399,8 @@ describe('WackOps UI truthfulness and safety invariants', () => {
     expect(screen.getByText('Was critical')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Inspect Pod web-0' })).not.toBeInTheDocument();
 
+    fireEvent.click(screen.getByRole('button', { name: /Earlier warnings/ }));
+    expect(screen.queryByText('The Pod no longer exists.')).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Active Incidents, 0' }));
     expect(screen.queryByRole('button', { name: /Earlier warnings/ })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Earlier, 1' }));

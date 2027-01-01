@@ -741,7 +741,10 @@ mod tests {
         .overview()
         .await;
         assert!(!overview.nodes[0].pods[0].ready);
-        assert_eq!(overview.workloads[0].pods.as_ref().unwrap().ready, 0);
+        let row = &overview.workloads[0];
+        assert_eq!(row.pods.as_ref().unwrap().ready, 0);
+        assert_eq!(row.status_label, "Running");
+        assert_eq!(row.health, HealthStatus::Warning);
     }
 
     #[tokio::test]

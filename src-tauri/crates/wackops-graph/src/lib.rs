@@ -294,7 +294,8 @@ fn infer_plural_for_kind(kind: &str) -> String {
 
 /// Controllers wait up to 1000 seconds between two tries, and report a Warning event for each one.
 const QUIET_MINUTES: i64 = 20;
-const QUIET_MINUTES_FOR_SERIES: i64 = 35;
+/// The time of the last repeat is written every 30 minutes, with the next repeat after that.
+const QUIET_MINUTES_FOR_SERIES: i64 = 40;
 /// A readiness check that fails now and then does so within this time.
 const STEADY_MINUTES: i64 = 5;
 
@@ -1299,7 +1300,7 @@ mod tests {
         node_event.involved_namespace = None;
         let mut no_time = about("Widget", "example.com/v1", warning("no-time", "Failed", 0));
         no_time.last_seen = None;
-        let mut series = about("Widget", "example.com/v1", warning("series", "Failed", 30));
+        let mut series = about("Widget", "example.com/v1", warning("series", "Failed", 38));
         series.is_series = true;
         let events = [
             warning("stuck", "FailedScheduling", 50),
@@ -1349,7 +1350,7 @@ mod tests {
     #[test]
     fn warnings_about_objects_that_are_not_read_are_past_after_a_quiet_time() {
         let scaler = |event| about("HorizontalPodAutoscaler", "autoscaling/v2", event);
-        let mut series = scaler(warning("series", "FailedGetExternalMetric", 36));
+        let mut series = scaler(warning("series", "FailedGetExternalMetric", 41));
         series.is_series = true;
         let events = [
             scaler(warning("scaler", "FailedGetExternalMetric", 21)),
