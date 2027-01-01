@@ -38,13 +38,30 @@ export function BlastRadiusSection({ previewId }: { previewId: string }) {
   return (
     <section className="blast-radius" aria-labelledby="blast-radius-title">
       <h2 id="blast-radius-title">What else it affects</h2>
-      <p role="status" className="blast-radius-note">
-        {!shown && 'Checking...'}
-        {shown?.status === 'failed' && `Could not be checked: ${shown.error}`}
-        {shown?.status === 'ready' && shown.radius && summaryOf(shown.radius)}
-      </p>
+      <div role="status">
+        <p className="blast-radius-note">
+          {!shown && 'Checking...'}
+          {shown?.status === 'failed' && `Could not be checked: ${shown.error}`}
+          {shown?.status === 'ready' && shown.radius && summaryOf(shown.radius)}
+        </p>
+        {shown?.status === 'ready' && shown.radius && <Warnings of={shown.radius} />}
+      </div>
       {shown?.status === 'ready' && shown.radius && <Result key={previewId} radius={shown.radius} />}
     </section>
+  );
+}
+
+function Warnings({ of: { warnings } }: { of: BlastRadius }) {
+  if (warnings.length === 0) return null;
+  return (
+    <ul className="blast-radius-list" aria-label="Warnings">
+      {warnings.map((warning) => (
+        <li key={warning} className="loss">
+          <AlertTriangle size={14} role="img" aria-label="Warning" />
+          <span>{warning}</span>
+        </li>
+      ))}
+    </ul>
   );
 }
 
@@ -77,16 +94,6 @@ function Result({ radius }: { radius: BlastRadius }) {
 
   return (
     <>
-      {radius.warnings.length > 0 && (
-        <ul className="blast-radius-list">
-          {radius.warnings.map((warning) => (
-            <li key={warning} className="loss">
-              <AlertTriangle size={14} role="img" aria-label="Warning" />
-              <span>{warning}</span>
-            </li>
-          ))}
-        </ul>
-      )}
       {radius.facts.length > 0 && (
         <ul className="blast-radius-facts">
           {radius.facts.map((fact) => (

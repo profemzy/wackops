@@ -311,7 +311,9 @@ mod tests {
             ("spec.template.spec.containers[main].image", true),
             ("spec.template.metadata.annotations.restartedAt", true),
             ("spec.template.spec.nodeSelector.pool", true),
+            ("spec", false),
             ("spec.template", false),
+            ("spec.template.spec", false),
             ("spec.template.spec.containers[1]", false),
             ("spec.template.spec.initContainers", false),
             (

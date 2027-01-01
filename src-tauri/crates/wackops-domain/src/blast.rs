@@ -11,8 +11,8 @@ pub struct Relations {
     /// Uid of the owner that keeps it in its state. Other owners only delete it with them.
     pub controller: Option<String>,
     pub rollout: Rollout,
-    /// A new Pod must be ready before an old one stops.
-    pub starts_new_first: bool,
+    /// Up to this many replicas, a new Pod must be ready before an old one stops.
+    pub new_first_up_to: i64,
     /// Number of the first Pod of a StatefulSet.
     pub first_ordinal: i64,
     /// Kind and name of the object that a HorizontalPodAutoscaler scales.

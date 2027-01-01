@@ -37,7 +37,10 @@ pub fn relations(api_version: &str, kind: &str, object: &DynamicObject) -> Relat
         } else {
             Rollout::Rolling
         },
-        starts_new_first: group == "apps" && starts_new_first(kind, data),
+        new_first_up_to: match group {
+            "apps" => new_first_up_to(kind, data),
+            _ => 0,
+        },
         first_ordinal: data
             .pointer("/spec/ordinals/start")
             .and_then(Value::as_i64)
@@ -65,32 +68,29 @@ fn rollout(data: &Value) -> Rollout {
     }
 }
 
-/// Without a strategy, a Deployment with up to 3 replicas may stop none of them before a new one is
-/// ready, because 25% is less than one Pod.
-fn starts_new_first(kind: &str, data: &Value) -> bool {
-    let limit = |strategy: &str, field: &str, default: &str| {
-        let value = data.pointer(&format!("/spec/{strategy}/rollingUpdate/{field}"));
+/// Up to how many replicas a Deployment may stop none before a new one is ready. Without a strategy
+/// this is 3, because 25% of them is less than one Pod.
+fn new_first_up_to(kind: &str, data: &Value) -> i64 {
+    let limit = |field: &str| {
+        let value = data.pointer(&format!("/spec/strategy/rollingUpdate/{field}"));
         let text = match value {
             Some(Value::String(text)) => text.clone(),
             Some(Value::Number(number)) => number.to_string(),
-            _ => default.to_string(),
+            _ => "25%".to_string(),
         };
-        let replicas = data.pointer("/spec/replicas").and_then(Value::as_i64);
-        match text.strip_suffix('%') {
-            Some(percent) => percent.parse::<i64>().unwrap_or(0) * replicas.unwrap_or(1),
-            None => text.parse::<i64>().unwrap_or(0) * 100,
-        }
+        let percent = text.ends_with('%');
+        (
+            text.trim_end_matches('%').parse::<i64>().unwrap_or(0),
+            percent,
+        )
     };
-    if rollout(data) != Rollout::Rolling {
-        return false;
+    if kind != "Deployment" || rollout(data) != Rollout::Rolling || limit("maxSurge").0 == 0 {
+        return 0;
     }
-    match kind {
-        "Deployment" => {
-            limit("strategy", "maxUnavailable", "25%") < 100
-                && limit("strategy", "maxSurge", "25%") > 0
-        }
-        "DaemonSet" => limit("updateStrategy", "maxSurge", "0") > 0,
-        _ => false,
+    match limit("maxUnavailable") {
+        (0, _) => i64::MAX,
+        (percent, true) => (99 / percent).max(0),
+        (_, false) => 0,
     }
 }
 
@@ -238,35 +238,30 @@ mod tests {
 
     #[test]
     fn knows_if_a_new_pod_starts_before_an_old_one_stops() {
-        let rolling = |unavailable: Value, surge: Value, replicas: i64| {
-            json!({ "replicas": replicas, "strategy": { "type": "RollingUpdate", "rollingUpdate": {
+        let rolling = |unavailable: Value, surge: Value| {
+            json!({ "strategy": { "type": "RollingUpdate", "rollingUpdate": {
                 "maxUnavailable": unavailable, "maxSurge": surge
             } } })
         };
         for (kind, spec, expected) in [
-            ("Deployment", json!({}), true),
-            ("Deployment", json!({ "replicas": 3 }), true),
-            ("Deployment", json!({ "replicas": 4 }), false),
-            ("Deployment", rolling(json!(0), json!(1), 8), true),
-            ("Deployment", rolling(json!(1), json!(1), 1), false),
-            ("Deployment", rolling(json!(1), json!(0), 1), false),
+            ("Deployment", json!({}), 3),
+            ("Deployment", rolling(json!(0), json!(1)), i64::MAX),
+            ("Deployment", rolling(json!("0%"), json!("10%")), i64::MAX),
+            ("Deployment", rolling(json!("30%"), json!(1)), 3),
+            ("Deployment", rolling(json!("50%"), json!("50%")), 1),
+            ("Deployment", rolling(json!("100%"), json!(1)), 0),
+            ("Deployment", rolling(json!(1), json!(1)), 0),
             // If both come to 0, Kubernetes stops one Pod first
-            ("Deployment", rolling(json!("25%"), json!(0), 1), false),
-            ("Deployment", rolling(json!("50%"), json!("50%"), 2), false),
+            ("Deployment", rolling(json!("25%"), json!(0)), 0),
             (
                 "Deployment",
                 json!({ "strategy": { "type": "Recreate" } }),
-                false,
+                0,
             ),
-            ("StatefulSet", json!({}), false),
-            ("DaemonSet", json!({}), false),
-            (
-                "DaemonSet",
-                json!({ "updateStrategy": { "rollingUpdate": { "maxSurge": "10%" } } }),
-                true,
-            ),
+            ("StatefulSet", json!({}), 0),
+            ("DaemonSet", json!({}), 0),
         ] {
-            let found = read("apps/v1", kind, spec.clone()).starts_new_first;
+            let found = read("apps/v1", kind, spec.clone()).new_first_up_to;
             assert_eq!(found, expected, "{kind} {spec}");
         }
     }
