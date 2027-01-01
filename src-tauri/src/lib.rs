@@ -1,3 +1,6 @@
+#[cfg(unix)]
+mod login_env;
+
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -613,6 +616,9 @@ fn import_webview_storage(local_data_dir: &Path) -> std::io::Result<()> {
 
 pub fn run() {
     let started_at = Instant::now();
+    // SAFETY: nothing has started a thread yet
+    #[cfg(unix)]
+    let login_env = unsafe { login_env::import() };
     wackops_ai::ensure_rustls_ring_provider();
     tracing_subscriber::fmt()
         .with_env_filter("wackops=info,warn")
@@ -622,6 +628,13 @@ pub fn run() {
         env!("CARGO_PKG_VERSION"),
         AppPaths::resolve(),
     ));
+    #[cfg(unix)]
+    if let Err(err) = login_env {
+        engine.log_warning(
+            "app",
+            &format!("Could not read the environment of the login shell, so KUBECONFIG and login helpers may be missing: {err}"),
+        );
+    }
     if let Some(dirs) = directories::BaseDirs::new()
         && let Err(err) = import_webview_storage(dirs.data_local_dir())
     {
