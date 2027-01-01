@@ -17,6 +17,7 @@ use k8s_openapi::api::core::v1::{Event, Namespace, Pod, Secret};
 use kube::Client;
 use kube::api::{
     Api, DeleteParams, DynamicObject, ListParams, LogParams, Patch, PatchParams, PostParams,
+    Preconditions,
 };
 use kube::discovery::{ApiCapabilities, ApiResource, Discovery, Scope};
 use serde_json::{Value, json};
@@ -622,6 +623,9 @@ pub async fn preview_mutation(
     let mut impact_lines = Vec::new();
     let mut security_warnings = Vec::new();
     let mut is_noop = false;
+    // Carries the identity this preview read. Scale and ConfigMap writes fail if the version has
+    // changed, and a delete fails if the object was recreated under the same name.
+    let mut target = req.target.clone();
     let summary;
 
     let dry_run_result: Result<String, KubeError> = match req.mutation_kind {
@@ -631,6 +635,7 @@ pub async fn preview_mutation(
                 .get(&req.target.name)
                 .await
                 .map_err(KubeError::from_kube)?;
+            target.resource_version = current_obj.metadata.resource_version.clone();
             let current = current_obj
                 .data
                 .pointer("/spec/replicas")
@@ -720,6 +725,7 @@ pub async fn preview_mutation(
                 .get(&req.target.name)
                 .await
                 .map_err(KubeError::from_kube)?;
+            target.resource_version = current_obj.metadata.resource_version.clone();
             let current = current_obj
                 .data
                 .pointer("/spec/suspend")
@@ -776,6 +782,12 @@ pub async fn preview_mutation(
                 req.target.name,
                 req.target.namespace.as_deref().unwrap_or("cluster scope")
             ));
+            let current_obj = api
+                .get(&req.target.name)
+                .await
+                .map_err(KubeError::from_kube)?;
+            target.uid = current_obj.metadata.uid.unwrap_or_default();
+            target.resource_version = current_obj.metadata.resource_version;
             api.delete(&req.target.name, &DeleteParams::default().dry_run())
                 .await
                 .map(|_| "Server-side dry-run delete passed.".to_string())
@@ -787,6 +799,7 @@ pub async fn preview_mutation(
                 .get(&req.target.name)
                 .await
                 .map_err(KubeError::from_kube)?;
+            target.resource_version = current_obj.metadata.resource_version.clone();
             let mut old_data = BTreeMap::new();
             if let Some(m) = current_obj.data.get("data").and_then(Value::as_object) {
                 for (k, v) in m {
@@ -890,6 +903,13 @@ pub async fn preview_mutation(
 
     let (dry_run_passed, dry_run_message) = match dry_run_result {
         Ok(msg) => (true, msg),
+        // The YAML carries the version it was loaded at, so refreshing the preview cannot fix this
+        Err(e) if e.to_string().contains("object has been modified") => (
+            false,
+            format!(
+                "The object changed after this YAML was loaded. Close this preview, refresh the resource and redo the edit. ({e})"
+            ),
+        ),
         Err(e) => (false, e.to_string()),
     };
 
@@ -916,7 +936,7 @@ pub async fn preview_mutation(
     Ok(ActionPreview {
         preview_id: Uuid::new_v4().to_string(),
         context_id: req.context_id.clone(),
-        target: req.target.clone(),
+        target,
         mutation_kind: req.mutation_kind,
         summary,
         impact_lines,
@@ -1010,7 +1030,14 @@ pub async fn execute_mutation(
             res.metadata.resource_version
         }
         MutationKind::Delete => {
-            api.delete(&req.target.name, &DeleteParams::default())
+            let params = DeleteParams {
+                preconditions: Some(Preconditions {
+                    uid: Some(req.target.uid.clone()).filter(|uid| !uid.is_empty()),
+                    resource_version: None,
+                }),
+                ..Default::default()
+            };
+            api.delete(&req.target.name, &params)
                 .await
                 .map_err(KubeError::from_kube)?;
             None

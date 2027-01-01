@@ -114,6 +114,12 @@ const NAV_GROUPS: Array<{
   },
 ];
 
+function errorText(err: unknown): string {
+  return typeof err === 'object' && err && 'message' in err
+    ? String((err as { message: unknown }).message)
+    : String(err);
+}
+
 interface NavLiveCounts {
   contextId: string;
   nodesTotal: number | null;
@@ -231,7 +237,8 @@ export function App() {
   const [pendingMutationReq, setPendingMutationReq] = useState<MutationRequest | null>(null);
   const [pendingPreview, setPendingPreview] = useState<ActionPreview | null>(null);
   const [executingMutation, setExecutingMutation] = useState(false);
-  const [mutationError, setMutationError] = useState<string | null>(null);
+  const [refreshingPreview, setRefreshingPreview] = useState(false);
+  const [mutationError, setMutationError] = useState<{ title: string; message: string } | null>(null);
 
   // Optional AI Assistant state (strictly local SQLite metadata on startup; zero AI network calls)
   const [aiSettings, setAiSettings] = useState<AiSettings>({
@@ -910,8 +917,7 @@ export function App() {
         setPendingMutationReq(req);
         setPendingPreview(preview);
       } catch (err) {
-        const msg = typeof err === 'object' && err && 'message' in err ? String((err as { message: unknown }).message) : String(err);
-        addToast('danger', 'Preview failed', msg);
+        addToast('danger', 'Preview failed', errorText(err));
       }
     },
     [addToast],
@@ -934,12 +940,31 @@ export function App() {
         setPendingMutationReq(null);
         setGeneration((g) => g + 1);
       } else {
-        setMutationError(res.error?.message ?? res.message);
+        const message = res.error?.message ?? res.message;
+        const noAnswer = ['CLUSTER_OFFLINE', 'REQUEST_TIMEOUT', 'K8S_HTTP_504'].includes(res.error?.code ?? '');
+        setMutationError(
+          noAnswer
+            ? { title: 'Outcome unknown', message: `The change may have run. Check the resource before trying again. (${message})` }
+            : { title: 'Execution failed', message },
+        );
       }
     } catch (err) {
-      setMutationError(String(err));
+      setMutationError({ title: 'Execution failed', message: errorText(err) });
     } finally {
       setExecutingMutation(false);
+    }
+  };
+
+  const handleRefreshPreview = async () => {
+    if (!pendingMutationReq) return;
+    setRefreshingPreview(true);
+    try {
+      setPendingPreview(await getApi().previewMutation(pendingMutationReq));
+      setMutationError(null);
+    } catch (err) {
+      setMutationError({ title: 'Preview refresh failed', message: errorText(err) });
+    } finally {
+      setRefreshingPreview(false);
     }
   };
 
@@ -1775,13 +1800,15 @@ export function App() {
         preview={pendingPreview}
         aiAttribution={pendingMutationReq?.aiAttribution ?? null}
         executing={executingMutation}
-        executionError={mutationError}
+        refreshing={refreshingPreview}
+        error={mutationError}
         onCancel={() => {
           setPendingPreview(null);
           setPendingMutationReq(null);
           setMutationError(null);
         }}
         onConfirm={handleConfirmMutation}
+        onRefresh={() => void handleRefreshPreview()}
         onExplainRbacDenial={
           aiAvailability === 'ready' && pendingPreview
             ? (reason) =>

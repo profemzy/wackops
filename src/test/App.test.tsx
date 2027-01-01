@@ -579,6 +579,89 @@ describe('Ìṣàkóso UI truthfulness and safety invariants', () => {
     expect(screen.getByRole('button', { name: /^Run$/i })).not.toBeDisabled();
   });
 
+  it('offers a fresh preview after a change fails, and applies only that one', async () => {
+    const api = buildMockApi({ offline: false });
+    const mockPreview = api.previewMutation;
+    let previews = 0;
+    let refreshFails = false;
+    let blocked = false;
+    const executed: Array<string | null | undefined> = [];
+    api.previewMutation = async (req) => {
+      if (refreshFails) throw { message: 'Cluster unreachable' };
+      previews += 1;
+      return {
+        ...(await mockPreview(req)),
+        previewId: `p${previews}`,
+        requiresTypedConfirmation: true,
+        ...(blocked && { canExecute: false, blockedReason: 'Dry-run failed' }),
+      };
+    };
+    api.executeMutation = async (req) => {
+      executed.push(req.previewId);
+      const succeeded = req.previewId === 'p3';
+      return {
+        activityId: 'a1',
+        correlationId: 'c1',
+        succeeded,
+        message: succeeded ? 'Pod deleted' : 'Gateway timeout',
+        error: succeeded
+          ? null
+          : { code: 'K8S_HTTP_504', message: 'Gateway timeout', httpStatus: 504, retryable: true, nextStep: null, correlationId: 'c1' },
+        updatedResourceVersion: null,
+      };
+    };
+    setApiClientForTesting(api);
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getAllByText(/Test Cluster A/).length).toBeGreaterThan(0);
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Read-Only/i }));
+    fireEvent.click(screen.getByRole('button', { name: /^Enable Write Mode$/i }));
+    await screen.findByRole('button', { name: /^Write Mode/i });
+
+    const nav = within(screen.getByRole('navigation', { name: 'Primary' }));
+    fireEvent.click(nav.getByRole('button', { name: /^Pods\b/i }));
+    fireEvent.click(await screen.findByText('checkout-api-0'));
+    fireEvent.click(await screen.findByRole('tab', { name: /^Actions/i }));
+    fireEvent.click(await screen.findByRole('button', { name: /Preview delete/i }));
+
+    const typeName = async () =>
+      fireEvent.change(await screen.findByLabelText(/to confirm this change/i), {
+        target: { value: 'checkout-api-0' },
+      });
+    const applyButton = () => screen.getByRole('button', { name: 'Delete resource' });
+    const refresh = async () => fireEvent.click(await screen.findByRole('button', { name: 'Refresh preview' }));
+
+    await typeName();
+    fireEvent.click(applyButton());
+    expect(await screen.findByText(/The change may have run/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Cancel' })).toHaveFocus();
+    expect(applyButton()).toBeDisabled();
+
+    // A failed refresh must not bring the old preview back to life
+    refreshFails = true;
+    await refresh();
+    expect(await screen.findByText(/Cluster unreachable/)).toBeInTheDocument();
+    expect(applyButton()).toBeDisabled();
+
+    // A refreshed preview can itself be blocked, and can be refreshed again
+    refreshFails = false;
+    blocked = true;
+    await refresh();
+    expect(await screen.findByText('Dry-run failed')).toBeInTheDocument();
+    expect(applyButton()).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Cancel' })).toHaveFocus();
+
+    blocked = false;
+    await refresh();
+    await waitFor(() => expect(screen.queryByText('Dry-run failed')).not.toBeInTheDocument());
+    expect(applyButton()).toBeDisabled();
+    await typeName();
+    fireEvent.click(applyButton());
+    expect(await screen.findByText('Pod deleted')).toBeInTheDocument();
+    expect(executed).toEqual(['p1', 'p3']);
+  });
+
   it('excludes Succeeded pods from Running filter and updates accessible table name across routes', async () => {
     const base = buildMockApi({ offline: false });
     const succeededPod: ResourceSummary = {
