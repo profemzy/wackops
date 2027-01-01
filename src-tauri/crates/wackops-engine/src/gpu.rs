@@ -1890,5 +1890,10 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(summary(cpu_only, &all).await, None);
+
+        // Its node is gone, so there is nothing left to show
+        let mut left_over = gpu_cluster(vec![pod("ai", "chat", "gone", gpus("1"))]);
+        left_over.nodes = vec![node("cpu-1", json!({ "cpu": "4" }), json!({}))];
+        assert_eq!(summary(left_over, &all).await, None);
     }
 }

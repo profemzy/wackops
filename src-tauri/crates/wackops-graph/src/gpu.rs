@@ -287,8 +287,10 @@ pub fn gpu_summary(
         .unwrap_or_default()
         .iter()
         .filter_map(active_pod);
-    let asks_for_gpus = active.any(|facts| !facts.requests.is_empty());
-    if overview.nodes.is_empty() && !asks_for_gpus && services.is_empty() {
+    let only_pods_show_gpus = nodes.is_none() && active.any(|facts| !facts.requests.is_empty());
+    let has_gpus =
+        !overview.nodes.is_empty() || !overview.waiting.is_empty() || only_pods_show_gpus;
+    if !has_gpus && services.is_empty() {
         return None;
     }
     let mut units = Vec::new();
