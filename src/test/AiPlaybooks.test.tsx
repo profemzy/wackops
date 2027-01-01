@@ -772,7 +772,7 @@ describe('ready-made questions in the details panel', () => {
       fireEvent.click(button);
       await screen.findByText('It is not.');
       // The button is gone, but not the place of the keyboard
-      expect(within(earlier()!).getByText(first)).toHaveFocus();
+      await waitFor(() => expect(within(earlier()!).getByText(first)).toHaveFocus());
       expect(asked[1]).toMatchObject({ taskKind: 'askQuestion', userPrompt: 'Is the Service up?' });
       expect(kinds(asked[1]!)).toEqual([
         'resourceSummary',
@@ -935,7 +935,7 @@ describe('ready-made questions in the details panel', () => {
       send.focus();
       fireEvent.click(send);
       await screen.findByText('One.');
-      expect(screen.getByRole('article')).toHaveFocus();
+      await waitFor(() => expect(screen.getByRole('article')).toHaveFocus());
       type('And now?');
       await waitFor(() => expect(asked).toHaveLength(3));
       expect(asked[2]).toMatchObject({ userPrompt: 'And now?', scrubNetworkAndPii: asked[1]!.scrubNetworkAndPii });
