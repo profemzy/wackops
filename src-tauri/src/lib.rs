@@ -13,11 +13,11 @@ use wackops_domain::{
     AiContextEgressPolicy, AiContextPolicyEntry, AiModelsResult, AiProviderProfile,
     AiProviderProfileInput, AiSettings, AiStreamEnvelope, ApiResourceDescriptor, ContextId,
     ContextInfo, DependencyGraph, DiagnosticsReport, ErrorDetail, EventSummary, Generation,
-    HelmListResult, HelmReleaseSummary, HelmRevisionDiff, HomeOverview, IncidentReport, LogBatch,
-    LogLine, MutationRequest, NamespaceScope, PortForwardInfo, PrepareAiPromptRequest,
-    PreparedPromptManifest, ProjectDefinition, RbacCheckRequest, RbacCheckResult, ResourceDetail,
-    ResourceRef, ResourceSummary, ScopedResponse, SearchResultItem, StorageProblem,
-    UserPreferences, WriteModeState,
+    GpuOverview, HelmListResult, HelmReleaseSummary, HelmRevisionDiff, HomeOverview,
+    IncidentReport, LogBatch, LogLine, MutationRequest, NamespaceScope, PortForwardInfo,
+    PrepareAiPromptRequest, PreparedPromptManifest, ProjectDefinition, RbacCheckRequest,
+    RbacCheckResult, ResourceDetail, ResourceRef, ResourceSummary, ScopedResponse,
+    SearchResultItem, StorageProblem, UserPreferences, WriteModeState,
 };
 use wackops_engine::WackOpsEngine;
 
@@ -246,6 +246,19 @@ async fn get_incidents(
     Ok(state
         .engine
         .get_incidents(&context_id, generation, &scope)
+        .await)
+}
+
+#[tauri::command]
+async fn get_gpu_overview(
+    state: State<'_, AppState>,
+    context_id: ContextId,
+    generation: Generation,
+    scope: NamespaceScope,
+) -> Result<ScopedResponse<GpuOverview>, String> {
+    Ok(state
+        .engine
+        .get_gpu_overview(&context_id, generation, &scope)
         .await)
 }
 
@@ -671,6 +684,7 @@ pub fn run() {
             get_home_overview,
             get_dependency_graph,
             get_incidents,
+            get_gpu_overview,
             check_rbac,
             set_write_mode,
             get_write_mode,

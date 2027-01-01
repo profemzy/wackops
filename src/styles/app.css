@@ -1542,6 +1542,286 @@ textarea {
   max-width: 68ch;
 }
 
+/* GPU & AI */
+.kpi-value.warning {
+  color: var(--wackops-warning-text);
+}
+
+.gpu-kpis {
+  container-type: inline-size;
+  flex-shrink: 0;
+}
+
+.gpu-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+@container (min-width: 780px) {
+  .gpu-kpi-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+
+.gpu-node-facts .card-link-btn,
+.gpu-waiting .card-link-btn {
+  margin-left: -10px;
+}
+
+.gpu-section-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+  margin-top: 4px;
+}
+
+.gpu-section-head h2 {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  font-size: 0.96rem;
+}
+
+.gpu-section-head p {
+  margin: 0;
+  font-size: 0.77rem;
+  color: var(--wackops-ink-muted);
+}
+
+.gpu-nodes {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr));
+  align-items: start;
+  gap: 12px;
+}
+
+.gpu-node {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.gpu-node-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.gpu-node-model {
+  margin: 0;
+  font-size: 1rem;
+  line-height: 1.35;
+}
+
+.gpu-node-facts {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+  margin-top: 2px;
+  font-size: 0.77rem;
+  color: var(--wackops-ink-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.gpu-tiles {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.gpu-tile {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 2px;
+  min-width: 0;
+  min-height: 54px;
+  padding: 8px 10px;
+  border-radius: var(--wackops-radius-md);
+  border: 1px solid var(--wackops-border-control);
+  background: var(--wackops-bg-sunken);
+  color: var(--wackops-ink-primary);
+  text-align: left;
+}
+
+.gpu-tile.held {
+  cursor: pointer;
+  background: var(--wackops-healthy-bg);
+  border-color: var(--wackops-healthy-icon);
+}
+
+.gpu-tile.held.not-ready {
+  background: var(--wackops-warning-bg);
+  border-color: var(--wackops-warning-icon);
+}
+
+.gpu-tile.held:hover .gpu-tile-name {
+  text-decoration: underline;
+}
+
+.gpu-tile.held:focus-visible,
+.gpu-platform-pod:focus-visible {
+  outline: 2px solid var(--wackops-focus-ring);
+  outline-offset: 2px;
+}
+
+.gpu-tile.free {
+  border-style: dashed;
+  background: transparent;
+}
+
+.gpu-tile.lost {
+  background: var(--wackops-danger-bg);
+  border-color: var(--wackops-danger-icon);
+}
+
+.gpu-tile-name {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow-wrap: anywhere;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.gpu-tile-sub {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.74rem;
+  line-height: 1.35;
+  color: var(--wackops-ink-muted);
+}
+
+.gpu-tile-sub svg {
+  margin-right: 4px;
+  vertical-align: -2px;
+}
+
+.gpu-tile.held .gpu-tile-sub {
+  color: var(--wackops-healthy-text);
+}
+
+.gpu-tile.held.not-ready .gpu-tile-sub {
+  color: var(--wackops-warning-text);
+}
+
+.gpu-tile.lost .gpu-tile-sub {
+  color: var(--wackops-danger-text);
+}
+
+.gpu-node-note {
+  margin: 0;
+  font-size: 0.77rem;
+  color: var(--wackops-ink-muted);
+}
+
+.gpu-node-note.warning {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--wackops-warning-text);
+}
+
+.gpu-platform {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.gpu-platform-pod {
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  cursor: pointer;
+}
+
+.gpu-waiting {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 0.8125rem;
+}
+
+.gpu-waiting li {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+  padding: 10px 14px;
+}
+
+.gpu-waiting p {
+  flex-basis: 100%;
+  margin: 0;
+  color: var(--wackops-ink-muted);
+  overflow-wrap: anywhere;
+}
+
+.gpu-workloads {
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+}
+
+.gpu-cell-main,
+.gpu-cell-sub {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.gpu-cell-sub {
+  margin-top: 2px;
+  font-size: 0.74rem;
+  color: var(--wackops-ink-muted);
+}
+
+.gpu-cell-sub.danger {
+  color: var(--wackops-danger-text);
+}
+
+.gpu-start-bar {
+  display: flex;
+  gap: 2px;
+  height: 6px;
+}
+
+.gpu-start-step {
+  flex: 1 1 0;
+  min-width: 4px;
+  border-radius: 2px;
+  background: var(--wackops-info-icon);
+}
+
+.gpu-start-step.load {
+  background: var(--wackops-healthy-icon);
+}
+
+.gpu-start-step.waiting {
+  background: var(--wackops-border-subtle);
+}
+
+.gpu-start-step.running {
+  background: var(--wackops-warning-icon);
+}
+
+.gpu-start-step.failed {
+  background: var(--wackops-danger-icon);
+}
+
 /* Data Table */
 .table-shell {
   flex: 1;

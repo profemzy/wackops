@@ -4,6 +4,7 @@ import {
   Activity,
   AlertTriangle,
   Box,
+  Cpu,
   Check,
   ChevronDown,
   FileCode2,
@@ -49,6 +50,7 @@ import { HelmView } from '@/views/HelmView';
 import { RbacView, type ExternalRbacDenialTrigger } from '@/views/RbacView';
 import { IncidentLensView } from '@/views/IncidentLensView';
 import { DependencyMapView } from '@/views/DependencyMapView';
+import { GpuAiView } from '@/views/GpuAiView';
 import { ProjectsView } from '@/views/ProjectsView';
 import { ActivityView } from '@/views/ActivityView';
 import { DiagnosticsView } from '@/views/DiagnosticsView';
@@ -64,6 +66,7 @@ import type {
   ContextInfo,
   ErrorDetail,
   Generation,
+  GpuTotals,
   HomeOverview,
   IncidentFinding,
   MutationRequest,
@@ -92,6 +95,7 @@ const NAV_GROUPS: Array<{
       { route: 'events', label: 'Events', Icon: AlertTriangle },
       { route: 'incidents', label: 'Incident Lens', Icon: ShieldAlert },
       { route: 'map', label: 'Dependency Map', Icon: GitFork },
+      { route: 'gpu', label: 'GPU & AI', Icon: Cpu },
     ],
   },
   {
@@ -131,6 +135,7 @@ interface NavLiveCounts {
   workloadsTotal: number | null;
   workloadsBreakdown: WorkloadsTabCounts | null;
   incidentCount: number | null;
+  gpus: GpuTotals | null;
 }
 
 function normalizeZoom(value: number | undefined | null): number {
@@ -365,6 +370,7 @@ export function App() {
           }
         : null,
       incidentCount: allowsNumericCount(overview.podsState) ? overview.incidentCount : null,
+      gpus: overview.gpus,
     });
   }, []);
 
@@ -1222,6 +1228,12 @@ export function App() {
                       badgeAlert = (activeCounts.podsFailing ?? 0) > 0;
                     } else if (itemRoute === 'workloads' && activeCounts.workloadsTotal !== null) {
                       badgeText = String(activeCounts.workloadsTotal);
+                    } else if (itemRoute === 'gpu' && activeCounts.gpus) {
+                      const { requested, allocatable } = activeCounts.gpus;
+                      badgeText =
+                        requested === null || allocatable === 0
+                          ? String(allocatable)
+                          : `${requested}/${allocatable}`;
                     }
                   }
                   return (
@@ -1653,6 +1665,18 @@ export function App() {
                 aiAvailability={aiAvailability}
                 onSelectResource={setSelectedResource}
                 onAnalyzeBlastRadius={triggerAnalyzeBlastRadius}
+                onFreshness={reportContextFreshness}
+              />
+            )}
+
+            {route === 'gpu' && (
+              <GpuAiView
+                context={activeContext}
+                generation={generation}
+                scope={scope}
+                selectedUid={selectedResource?.uid ?? null}
+                onSelectResource={setSelectedResource}
+                onNavigate={handleNavigate}
                 onFreshness={reportContextFreshness}
               />
             )}

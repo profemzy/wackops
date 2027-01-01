@@ -1,5 +1,7 @@
 pub mod ai;
+pub mod gpu;
 pub use ai::*;
+pub use gpu::*;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -329,6 +331,8 @@ pub struct ResourceSummary {
     pub selector: BTreeMap<String, String>,
     pub config_refs: Vec<ConfigRefTarget>,
     pub ingress_backends: Vec<String>,
+    #[serde(skip)]
+    pub gpu: Option<GpuFacts>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -921,6 +925,8 @@ pub struct HomeOverview {
     pub top_hygiene_rules: Vec<HygieneRuleSummary>,
     pub incident_count: Option<usize>,
     pub hygiene_count: Option<usize>,
+    /// `None` if the nodes could not be read.
+    pub gpus: Option<GpuTotals>,
 }
 
 /// The app could not open its database, so this session keeps everything in memory only.

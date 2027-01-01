@@ -520,6 +520,98 @@ export interface HomeOverview {
   /** Resources that the incident check needs but could not read. */
   incidentsUnread: string[];
   topHygieneRules?: HygieneRuleSummary[];
+  /** `null` if the nodes could not be read. */
+  gpus: GpuTotals | null;
+}
+
+export interface GpuTotals {
+  allocatable: number;
+  /** `null` if not all Pods could be read. */
+  requested: number | null;
+  /** The most GPUs that one new Pod could get, because a Pod cannot use GPUs of two nodes. */
+  largestFree: number | null;
+}
+
+export interface GpuSlots {
+  resource: string;
+  capacity: number;
+  allocatable: number;
+  requested: number | null;
+}
+
+/** A Pod that holds GPUs or waits for them. */
+export interface GpuPod {
+  target: ResourceRef;
+  service: string | null;
+  gpus: number;
+  ready: boolean;
+  health: HealthStatus;
+  statusLabel: string;
+  unscheduledReason: string | null;
+}
+
+export interface GpuPlatformPod {
+  role: string;
+  target: ResourceRef;
+  health: HealthStatus;
+  statusLabel: string;
+}
+
+export type GpuSharing = 'exclusive' | 'timeSlicing' | 'mps' | 'mig';
+
+export interface GpuNode {
+  target: ResourceRef;
+  health: HealthStatus;
+  statusLabel: string;
+  model: string | null;
+  family: string | null;
+  memoryMib: number | null;
+  driverVersion: string | null;
+  cudaVersion: string | null;
+  /** Physical GPUs. The slots can be more if Pods share GPUs. */
+  gpuCount: number | null;
+  sharing: GpuSharing | null;
+  slots: GpuSlots[];
+  pods: GpuPod[];
+  platform: GpuPlatformPod[];
+}
+
+export interface StartStep {
+  /** `load` runs from the start of the main container until the Pod is ready. */
+  kind: 'modelFiles' | 'load';
+  container: string;
+  state: 'waiting' | 'running' | 'done' | 'failed';
+  seconds: number | null;
+  exitCode: number | null;
+}
+
+export interface WorkloadPods {
+  total: number;
+  ready: number;
+  gpus: number;
+  nodes: string[];
+  runtimeClass: string | null;
+  start: StartStep[];
+}
+
+/** An AI service, or a Pod without one that uses GPUs or runs an AI server. */
+export interface GpuWorkload {
+  target: ResourceRef;
+  health: HealthStatus;
+  statusLabel: string;
+  server: string | null;
+  loadFailure: string | null;
+  /** `null` if the Pods could not be read. */
+  pods: WorkloadPods | null;
+}
+
+export interface GpuOverview {
+  /** `null` if the nodes could not be read. */
+  totals: GpuTotals | null;
+  nodes: GpuNode[];
+  waiting: GpuPod[];
+  workloads: GpuWorkload[];
+  unread: UnreadSource[];
 }
 
 /** Set if the app could not open its database: this session keeps everything in memory only. */
@@ -547,6 +639,7 @@ export type AppRoute =
   | 'events'
   | 'incidents'
   | 'map'
+  | 'gpu'
   | 'nodes'
   | 'pods'
   | 'workloads'

@@ -309,6 +309,7 @@ function buildMockApi(options?: { offline?: boolean }): WackOpsApi {
       hygieneCount: offline ? null : 0,
       topIncidents: [],
       incidentsUnread: [],
+      gpus: null,
     }),
     getDependencyGraph: async (id, g, scope) => ({
       contextId: id,
@@ -317,6 +318,16 @@ function buildMockApi(options?: { offline?: boolean }): WackOpsApi {
       state: 'live',
       data: { contextId: id, scope, nodes: [], edges: [], layoutMs: 1 },
       lastSuccessAt: ctx.lastContactAt,
+      error: null,
+      durationMs: 2,
+    }),
+    getGpuOverview: async (id, g, scope) => ({
+      contextId: id,
+      generation: g,
+      scope,
+      state: 'live',
+      data: { totals: null, nodes: [], waiting: [], workloads: [], unread: [] },
+      lastSuccessAt: null,
       error: null,
       durationMs: 2,
     }),
@@ -992,6 +1003,7 @@ describe('WackOps UI truthfulness and safety invariants', () => {
           hygieneCount: null,
           topIncidents: [],
           incidentsUnread: [],
+          gpus: null,
         };
       }
       return origHome(id, g, s);
@@ -1569,5 +1581,18 @@ describe('WackOps UI truthfulness and safety invariants', () => {
     await waitFor(() => {
       expect(screen.getByRole('tab', { name: 'Deployments (1)' })).toBeInTheDocument();
     });
+  });
+
+  it('opens the GPU view from a navigation item that shows GPU use', async () => {
+    const api = buildMockApi();
+    const { getHomeOverview } = api;
+    api.getHomeOverview = async (...args) => ({
+      ...(await getHomeOverview(...args)),
+      gpus: { allocatable: 4, requested: 3, largestFree: 1 },
+    });
+    setApiClientForTesting(api);
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: 'GPU & AI, 3/4' }));
+    expect(await screen.findByRole('heading', { name: 'GPU & AI' })).toBeInTheDocument();
   });
 });

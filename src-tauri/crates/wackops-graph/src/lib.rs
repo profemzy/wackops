@@ -1,3 +1,6 @@
+mod gpu;
+pub use gpu::{PodsRead, build_gpu_overview, gpu_totals};
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
 use wackops_domain::{
@@ -740,6 +743,7 @@ mod tests {
             selector: BTreeMap::new(),
             config_refs: Vec::new(),
             ingress_backends: Vec::new(),
+            gpu: None,
         }
     }
 

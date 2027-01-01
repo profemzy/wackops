@@ -1,4 +1,5 @@
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use wackops_domain::{
     ApiResourceDescriptor, AuthMode, ConditionSummary, ConfigRefTarget, ContainerSummary,
@@ -7,6 +8,7 @@ use wackops_domain::{
     RequestState, ResourceDetail, ResourceRef, ResourceSummary,
 };
 use wackops_kube::client::standard_descriptors;
+use wackops_kube::projection::project_dynamic_object;
 
 pub const DEMO_CTX_PRIMARY: &str = "demo-sandbox-primary";
 pub const DEMO_CTX_RESTRICTED: &str = "demo-sandbox-restricted";
@@ -43,7 +45,20 @@ impl DemoCluster {
             printer_columns: Vec::new(),
         });
 
-        let mut resources = Vec::new();
+        descriptors.push(ApiResourceDescriptor {
+            group: "serving.kserve.io".into(),
+            version: "v1beta1".into(),
+            api_version: "serving.kserve.io/v1beta1".into(),
+            kind: "InferenceService".into(),
+            plural: "inferenceservices".into(),
+            namespaced: true,
+            verbs: vec!["get".into(), "list".into(), "watch".into(), "patch".into()],
+            is_crd: true,
+            category: "Custom Resources".into(),
+            printer_columns: Vec::new(),
+        });
+
+        let mut resources = gpu_resources(&ctx_id, now);
         // Nodes
         for (i, (name, role, ip, health, status)) in [
             (
@@ -99,6 +114,7 @@ impl DemoCluster {
             "default".to_string(),
             "payments".to_string(),
             "monitoring".to_string(),
+            "ai-serving".to_string(),
             "empty-sandbox".to_string(),
         ];
         for (i, ns) in namespaces.iter().enumerate() {
@@ -843,6 +859,146 @@ impl DemoCluster {
     }
 }
 
+/// A GPU node with a model that runs, one that still starts and a job that does not fit. These are
+/// Kubernetes objects that go through the same code as the ones of a real cluster.
+fn gpu_resources(ctx_id: &ContextId, now: DateTime<Utc>) -> Vec<ResourceSummary> {
+    let ago = |seconds: i64| (now - Duration::seconds(seconds)).to_rfc3339();
+    let meta = |name: &str, labels: Value| {
+        json!({
+            "name": name, "namespace": "ai-serving", "uid": format!("demo-ai-{name}"),
+            "creationTimestamp": ago(3 * 86_400), "resourceVersion": "1001", "labels": labels
+        })
+    };
+    let resources = |gpus: u32| {
+        json!({
+            "requests": { "cpu": "4", "memory": "32Gi", "nvidia.com/gpu": gpus.to_string() },
+            "limits": { "memory": "64Gi", "nvidia.com/gpu": gpus.to_string() }
+        })
+    };
+    let copied = |name: &str, start: i64, end: i64| {
+        json!({ "name": name, "image": "ghcr.io/wackops-demo/model-copy:1.2", "ready": true, "restartCount": 0,
+            "state": { "terminated": { "exitCode": 0, "reason": "Completed",
+                "startedAt": ago(start), "finishedAt": ago(end) } } })
+    };
+    let service = |name: &str, ready: &str| {
+        (
+            "InferenceService",
+            json!({
+                "metadata": meta(name, json!({})),
+                "status": { "conditions": [{ "type": "Ready", "status": ready }] }
+            }),
+        )
+    };
+    let gpus = json!({ "cpu": "64", "memory": "528Gi", "nvidia.com/gpu": "4" });
+    let objects = [
+        (
+            "Node",
+            json!({
+                "metadata": {
+                    "name": "k8s-gpu-01", "uid": "demo-node-gpu", "resourceVersion": "1001",
+                    "creationTimestamp": ago(42 * 86_400),
+                    "labels": {
+                        "nvidia.com/gpu.present": "true",
+                        "nvidia.com/gpu.product": "NVIDIA-A100-SXM4-80GB",
+                        "nvidia.com/gpu.family": "ampere",
+                        "nvidia.com/gpu.memory": "81920",
+                        "nvidia.com/gpu.count": "4",
+                        "nvidia.com/gpu.replicas": "1",
+                        "nvidia.com/gpu.sharing-strategy": "none",
+                        "nvidia.com/cuda.driver-version.full": "580.95.05",
+                        "nvidia.com/cuda.runtime-version.full": "13.0"
+                    }
+                },
+                "status": {
+                    "capacity": gpus, "allocatable": gpus,
+                    "nodeInfo": { "kubeletVersion": "v1.34.2+wackops" },
+                    "addresses": [{ "type": "InternalIP", "address": "10.24.0.21" }],
+                    "conditions": [{ "type": "Ready", "status": "True" }]
+                }
+            }),
+        ),
+        service("chat-70b", "True"),
+        service("embeddings", "False"),
+        (
+            "Pod",
+            json!({
+                "metadata": meta("chat-70b-predictor-5d9f7c-x2kqp", json!({ "serving.kserve.io/inferenceservice": "chat-70b" })),
+                "spec": {
+                    "nodeName": "k8s-gpu-01", "runtimeClassName": "nvidia",
+                    "initContainers": [{ "name": "storage-initializer" }],
+                    "containers": [{ "name": "kserve-container", "image": "vllm/vllm-openai:v0.11.0", "resources": resources(2) }]
+                },
+                "status": {
+                    "phase": "Running", "podIP": "10.42.3.8",
+                    "initContainerStatuses": [copied("storage-initializer", 86_400, 86_214)],
+                    "containerStatuses": [{ "name": "kserve-container", "image": "vllm/vllm-openai:v0.11.0", "ready": true, "restartCount": 0,
+                        "state": { "running": { "startedAt": ago(86_212) } } }],
+                    "conditions": [{ "type": "Ready", "status": "True", "lastTransitionTime": ago(86_117) }]
+                }
+            }),
+        ),
+        (
+            "Pod",
+            json!({
+                "metadata": meta("embeddings-predictor-84b6d9-7hwzn", json!({ "serving.kserve.io/inferenceservice": "embeddings" })),
+                "spec": {
+                    "nodeName": "k8s-gpu-01", "runtimeClassName": "nvidia",
+                    "initContainers": [{ "name": "storage-initializer" }],
+                    "containers": [{ "name": "kserve-container", "image": "vllm/vllm-openai:v0.11.0", "resources": resources(1) }]
+                },
+                "status": {
+                    "phase": "Running", "podIP": "10.42.3.9",
+                    "initContainerStatuses": [copied("storage-initializer", 52, 41)],
+                    "containerStatuses": [{ "name": "kserve-container", "image": "vllm/vllm-openai:v0.11.0", "ready": false, "restartCount": 0,
+                        "state": { "running": { "startedAt": ago(39) } } }],
+                    "conditions": [{ "type": "Ready", "status": "False" }]
+                }
+            }),
+        ),
+        (
+            "Pod",
+            json!({
+                "metadata": meta("finetune-weekly-9k4tz", json!({})),
+                "spec": { "containers": [{ "name": "trainer", "image": "ghcr.io/wackops-demo/finetune:2.3", "resources": resources(4) }] },
+                "status": {
+                    "phase": "Pending",
+                    "conditions": [{ "type": "PodScheduled", "status": "False", "reason": "Unschedulable",
+                        "message": "0/4 nodes are available: 1 Insufficient nvidia.com/gpu, 3 node(s) didn't match Pod's node affinity/selector." }]
+                }
+            }),
+        ),
+        (
+            "Pod",
+            json!({
+                "metadata": {
+                    "name": "nvidia-device-plugin-daemonset-q8vmd", "namespace": "monitoring", "uid": "demo-ai-device-plugin",
+                    "creationTimestamp": ago(42 * 86_400), "resourceVersion": "1001",
+                    "ownerReferences": [{ "apiVersion": "apps/v1", "kind": "DaemonSet", "name": "nvidia-device-plugin-daemonset", "uid": "demo-ds-device-plugin" }]
+                },
+                "spec": { "nodeName": "k8s-gpu-01", "containers": [{ "name": "plugin", "image": "nvcr.io/nvidia/k8s-device-plugin:v0.18.0",
+                    "resources": { "requests": { "cpu": "50m" }, "limits": { "memory": "128Mi" } } }] },
+                "status": {
+                    "phase": "Running", "podIP": "10.42.3.2",
+                    "containerStatuses": [{ "name": "plugin", "image": "nvcr.io/nvidia/k8s-device-plugin:v0.18.0", "ready": true, "restartCount": 0,
+                        "state": { "running": { "startedAt": ago(42 * 86_400) } } }]
+                }
+            }),
+        ),
+    ];
+    objects
+        .into_iter()
+        .map(|(kind, object)| {
+            let (api_version, plural) = match kind {
+                "Node" => ("v1", "nodes"),
+                "Pod" => ("v1", "pods"),
+                _ => ("serving.kserve.io/v1beta1", "inferenceservices"),
+            };
+            let object = serde_json::from_value(object).expect("demo objects are valid");
+            project_dynamic_object(ctx_id, api_version, kind, plural, &object)
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn base_resource(
     ctx_id: &ContextId,
@@ -886,5 +1042,6 @@ fn base_resource(
         selector: BTreeMap::new(),
         config_refs: Vec::new(),
         ingress_backends: Vec::new(),
+        gpu: None,
     }
 }

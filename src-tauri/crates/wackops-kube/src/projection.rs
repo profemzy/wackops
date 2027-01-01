@@ -1,11 +1,12 @@
+use crate::gpu::{condition, node_facts, pod_facts, service_facts};
 use chrono::{DateTime, Utc};
 use kube::api::DynamicObject;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use wackops_domain::{
     ConditionSummary, ConfigRefTarget, ContainerSummary, ContainerTermination, ContextId,
-    EventSummary, HealthStatus, MaskedSecretKey, OwnerRefSummary, ResourceDetail, ResourceRef,
-    ResourceSummary,
+    EventSummary, GpuFacts, HealthStatus, MaskedSecretKey, OwnerRefSummary, ResourceDetail,
+    ResourceRef, ResourceSummary,
 };
 
 /// Secret annotations whose values are safe to show. All others are masked, because deploy tools
@@ -115,9 +116,11 @@ pub fn project_dynamic_object(
     let mut selector = BTreeMap::new();
     let mut config_refs = Vec::new();
     let mut ingress_backends = Vec::new();
+    let mut gpu = None;
 
     match kind.as_str() {
         "Pod" => {
+            gpu = Some(pod_facts(data));
             let phase = str_at(data, &["status", "phase"]).unwrap_or("Unknown");
             let is_terminating = obj.metadata.deletion_timestamp.is_some();
             node_name = str_at(data, &["spec", "nodeName"]).map(String::from);
@@ -400,6 +403,7 @@ pub fn project_dynamic_object(
             }
         }
         "Node" => {
+            gpu = Some(node_facts(data));
             let mut ready_status: Option<&str> = None;
             let mut pressure = Vec::new();
             if let Some(conds) = data.pointer("/status/conditions").and_then(Value::as_array) {
@@ -1019,8 +1023,17 @@ pub fn project_dynamic_object(
         _ => {
             // For CRDs and unmapped kinds, derive status truthfully from status fields/conditions;
             // never fabricate "Active" when no status exists.
+            if api_version.starts_with("serving.kserve.io/") {
+                gpu = Some(service_facts(data));
+            }
             if let Some(phase) = str_at(data, &["status", "phase"]) {
                 status_label = phase.to_string();
+            } else if matches!(gpu, Some(GpuFacts::Service { .. }))
+                && condition(data, "Stopped").and_then(|c| c.get("status")?.as_str())
+                    == Some("True")
+            {
+                // Stopped on purpose, so its "Ready" condition is not a failure
+                status_label = "Stopped".to_string();
             } else if let Some(state) = str_at(data, &["status", "state"]) {
                 status_label = state.to_string();
             } else if let Some(sync) = str_at(data, &["status", "sync", "status"]) {
@@ -1097,6 +1110,7 @@ pub fn project_dynamic_object(
         selector,
         config_refs,
         ingress_backends,
+        gpu,
     }
 }
 

@@ -1,5 +1,6 @@
 pub mod ai_orchestrator;
 pub mod demo;
+mod gpu;
 pub mod search;
 
 use crate::ai_orchestrator::StagedManifestRecord;
@@ -32,7 +33,7 @@ use wackops_domain::{
     ScopedResponse, SearchResultItem, SemanticDiffLine, StorageProblem, UnreadSource,
     UserPreferences, WriteModeState,
 };
-use wackops_graph::{analyze_incidents, build_dependency_graph};
+use wackops_graph::{PodsRead, analyze_incidents, build_dependency_graph, gpu_totals};
 use wackops_kube::KubeError;
 use wackops_kube::client::{
     check_rbac, diff_json_values, discover_api_resources, execute_mutation,
@@ -3054,6 +3055,22 @@ impl WackOpsEngine {
             .or(deps_res.last_success_at)
             .or(last_contact);
 
+        let gpus = nodes_res
+            .data
+            .as_deref()
+            .filter(|_| nodes_res.state.allows_numeric_count())
+            .map(|nodes| {
+                let pods = match (&pods_res.data, scope) {
+                    (Some(pods), NamespaceScope::AllNamespaces)
+                        if pods_res.state.allows_numeric_count() =>
+                    {
+                        PodsRead::AllNamespaces(pods)
+                    }
+                    _ => PodsRead::Unread,
+                };
+                gpu_totals(nodes, pods)
+            });
+
         let (findings, unread) =
             find_incidents(&mut pods_res, nodes_res, deps_res, jobs_res, &events_res);
         let incidents_unread = unread.into_iter().map(|u| u.resource).collect();
@@ -3159,6 +3176,7 @@ impl WackOpsEngine {
             top_hygiene_rules,
             incident_count,
             hygiene_count,
+            gpus,
         }
     }
 
@@ -3674,7 +3692,7 @@ mod tests {
     use wackops_kube::kubeconfig::load_kubeconfig_from_file;
 
     /// What loading a kubeconfig file gives when its only context, "prod", points at `server`.
-    fn prod_kubeconfig(server: &str) -> Result<LoadedKubeconfigs, KubeError> {
+    pub(crate) fn prod_kubeconfig(server: &str) -> Result<LoadedKubeconfigs, KubeError> {
         let file = std::env::temp_dir().join(format!("wackops-test-{}.yaml", Uuid::new_v4()));
         let yaml = format!(
             "{{apiVersion: v1, kind: Config, current-context: prod, \
@@ -4462,8 +4480,8 @@ mod tests {
         let overview = engine
             .build_home_overview(&ctx_a, cur_gen, &NamespaceScope::AllNamespaces)
             .await;
-        assert_eq!(overview.pods_total, Some(5));
-        assert_eq!(overview.pods_running, Some(3));
+        assert_eq!(overview.pods_total, Some(9));
+        assert_eq!(overview.pods_running, Some(6));
         assert_eq!(overview.pods_succeeded, Some(1));
         assert_eq!(overview.pods_failing, Some(1));
     }
