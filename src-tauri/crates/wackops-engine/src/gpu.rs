@@ -779,7 +779,9 @@ mod tests {
 
     #[test]
     fn the_gpu_software_of_the_demo_cluster_is_healthy() {
-        let (pods, others): (Vec<_>, Vec<_>) = crate::demo::DemoCluster::primary()
+        let demo = crate::demo::DemoCluster::primary();
+        let readings = demo.gpu_readings();
+        let (pods, others): (Vec<_>, Vec<_>) = demo
             .resources
             .into_iter()
             .partition(|r| r.resource_ref.kind == "Pod");
@@ -789,10 +791,29 @@ mod tests {
             .collect();
         let overview =
             build_gpu_overview(Some(&nodes), PodsRead::AllNamespaces(&pods), &[], |_| true);
-        let [software] = overview.nodes[0].platform.as_slice() else {
-            panic!("one GPU software Pod: {:?}", overview.nodes[0].platform)
-        };
-        assert_eq!(software.health, HealthStatus::Healthy);
+        let software = &overview.nodes[0].platform;
+        let health: Vec<_> = software
+            .iter()
+            .map(|p| (p.role.as_str(), p.health))
+            .collect();
+        assert_eq!(
+            health,
+            [
+                ("Device plugin", HealthStatus::Healthy),
+                ("Metrics exporter", HealthStatus::Healthy),
+            ]
+        );
+        let known: Vec<String> = pods
+            .iter()
+            .map(|p| {
+                let namespace = p.resource_ref.namespace.as_deref().unwrap();
+                format!("{namespace}/{}", p.resource_ref.name)
+            })
+            .collect();
+        let used = readings[0].gpus.iter().flat_map(|gpu| &gpu.pods);
+        for pod in used.chain([&readings[0].exporter]) {
+            assert!(known.contains(pod), "{pod} is not in {known:?}");
+        }
     }
 
     #[tokio::test]
@@ -1113,7 +1134,10 @@ mod tests {
         let mut on_dead_node = exporter_pod("lost", "gpu-4", operator.clone());
         on_dead_node["status"]["conditions"][0]["status"] = json!("False");
         Cluster {
-            nodes: vec![node("gpu-1", json!({ "nvidia.com/gpu": "1" }), json!({}))],
+            nodes: vec![
+                node("gpu-1", json!({ "nvidia.com/gpu": "1" }), json!({})),
+                node("gpu-2", json!({ "nvidia.com/gpu": "1" }), json!({})),
+            ],
             pods: vec![
                 exporter_pod("first", "gpu-1", operator.clone()),
                 exporter_pod("second", "gpu-2", chart),
@@ -1174,15 +1198,16 @@ mod tests {
             .engine
             .get_incidents(&cluster.context, cluster.generation, &scope)
             .await;
-        let active: Vec<String> = report
-            .data
-            .unwrap()
-            .findings
-            .into_iter()
+        let findings = report.data.unwrap().findings;
+        let active: Vec<_> = findings
+            .iter()
             .filter(|f| f.category == FindingCategory::Incident)
-            .map(|f| f.title)
+            .map(|f| (f.title.as_str(), f.target.uid.as_str()))
             .collect();
-        assert_eq!(active, ["GPU memory repair failed: Node gpu-2"]);
+        assert_eq!(
+            active,
+            [("GPU memory repair failed: Node gpu-2", "node-gpu-2")]
+        );
         let home = cluster
             .engine
             .build_home_overview(&cluster.context, cluster.generation, &scope)

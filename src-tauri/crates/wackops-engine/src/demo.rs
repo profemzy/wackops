@@ -50,6 +50,7 @@ impl DemoCluster {
         let gpus = gpus.into_iter().enumerate();
         vec![GpuNodeReadings {
             node: node.into(),
+            exporter: "monitoring/nvidia-dcgm-exporter-7c2lx".into(),
             gpus: gpus
                 .map(|(i, (used, load, temperature, power, pod))| GpuReading {
                     id: format!("demo-gpu-{i}"),
@@ -59,9 +60,8 @@ impl DemoCluster {
                     load_percent: Some(load),
                     temperature_celsius: Some(temperature),
                     power_watts: Some(power),
-                    repair_failed: false,
-                    last_error_code: None,
                     pods: pod.map(String::from).into_iter().collect(),
+                    ..Default::default()
                 })
                 .collect(),
             error: None,
@@ -1027,6 +1027,24 @@ fn gpu_resources(ctx_id: &ContextId, now: DateTime<Utc>) -> Vec<ResourceSummary>
                     "phase": "Running", "podIP": "10.42.3.2",
                     "conditions": [{ "type": "Ready", "status": "True" }],
                     "containerStatuses": [{ "name": "plugin", "image": "nvcr.io/nvidia/k8s-device-plugin:v0.18.0", "ready": true, "restartCount": 0,
+                        "state": { "running": { "startedAt": ago(42 * 86_400) } } }]
+                }
+            }),
+        ),
+        (
+            "Pod",
+            json!({
+                "metadata": {
+                    "name": "nvidia-dcgm-exporter-7c2lx", "namespace": "monitoring", "uid": "demo-ai-dcgm-exporter",
+                    "creationTimestamp": ago(42 * 86_400), "resourceVersion": "1001",
+                    "ownerReferences": [{ "apiVersion": "apps/v1", "kind": "DaemonSet", "name": "nvidia-dcgm-exporter", "uid": "demo-ds-dcgm-exporter" }]
+                },
+                "spec": { "nodeName": "k8s-gpu-01", "containers": [{ "name": "exporter", "image": "nvcr.io/nvidia/k8s/dcgm-exporter:4.7.0-4.9.0-distroless",
+                    "resources": { "requests": { "cpu": "50m" }, "limits": { "memory": "128Mi" } } }] },
+                "status": {
+                    "phase": "Running", "podIP": "10.42.3.3",
+                    "conditions": [{ "type": "Ready", "status": "True" }],
+                    "containerStatuses": [{ "name": "exporter", "image": "nvcr.io/nvidia/k8s/dcgm-exporter:4.7.0-4.9.0-distroless", "ready": true, "restartCount": 0,
                         "state": { "running": { "startedAt": ago(42 * 86_400) } } }]
                 }
             }),

@@ -3,9 +3,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use wackops_domain::{
     AI_SERVICE_KINDS, ContextId, FindingCategory, FindingEvidence, FindingSeverity, GpuCounts,
-    GpuFacts, GpuLive, GpuNode, GpuOverview, GpuPlatformPod, GpuPod, GpuSharing, GpuSlots,
-    GpuTotals, GpuUnit, GpuWorkload, HealthStatus, IncidentFinding, LONGEST_PLAUSIBLE_LOAD_SECONDS,
-    PodGpuFacts, ResourceRef, ResourceSummary, StartStep, StartStepState, WorkloadPods,
+    GpuFacts, GpuLive, GpuNode, GpuNodeReadings, GpuOverview, GpuPlatformPod, GpuPod, GpuSharing,
+    GpuSlots, GpuTotals, GpuUnit, GpuWorkload, HealthStatus, IncidentFinding,
+    LONGEST_PLAUSIBLE_LOAD_SECONDS, PodGpuFacts, ResourceRef, ResourceSummary, StartStep,
+    StartStepState, WorkloadPods,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -475,10 +476,10 @@ fn trouble(start: &[StartStep]) -> (bool, usize) {
 pub fn gpu_repair_findings(context_id: &ContextId, live: &GpuLive) -> Vec<IncidentFinding> {
     let broken = live.nodes.iter().flat_map(|node| {
         let gpus = node.gpus.iter().filter(|gpu| gpu.repair_failed);
-        gpus.map(|gpu| (&node.node, gpu))
+        gpus.map(move |gpu| (node, gpu))
     });
     broken
-        .map(|(node, gpu)| {
+        .map(|(GpuNodeReadings { node, exporter, .. }, gpu)| {
             let summary = format!(
                 "{} could not replace a broken part of its memory with a spare one.",
                 gpu.name
@@ -500,8 +501,8 @@ pub fn gpu_repair_findings(context_id: &ContextId, live: &GpuLive) -> Vec<Incide
                     resource_version: None,
                 },
                 evidence: vec![FindingEvidence {
-                    source: "NVIDIA DCGM exporter".into(),
-                    field: "DCGM_FI_DEV_ROW_REMAP_FAILED".into(),
+                    source: format!("NVIDIA DCGM exporter {exporter}"),
+                    field: "Row remapping failure".into(),
                     message: summary,
                     observed_at: None,
                 }],

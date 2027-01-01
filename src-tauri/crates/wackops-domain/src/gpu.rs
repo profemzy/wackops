@@ -199,9 +199,21 @@ pub struct GpuOverview {
     pub unread: Vec<UnreadSource>,
 }
 
-/// What the exporter on a node reports about one GPU, or about one partition of it, right now.
-/// `None` stands for a value that it does not report.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// A part of a GPU with its own memory (MIG). Temperature and power exist only for the whole GPU.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GpuPartition {
+    pub id: String,
+    pub name: String,
+    pub memory_used_mib: Option<i64>,
+    pub memory_total_mib: Option<i64>,
+    pub load_percent: Option<i64>,
+    pub pods: Vec<String>,
+}
+
+/// What the exporter on a node reports about one GPU right now. `None` stands for a value that it
+/// does not report.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GpuReading {
     pub id: String,
@@ -217,12 +229,15 @@ pub struct GpuReading {
     pub last_error_code: Option<i64>,
     /// Pods on this GPU, as `namespace/name`.
     pub pods: Vec<String>,
+    pub partitions: Vec<GpuPartition>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GpuNodeReadings {
     pub node: String,
+    /// The Pod that reports them, as `namespace/name`.
+    pub exporter: String,
     pub gpus: Vec<GpuReading>,
     /// Why the GPUs of this node could not be read.
     pub error: Option<ErrorDetail>,

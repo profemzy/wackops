@@ -628,7 +628,17 @@ export interface GpuOverview {
   unread: UnreadSource[];
 }
 
-/** What the exporter reports about one GPU or partition right now. `null` if it does not report it. */
+/** A part of a GPU with its own memory (MIG). Temperature and power exist only for the whole GPU. */
+export interface GpuPartition {
+  id: string;
+  name: string;
+  memoryUsedMib: number | null;
+  memoryTotalMib: number | null;
+  loadPercent: number | null;
+  pods: string[];
+}
+
+/** What the exporter reports about one GPU right now. `null` if it does not report it. */
 export interface GpuReading {
   id: string;
   name: string;
@@ -643,10 +653,13 @@ export interface GpuReading {
   lastErrorCode: number | null;
   /** Pods on this GPU, as `namespace/name`. */
   pods: string[];
+  partitions: GpuPartition[];
 }
 
 export interface GpuNodeReadings {
   node: string;
+  /** The Pod that reports them, as `namespace/name`. */
+  exporter: string;
   gpus: GpuReading[];
   error: ErrorDetail | null;
 }

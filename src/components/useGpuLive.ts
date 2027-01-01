@@ -4,10 +4,12 @@ import type { ErrorDetail, Generation, GpuNodeReadings } from '@/types/ipc';
 
 const REFRESH_MS = 15_000;
 
+/** `enabled` is null until it is known whether the user turned this on for the cluster. */
 export type GpuLiveState =
-  | { status: 'loading' | 'off' }
-  | { status: 'on'; nodes: GpuNodeReadings[] }
-  | { status: 'failed'; error: string };
+  | { status: 'loading'; enabled: boolean | null }
+  | { status: 'off'; enabled: false }
+  | { status: 'on'; enabled: true; nodes: GpuNodeReadings[] }
+  | { status: 'failed'; enabled: boolean; error: string };
 
 function reason(error: ErrorDetail | null): string {
   return error?.message ?? 'The live data could not be read.';
@@ -15,33 +17,47 @@ function reason(error: ErrorDetail | null): string {
 
 /** Live GPU data of a cluster. Reads again while the user can see it, and only if it is turned on. */
 export function useGpuLive(contextId: string | null, generation: Generation) {
-  const [live, setLive] = useState<GpuLiveState>({ status: 'loading' });
+  const [live, setLive] = useState<GpuLiveState>({ status: 'loading', enabled: null });
   const seqRef = useRef(0);
+  const busyRef = useRef(false);
 
-  const refresh = useCallback(async () => {
+  /** Runs one task at a time. The next cluster, or a click on the button, replaces the one before. */
+  const run = useCallback(async (task: () => Promise<GpuLiveState>) => {
     const seq = ++seqRef.current;
-    if (!contextId) return;
+    busyRef.current = true;
+    const next = await task();
+    if (seq !== seqRef.current) return;
+    busyRef.current = false;
+    setLive(next);
+  }, []);
+
+  const read = useCallback(async (): Promise<GpuLiveState> => {
+    if (!contextId) return { status: 'loading', enabled: null };
     try {
       const res = await getApi().getGpuLive(contextId, generation);
-      if (seq !== seqRef.current) return;
-      if (res.data && !res.data.enabled) setLive({ status: 'off' });
-      else if (res.data && res.state === 'live') setLive({ status: 'on', nodes: res.data.nodes });
-      else setLive({ status: 'failed', error: reason(res.error) });
+      if (res.data && !res.data.enabled) return { status: 'off', enabled: false };
+      if (res.data && res.state === 'live') return { status: 'on', enabled: true, nodes: res.data.nodes };
+      return { status: 'failed', enabled: true, error: reason(res.error) };
     } catch (err) {
-      if (seq === seqRef.current) setLive({ status: 'failed', error: String(err) });
+      return { status: 'failed', enabled: true, error: String(err) };
     }
   }, [contextId, generation]);
 
+  const refresh = useCallback(async () => {
+    if (!busyRef.current) await run(read);
+  }, [run, read]);
+
   useEffect(() => {
-    setLive({ status: 'loading' });
-    void refresh();
+    setLive({ status: 'loading', enabled: null });
+    void run(read);
     return () => {
       seqRef.current += 1;
     };
-  }, [refresh]);
+  }, [run, read]);
 
+  const polls = live.enabled === true && live.status !== 'loading';
   useEffect(() => {
-    if (live.status !== 'on' && live.status !== 'failed') return;
+    if (!polls) return;
     const readIfVisible = () => {
       if (!document.hidden) void refresh();
     };
@@ -51,18 +67,19 @@ export function useGpuLive(contextId: string | null, generation: Generation) {
       window.clearInterval(timer);
       document.removeEventListener('visibilitychange', readIfVisible);
     };
-  }, [live.status, refresh]);
+  }, [polls, refresh]);
 
   const turn = async (on: boolean) => {
     if (!contextId) return;
-    setLive({ status: 'loading' });
-    try {
-      await getApi().setGpuLive(contextId, on);
-    } catch (err) {
-      setLive({ status: 'failed', error: String(err) });
-      return;
-    }
-    await refresh();
+    setLive({ status: 'loading', enabled: on });
+    await run(async () => {
+      try {
+        await getApi().setGpuLive(contextId, on);
+      } catch (err) {
+        return { status: 'failed', enabled: !on, error: String(err) };
+      }
+      return read();
+    });
   };
 
   return { live, refresh, turn };

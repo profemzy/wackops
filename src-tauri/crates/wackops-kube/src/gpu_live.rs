@@ -5,14 +5,18 @@ use futures::AsyncReadExt;
 use k8s_openapi::api::core::v1::Pod;
 use kube::api::ListParams;
 use kube::{Api, Client};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
-use wackops_domain::GpuReading;
+use wackops_domain::{GpuPartition, GpuReading};
 
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_BYTES: u64 = 2 * 1024 * 1024;
 const DEFAULT_PORT: i32 = 9400;
 const MIB: f64 = 1024.0 * 1024.0;
+const MAX_MIB: f64 = 16.0 * 1024.0 * 1024.0;
+const MAX_GPUS_AND_PARTITIONS: usize = 256;
+const MAX_PODS: usize = 64;
+const MAX_LABEL_LENGTH: usize = 253;
 
 /// Labels that the GPU Operator, NVIDIA's Helm chart and GKE put on their exporter Pods.
 const EXPORTER_LABELS: [&str; 2] = [
@@ -28,6 +32,8 @@ pub struct GpuExporter {
     pub port: i32,
     /// Without this, a request to a dead node would wait until it times out.
     pub ready: bool,
+    /// Anyone who may create Pods can copy the labels of an exporter, so this kind comes first.
+    pub in_daemon_set: bool,
 }
 
 /// One exporter for each node. A Service would answer for only one of them.
@@ -36,14 +42,21 @@ pub async fn list_gpu_exporters(client: &Client) -> Result<Vec<GpuExporter>, Kub
     let params = EXPORTER_LABELS.map(|labels| ListParams::default().labels(labels));
     let (operator, chart) = tokio::try_join!(api.list(&params[0]), api.list(&params[1]))
         .map_err(KubeError::from_kube)?;
+    Ok(one_per_node(
+        operator.into_iter().chain(chart).filter_map(exporter),
+    ))
+}
+
+fn one_per_node(exporters: impl IntoIterator<Item = GpuExporter>) -> Vec<GpuExporter> {
     let mut by_node: BTreeMap<String, GpuExporter> = BTreeMap::new();
-    for exporter in operator.into_iter().chain(chart).filter_map(exporter) {
+    for exporter in exporters {
         let known = by_node.get(&exporter.node);
-        if known.is_none_or(|known| !known.ready && exporter.ready) {
+        let rank = |e: &GpuExporter| (e.in_daemon_set, e.ready);
+        if known.is_none_or(|known| rank(&exporter) > rank(known)) {
             by_node.insert(exporter.node.clone(), exporter);
         }
     }
-    Ok(by_node.into_values().collect())
+    by_node.into_values().collect()
 }
 
 fn exporter(pod: Pod) -> Option<GpuExporter> {
@@ -60,7 +73,9 @@ fn exporter(pod: Pod) -> Option<GpuExporter> {
         .or(ports.first())
         .map_or(DEFAULT_PORT, |p| p.container_port);
     let conditions = pod.status.and_then(|s| s.conditions).unwrap_or_default();
+    let owners = pod.metadata.owner_references.unwrap_or_default();
     Some(GpuExporter {
+        in_daemon_set: owners.iter().any(|o| o.kind == "DaemonSet"),
         namespace: pod.metadata.namespace?,
         pod: pod.metadata.name?,
         node: spec.node_name?,
@@ -108,7 +123,11 @@ pub async fn read_gpu_exporter(
             "the GPU exporter sent more than 2 MiB".into(),
         ));
     }
-    let readings = parse_gpu_metrics(&String::from_utf8_lossy(&raw));
+    let Some(readings) = parse_gpu_metrics(&String::from_utf8_lossy(&raw)) else {
+        return Err(KubeError::Internal(
+            "the GPU exporter reports more GPUs than a node can have".into(),
+        ));
+    };
     if readings.is_empty() {
         return Err(KubeError::NotFound(
             "the GPU exporter answered without any GPU".into(),
@@ -117,78 +136,80 @@ pub async fn read_gpu_exporter(
     Ok(readings)
 }
 
-/// The values of one GPU while its lines are read, in MiB, percent, degrees and watts.
+/// Values of a GPU or a partition while its lines are read, in MiB and percent.
 #[derive(Default)]
-struct Values {
-    name: String,
+struct Usage {
     used: Option<f64>,
     free: Option<f64>,
     reserved: Option<f64>,
     total: Option<f64>,
     load: Option<f64>,
     engine_load: Option<f64>,
+    pods: Vec<String>,
+}
+
+impl Usage {
+    fn total(&self) -> Option<f64> {
+        let parts = || Some(self.used? + self.free? + self.reserved.unwrap_or_default());
+        self.total.or_else(parts)
+    }
+
+    fn load(&self) -> Option<f64> {
+        self.load.or(self.engine_load)
+    }
+}
+
+#[derive(Default)]
+struct Gpu {
+    index: String,
+    usage: Usage,
     temperature: Option<f64>,
     power: Option<f64>,
     repair_failed: bool,
     last_error: Option<f64>,
-    pods: Vec<String>,
+    partitions: Vec<(String, Usage)>,
 }
 
-/// Knows the metric names from before and after DCGM 4.7, which also changed their units.
-pub fn parse_gpu_metrics(text: &str) -> Vec<GpuReading> {
-    let mut gpus: Vec<(String, Values)> = Vec::new();
+/// A shared GPU has a line for each Pod, and some of them count only that Pod.
+fn keep(slot: &mut Option<f64>, value: f64, max: f64) {
+    if (0.0..=max).contains(&value) {
+        *slot = Some(slot.map_or(value, |known| known.max(value)));
+    }
+}
+
+fn whole(value: Option<f64>) -> Option<i64> {
+    value.map(|v| v.round() as i64)
+}
+
+/// Knows the metric names from before and after DCGM 4.7, which also changed their units. `None` if
+/// there are more GPUs than a node can have.
+fn parse_gpu_metrics(text: &str) -> Option<Vec<GpuReading>> {
+    let mut gpus: Vec<(String, Gpu)> = Vec::new();
+    let mut at_gpu: HashMap<String, usize> = HashMap::new();
+    let mut at_partition: HashMap<(usize, String), usize> = HashMap::new();
     for (metric, labels, value) in text.lines().filter_map(parse_line) {
         let label = |name: &str| {
             let found = labels.iter().find(|(key, _)| key == name);
-            found.map(|(_, v)| v.as_str()).filter(|v| !v.is_empty())
+            found
+                .map(|(_, v)| v.as_str())
+                .filter(|v| !v.is_empty() && v.len() <= MAX_LABEL_LENGTH)
         };
         let Some(index) = label("gpu") else { continue };
-        let partition = label("GPU_I_ID");
-        let id = format!(
-            "{}/{}",
-            label("UUID").unwrap_or(index),
-            partition.unwrap_or_default()
-        );
-        let at = gpus
-            .iter()
-            .position(|(known, _)| *known == id)
-            .unwrap_or_else(|| {
-                let name = match (partition, label("GPU_I_PROFILE")) {
-                    (None, _) => format!("GPU {index}"),
-                    (Some(_), Some(profile)) => format!("GPU {index}, {profile}"),
-                    (Some(partition), None) => format!("GPU {index}, partition {partition}"),
-                };
-                gpus.push((
-                    id,
-                    Values {
-                        name,
-                        ..Default::default()
-                    },
-                ));
-                gpus.len() - 1
-            });
-        let gpu = &mut gpus[at].1;
-        // A shared GPU has a line for each Pod, and some of them count only that Pod
-        let keep = |slot: &mut Option<f64>, value: f64, max: f64| {
-            if (0.0..=max).contains(&value) {
-                *slot = Some(slot.map_or(value, |known| known.max(value)));
-            }
-        };
-        const MAX_MIB: f64 = 16.0 * 1024.0 * 1024.0;
+        let id = label("UUID").unwrap_or(index).to_string();
+        let gpu_at = *at_gpu.entry(id.clone()).or_insert_with(|| {
+            let index = index.to_string();
+            gpus.push((
+                id,
+                Gpu {
+                    index,
+                    ..Default::default()
+                },
+            ));
+            gpus.len() - 1
+        });
+        let gpu = &mut gpus[gpu_at].1;
+        // The exporter repeats values of the whole GPU for each of its partitions
         match metric {
-            "DCGM_FI_DEV_FB_USED" => keep(&mut gpu.used, value, MAX_MIB),
-            "DCGM_FI_DEV_FB_USED_BYTES" => keep(&mut gpu.used, value / MIB, MAX_MIB),
-            "DCGM_FI_DEV_FB_FREE" => keep(&mut gpu.free, value, MAX_MIB),
-            "DCGM_FI_DEV_FB_FREE_BYTES" => keep(&mut gpu.free, value / MIB, MAX_MIB),
-            "DCGM_FI_DEV_FB_RESERVED" => keep(&mut gpu.reserved, value, MAX_MIB),
-            "DCGM_FI_DEV_FB_RESERVED_BYTES" => keep(&mut gpu.reserved, value / MIB, MAX_MIB),
-            "DCGM_FI_DEV_FB_TOTAL" => keep(&mut gpu.total, value, MAX_MIB),
-            "DCGM_FI_DEV_FB_CAPACITY_BYTES" => keep(&mut gpu.total, value / MIB, MAX_MIB),
-            "DCGM_FI_DEV_GPU_UTIL" => keep(&mut gpu.load, value, 100.0),
-            "DCGM_FI_DEV_GPU_UTIL_RATIO" => keep(&mut gpu.load, value * 100.0, 100.0),
-            "DCGM_FI_PROF_GR_ENGINE_ACTIVE" | "DCGM_FI_PROF_GR_ENGINE_UTIL_RATIO" => {
-                keep(&mut gpu.engine_load, value * 100.0, 100.0);
-            }
             "DCGM_FI_DEV_GPU_TEMP" | "DCGM_FI_DEV_GPU_TEMP_CELSIUS" => {
                 keep(&mut gpu.temperature, value, 200.0);
             }
@@ -203,33 +224,75 @@ pub fn parse_gpu_metrics(text: &str) -> Vec<GpuReading> {
             }
             _ => {}
         }
+        let usage = match label("GPU_I_ID") {
+            None => &mut gpu.usage,
+            Some(partition) => {
+                let key = (gpu_at, partition.to_string());
+                let at = *at_partition.entry(key).or_insert_with(|| {
+                    let name = match label("GPU_I_PROFILE") {
+                        Some(profile) => format!("{profile}, ID {partition}"),
+                        None => format!("Partition {partition}"),
+                    };
+                    gpu.partitions.push((name, Usage::default()));
+                    gpu.partitions.len() - 1
+                });
+                &mut gpu.partitions[at].1
+            }
+        };
+        match metric {
+            "DCGM_FI_DEV_FB_USED" => keep(&mut usage.used, value, MAX_MIB),
+            "DCGM_FI_DEV_FB_USED_BYTES" => keep(&mut usage.used, value / MIB, MAX_MIB),
+            "DCGM_FI_DEV_FB_FREE" => keep(&mut usage.free, value, MAX_MIB),
+            "DCGM_FI_DEV_FB_FREE_BYTES" => keep(&mut usage.free, value / MIB, MAX_MIB),
+            "DCGM_FI_DEV_FB_RESERVED" => keep(&mut usage.reserved, value, MAX_MIB),
+            "DCGM_FI_DEV_FB_RESERVED_BYTES" => keep(&mut usage.reserved, value / MIB, MAX_MIB),
+            "DCGM_FI_DEV_FB_TOTAL" => keep(&mut usage.total, value, MAX_MIB),
+            "DCGM_FI_DEV_FB_CAPACITY_BYTES" => keep(&mut usage.total, value / MIB, MAX_MIB),
+            "DCGM_FI_DEV_GPU_UTIL" => keep(&mut usage.load, value, 100.0),
+            "DCGM_FI_DEV_GPU_UTIL_RATIO" => keep(&mut usage.load, value * 100.0, 100.0),
+            "DCGM_FI_PROF_GR_ENGINE_ACTIVE" | "DCGM_FI_PROF_GR_ENGINE_UTIL_RATIO" => {
+                keep(&mut usage.engine_load, value * 100.0, 100.0);
+            }
+            _ => {}
+        }
         let pod = label("pod").or(label("pod_name"));
         let namespace = label("namespace").or(label("pod_namespace"));
         if let (Some(pod), Some(namespace)) = (pod, namespace) {
             let pod = format!("{namespace}/{pod}");
-            if !gpu.pods.contains(&pod) {
-                gpu.pods.push(pod);
+            if usage.pods.len() < MAX_PODS && !usage.pods.contains(&pod) {
+                usage.pods.push(pod);
             }
         }
+        if at_gpu.len() + at_partition.len() > MAX_GPUS_AND_PARTITIONS {
+            return None;
+        }
     }
-    let whole = |value: f64| value.round() as i64;
-    gpus.into_iter()
-        .map(|(id, gpu)| GpuReading {
-            id,
-            name: gpu.name,
-            memory_used_mib: gpu.used.map(whole),
-            memory_total_mib: gpu
-                .total
-                .or_else(|| Some(gpu.used? + gpu.free? + gpu.reserved.unwrap_or_default()))
-                .map(whole),
-            load_percent: gpu.load.or(gpu.engine_load).map(whole),
-            temperature_celsius: gpu.temperature.map(whole),
-            power_watts: gpu.power.map(whole),
+    let readings = gpus.into_iter().map(|(id, gpu)| {
+        let partitions = gpu.partitions.into_iter().enumerate();
+        GpuReading {
+            name: format!("GPU {}", gpu.index),
+            memory_used_mib: whole(gpu.usage.used),
+            memory_total_mib: whole(gpu.usage.total()),
+            load_percent: whole(gpu.usage.load()),
+            temperature_celsius: whole(gpu.temperature),
+            power_watts: whole(gpu.power),
             repair_failed: gpu.repair_failed,
-            last_error_code: gpu.last_error.map(whole),
-            pods: gpu.pods,
-        })
-        .collect()
+            last_error_code: whole(gpu.last_error),
+            pods: gpu.usage.pods,
+            partitions: partitions
+                .map(|(at, (name, usage))| GpuPartition {
+                    id: format!("{id}/{at}"),
+                    name,
+                    memory_used_mib: whole(usage.used),
+                    memory_total_mib: whole(usage.total()),
+                    load_percent: whole(usage.load()),
+                    pods: usage.pods,
+                })
+                .collect(),
+            id,
+        }
+    });
+    Some(readings.collect())
 }
 
 type Labels = Vec<(String, String)>;
@@ -279,23 +342,16 @@ mod tests {
 
     fn gpu(name: &str) -> GpuReading {
         GpuReading {
-            id: String::new(),
             name: name.into(),
-            memory_used_mib: None,
-            memory_total_mib: None,
-            load_percent: None,
-            temperature_celsius: None,
-            power_watts: None,
-            repair_failed: false,
-            last_error_code: None,
-            pods: Vec::new(),
+            ..Default::default()
         }
     }
 
     fn parse(text: &str) -> Vec<GpuReading> {
-        let mut found = parse_gpu_metrics(text);
+        let mut found = parse_gpu_metrics(text).unwrap();
         for reading in &mut found {
-            reading.id = String::new();
+            reading.id.clear();
+            reading.partitions.iter_mut().for_each(|p| p.id.clear());
         }
         found
     }
@@ -357,32 +413,90 @@ DCGM_FI_DEV_XID_ERRORS{gpu="1",UUID="GPU-b"} 0
     }
 
     #[test]
-    fn keeps_shared_gpus_and_partitions_apart() {
+    fn counts_a_shared_gpu_once() {
         let text = r#"
 DCGM_FI_DEV_FB_USED{gpu="0",UUID="GPU-a",namespace="ai",pod="one"} 300
 DCGM_FI_DEV_FB_USED{gpu="0",UUID="GPU-a",namespace="ai",pod="two"} 900
-DCGM_FI_DEV_FB_USED{gpu="1",UUID="GPU-b",GPU_I_PROFILE="1g.10gb",GPU_I_ID="7"} 10
-DCGM_FI_DEV_FB_USED{gpu="1",UUID="GPU-b",GPU_I_PROFILE="1g.10gb",GPU_I_ID="8"} 20
-DCGM_FI_PROF_GR_ENGINE_ACTIVE{gpu="1",UUID="GPU-b",GPU_I_PROFILE="1g.10gb",GPU_I_ID="8"} 0.5
 "#;
-        let used = |name: &str, mib| GpuReading {
-            memory_used_mib: Some(mib),
-            ..gpu(name)
-        };
         assert_eq!(
             parse(text),
-            [
-                GpuReading {
-                    pods: vec!["ai/one".into(), "ai/two".into()],
-                    ..used("GPU 0", 900)
-                },
-                used("GPU 1, 1g.10gb", 10),
-                GpuReading {
-                    load_percent: Some(50),
-                    ..used("GPU 1, 1g.10gb", 20)
-                },
-            ]
+            [GpuReading {
+                memory_used_mib: Some(900),
+                pods: vec!["ai/one".into(), "ai/two".into()],
+                ..gpu("GPU 0")
+            }]
         );
+    }
+
+    #[test]
+    fn gives_partitions_only_what_is_their_own() {
+        let mut text = String::new();
+        for (partition, used, load) in [(7, 10, 0.5), (8, 20, 0.0)] {
+            let labels = format!(
+                r#"gpu="1",UUID="GPU-b",GPU_I_PROFILE="1g.10gb",GPU_I_ID="{partition}",namespace="ai",pod="p{partition}""#
+            );
+            text += &format!(
+                "DCGM_FI_DEV_FB_USED{{{labels}}} {used}\n\
+                 DCGM_FI_DEV_FB_FREE{{{labels}}} {}\n\
+                 DCGM_FI_PROF_GR_ENGINE_ACTIVE{{{labels}}} {load}\n\
+                 DCGM_FI_DEV_POWER_USAGE{{{labels}}} 352\n\
+                 DCGM_FI_DEV_GPU_TEMP{{{labels}}} 64\n\
+                 DCGM_FI_DEV_ROW_REMAP_FAILURE{{{labels}}} 1\n\
+                 DCGM_FI_DEV_XID_ERRORS{{{labels}}} 48\n",
+                9728 - used
+            );
+        }
+        let partition = |id: i64, used, load| GpuPartition {
+            name: format!("1g.10gb, ID {id}"),
+            memory_used_mib: Some(used),
+            memory_total_mib: Some(9728),
+            load_percent: Some(load),
+            pods: vec![format!("ai/p{id}")],
+            ..Default::default()
+        };
+        assert_eq!(
+            parse(&text),
+            [GpuReading {
+                temperature_celsius: Some(64),
+                power_watts: Some(352),
+                repair_failed: true,
+                last_error_code: Some(48),
+                partitions: vec![partition(7, 10, 50), partition(8, 20, 0)],
+                ..gpu("GPU 1")
+            }]
+        );
+    }
+
+    #[test]
+    fn refuses_more_gpus_than_a_node_can_have() {
+        let lines = |label: &str| -> String {
+            let line = |i| format!("DCGM_FI_DEV_FB_USED{{gpu=\"0\",{label}=\"{i}\"}} 5\n");
+            (0..50_000).map(line).collect()
+        };
+        assert_eq!(parse_gpu_metrics(&lines("UUID")), None);
+        assert_eq!(parse_gpu_metrics(&lines("GPU_I_ID")), None);
+        let pods = parse(&lines("namespace=\"ai\",pod"));
+        assert_eq!(pods[0].pods.len(), MAX_PODS);
+    }
+
+    #[test]
+    fn prefers_the_exporter_of_a_daemon_set() {
+        let pod = |owners: serde_json::Value| -> Pod {
+            serde_json::from_value(serde_json::json!({
+                "metadata": { "name": "p", "namespace": "n", "ownerReferences": owners },
+                "spec": { "nodeName": "gpu-1", "containers": [{ "name": "c", "image": "dcgm-exporter" }] }
+            }))
+            .unwrap()
+        };
+        let owner = serde_json::json!([{ "apiVersion": "apps/v1", "kind": "DaemonSet", "name": "d", "uid": "u" }]);
+        let real = exporter(pod(owner)).unwrap();
+        let copied = GpuExporter {
+            ready: true,
+            ..exporter(pod(serde_json::json!([]))).unwrap()
+        };
+        for list in [[real.clone(), copied.clone()], [copied, real.clone()]] {
+            assert_eq!(one_per_node(list), std::slice::from_ref(&real));
+        }
     }
 
     #[test]

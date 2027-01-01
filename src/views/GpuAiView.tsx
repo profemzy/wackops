@@ -12,6 +12,7 @@ import type {
   Generation,
   GpuNode,
   GpuOverview,
+  GpuPartition,
   GpuPod,
   GpuReading,
   GpuSharing,
@@ -219,27 +220,38 @@ function HolderTile({
 }
 
 /** Memory in use needs no second unit, such as "23.2 of 24 GiB". */
-function describeMemory(gpu: GpuReading): string {
+function describeMemory(gpu: GpuReading | GpuPartition): string {
   if (gpu.memoryUsedMib === null) return '--';
   const used = formatMemory(gpu.memoryUsedMib);
   return gpu.memoryTotalMib === null ? used : `${used.replace(' GiB', '')} of ${formatMemory(gpu.memoryTotalMib)}`;
 }
 
-function LiveGpu({ gpu }: { gpu: GpuReading }) {
-  const share =
-    gpu.memoryUsedMib !== null && gpu.memoryTotalMib ? Math.min(100, (gpu.memoryUsedMib / gpu.memoryTotalMib) * 100) : null;
+function describePods(pods: string[]): string | null {
+  if (pods.length === 0) return null;
+  return pods.length <= 3 ? pods.join(', ') : `${pods.slice(0, 3).join(', ')} and ${pods.length - 3} more`;
+}
+
+/** The numbers of a GPU, or the ones that a partition of it has for itself. */
+function LiveNumbers({ of }: { of: GpuReading | GpuPartition }) {
   const value = (number: number | null, unit: string) => (number === null ? '--' : `${number}${unit}`);
-  const numbers = [
-    { label: 'Memory', text: describeMemory(gpu) },
-    { label: 'Load', text: value(gpu.loadPercent, '%') },
-    { label: 'Temperature', text: value(gpu.temperatureCelsius, ' °C') },
-    { label: 'Power', text: value(gpu.powerWatts, ' W') },
-  ];
+  const used = of.memoryUsedMib;
+  const share = used !== null && of.memoryTotalMib ? Math.min(100, (used / of.memoryTotalMib) * 100) : null;
+  const numbers: [string, string][] = [];
+  // A GPU in partitions often reports memory and load only for them
+  const isSplit = 'partitions' in of && of.partitions.length > 0;
+  if (!isSplit || used !== null) numbers.push(['Memory', describeMemory(of)]);
+  if (!isSplit || of.loadPercent !== null) numbers.push(['Load', value(of.loadPercent, '%')]);
+  if ('partitions' in of) {
+    numbers.push(['Temperature', value(of.temperatureCelsius, ' °C')], ['Power', value(of.powerWatts, ' W')]);
+  }
+  const pods = describePods(of.pods);
   return (
-    <li className="gpu-live" title={gpu.pods.length > 0 ? `Used by ${gpu.pods.join(', ')}` : undefined}>
-      <span className="gpu-live-name">{gpu.name}</span>
+    <>
+      <p className="gpu-live-name">
+        <strong>{of.name}</strong> {pods}
+      </p>
       <dl>
-        {numbers.map(({ label, text }) => (
+        {numbers.map(([label, text]) => (
           <div key={label}>
             <dt>{label}</dt>
             <dd className="tabular">{text}</dd>
@@ -251,6 +263,23 @@ function LiveGpu({ gpu }: { gpu: GpuReading }) {
           </div>
         ))}
       </dl>
+    </>
+  );
+}
+
+function LiveGpu({ gpu }: { gpu: GpuReading }) {
+  return (
+    <li className="gpu-live">
+      <LiveNumbers of={gpu} />
+      {gpu.partitions.length > 0 && (
+        <ul className="gpu-live-list gpu-live-partitions" aria-label={`Partitions of ${gpu.name}`}>
+          {gpu.partitions.map((partition) => (
+            <li key={partition.id} className="gpu-live">
+              <LiveNumbers of={partition} />
+            </li>
+          ))}
+        </ul>
+      )}
       {gpu.repairFailed && (
         <p className="gpu-node-note danger">
           <TriangleAlert size={13} aria-hidden="true" />
@@ -277,28 +306,40 @@ function LiveGpus({ node, live }: { node: string; live: GpuLiveState }) {
     );
   }
   return (
-    <ul className="gpu-live-list" aria-label={`Live GPU data of ${node}`}>
-      {readings.gpus.map((gpu) => (
-        <LiveGpu key={gpu.id} gpu={gpu} />
-      ))}
-    </ul>
+    <>
+      <ul className="gpu-live-list" aria-label={`Live GPU data of ${node}`}>
+        {readings.gpus.map((gpu) => (
+          <LiveGpu key={gpu.id} gpu={gpu} />
+        ))}
+      </ul>
+      <p className="gpu-node-note">Live data from the Pod {readings.exporter}.</p>
+    </>
   );
 }
 
+function describeLive(live: GpuLiveState): string {
+  switch (live.status) {
+    case 'loading':
+      return 'Reading live GPU data...';
+    case 'off':
+      return 'Kubernetes knows which Pod holds a GPU, but not its load, memory in use or temperature. The NVIDIA DCGM exporter does, if the cluster runs it.';
+    case 'on':
+      return 'Memory, load, temperature and power come from the NVIDIA DCGM exporter on each node, every 15 seconds.';
+    case 'failed':
+      return `No live data. ${live.error}`;
+  }
+}
+
 function LiveSwitch({ live, onTurn }: { live: GpuLiveState; onTurn: (on: boolean) => void }) {
-  if (live.status === 'loading') return null;
-  const text =
-    live.status === 'off'
-      ? 'Kubernetes knows which Pod holds a GPU, but not its load, memory in use or temperature. The NVIDIA DCGM exporter does, if the cluster runs it.'
-      : live.status === 'failed'
-        ? `No live data. ${live.error}`
-        : 'Memory, load, temperature and power come from the NVIDIA DCGM exporter on each node, every 15 seconds.';
+  const { enabled } = live;
   return (
     <>
-      <p>{text}</p>
-      <button type="button" className="btn" onClick={() => onTurn(live.status === 'off')}>
-        {live.status === 'off' ? 'Show live GPU data' : 'Turn off live data'}
-      </button>
+      <p role="status">{describeLive(live)}</p>
+      {enabled !== null && (
+        <button type="button" className="btn" onClick={() => onTurn(!enabled)}>
+          {enabled ? 'Turn off live data' : 'Show live GPU data'}
+        </button>
+      )}
     </>
   );
 }

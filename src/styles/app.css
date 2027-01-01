@@ -1856,8 +1856,24 @@ textarea {
   font-size: 0.77rem;
 }
 
+.gpu-live p {
+  margin: 0;
+}
+
 .gpu-live-name {
+  color: var(--wackops-ink-muted);
+  overflow-wrap: anywhere;
+}
+
+.gpu-live-name strong {
+  margin-right: 6px;
   font-weight: 600;
+  color: var(--wackops-ink-primary);
+}
+
+.gpu-live-partitions {
+  padding-left: 12px;
+  border-left: 2px solid var(--wackops-border-subtle);
 }
 
 .gpu-live dl {
