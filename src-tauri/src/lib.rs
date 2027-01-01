@@ -484,7 +484,7 @@ async fn save_ai_profile(
     state: State<'_, AppState>,
     profile: AiProviderProfileInput,
 ) -> Result<AiProviderProfile, ErrorDetail> {
-    state.engine.save_ai_profile(profile)
+    state.engine.save_ai_profile(profile).await
 }
 
 #[tauri::command]

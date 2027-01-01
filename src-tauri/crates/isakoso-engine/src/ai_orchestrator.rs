@@ -30,6 +30,7 @@ const COALESCE_BYTES: usize = 256;
 
 pub(crate) struct StagedManifestRecord {
     pub bundle: StagedPromptBundle,
+    pub base_url: String,
     pub created_at: Instant,
 }
 
@@ -58,7 +59,7 @@ impl IsakosoEngine {
         self.storage.list_ai_profiles().unwrap_or_default()
     }
 
-    pub fn save_ai_profile(
+    pub async fn save_ai_profile(
         &self,
         input: AiProviderProfileInput,
     ) -> Result<AiProviderProfile, ErrorDetail> {
@@ -91,10 +92,20 @@ impl IsakosoEngine {
             .map_err(|e| e.to_error_detail())?;
 
         let now = Utc::now();
-        let existing = input
-            .id
-            .as_deref()
-            .and_then(|id| self.storage.get_ai_profile(id).ok().flatten());
+        let mut existing = match input.id.as_deref() {
+            Some(id) => self
+                .storage
+                .get_ai_profile(id)
+                .map_err(|e| ErrorDetail::new("STORAGE_ERROR", e.to_string(), None, false, None))?,
+            None => None,
+        };
+        // A key belongs to the server it was entered for. Remove it before the address changes,
+        // even if none is recorded: storing one may have worked and recording it failed.
+        if let Some(old) = &existing
+            && url::Url::parse(&old.base_url).map(|u| u.origin()) != Ok(normalized_url.origin())
+        {
+            existing = Some(self.clear_ai_profile_secret(&old.id).await?);
+        }
         let id = existing
             .as_ref()
             .map(|p| p.id.clone())
@@ -410,10 +421,11 @@ impl IsakosoEngine {
         let profile = self.resolve_active_profile(req.profile_id.as_deref(), &settings)?;
         let normalized_url =
             normalize_base_url(&profile.base_url).map_err(|e| e.to_error_detail())?;
-        let endpoint_host = normalized_url
-            .host_str()
-            .unwrap_or("unknown-host")
-            .to_string();
+        let host = normalized_url.host_str().unwrap_or("unknown-host");
+        let endpoint_host = match normalized_url.port() {
+            Some(port) => format!("{host}:{port}"),
+            None => host.to_string(),
+        };
 
         let (context_name, cluster_name) = self
             .contexts
@@ -888,6 +900,7 @@ impl IsakosoEngine {
             manifest.manifest_id.clone(),
             StagedManifestRecord {
                 bundle,
+                base_url: profile.base_url,
                 created_at: now,
             },
         );
@@ -971,6 +984,15 @@ impl IsakosoEngine {
             .ok_or_else(|| {
                 ErrorDetail::new("NOT_FOUND", "Configured AI profile no longer exists.", Some(404), false, None)
             })?;
+        if profile.base_url != staged.base_url {
+            return Err(ErrorDetail::new(
+                "AI_ENDPOINT_CHANGED",
+                "The AI profile now uses a different address from the one you reviewed, so nothing was sent.",
+                Some(409),
+                true,
+                Some("Prepare the prompt again and check where it goes.".into()),
+            ));
+        }
         let secret = load_secret_async(Arc::clone(&self.ai_secrets), profile.id.clone())
             .await
             .map_err(|e| e.to_error_detail())?;

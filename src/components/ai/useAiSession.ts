@@ -275,11 +275,8 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
   const regenerate = useCallback(async () => {
     const prevReq = lastRequestRef.current;
     if (!prevReq) return;
-    const manifest = await prepare({ ...prevReq, generation: activeGenRef.current }, false);
-    if (manifest) {
-      await sendManifest(manifest);
-    }
-  }, [prepare, sendManifest]);
+    await prepare({ ...prevReq, generation: activeGenRef.current });
+  }, [prepare]);
 
   const clear = useCallback(async () => {
     runSeqRef.current += 1;

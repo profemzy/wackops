@@ -1009,6 +1009,12 @@ textarea {
   font-size: 0.8125rem;
 }
 
+.input:disabled,
+.select:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
 .input::placeholder {
   color: var(--isakoso-ink-muted);
   opacity: 0.85;
