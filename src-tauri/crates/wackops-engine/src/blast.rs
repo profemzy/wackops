@@ -43,7 +43,7 @@ pub(crate) fn change_of(req: &MutationRequest, preview: &ActionPreview) -> Optio
     };
     let has_replicas = matches!(kind, "Deployment" | "StatefulSet" | "ReplicaSet");
     let rolls_out = matches!(kind, "Deployment" | "StatefulSet" | "DaemonSet");
-    match req.mutation_kind {
+    match preview.mutation_kind {
         MutationKind::Delete => Some(Change::Delete),
         MutationKind::Restart if rolls_out => pods(None, Template::Changed),
         MutationKind::Scale if has_replicas => {
@@ -52,8 +52,10 @@ pub(crate) fn change_of(req: &MutationRequest, preview: &ActionPreview) -> Optio
         MutationKind::Restart | MutationKind::Scale | MutationKind::PatchConfigMap => {
             Some(Change::Edit)
         }
-        MutationKind::ApplyYaml if !has_replicas && !rolls_out => Some(Change::Edit),
-        MutationKind::ApplyYaml => {
+        MutationKind::ApplyYaml | MutationKind::PatchYaml if !has_replicas && !rolls_out => {
+            Some(Change::Edit)
+        }
+        MutationKind::ApplyYaml | MutationKind::PatchYaml => {
             let lines = &preview.diff_lines;
             let under = |field: &str| {
                 let field = field.to_string();

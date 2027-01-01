@@ -216,6 +216,18 @@ fn is_already_redacted(val: &str) -> bool {
     t.starts_with("[REDACTED") || t.starts_with("<BINARY_DATA_OMITTED")
 }
 
+static PLACEHOLDER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"\[(?:REDACTED[A-Z_]*|(?:IP|HOST|EMAIL)_[0-9]+)\]|<(?:MASKED|BINARY_DATA_OMITTED)\b",
+    )
+    .unwrap()
+});
+
+/// Whether a text has something that WackOps puts in place of a hidden value.
+pub fn has_placeholder(text: &str) -> bool {
+    PLACEHOLDER_RE.is_match(text)
+}
+
 pub fn is_sensitive_name(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
     // Avoid false positives on harmless Kubernetes names like KEYCLOAK_HOST or TOKEN_TTL

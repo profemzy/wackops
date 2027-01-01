@@ -1154,7 +1154,8 @@ export function ResourceInspector({
                 onPreviewMutation({
                   contextId: resolvedRef.contextId,
                   target: resolvedRef,
-                  mutationKind: 'applyYaml',
+                  // A draft from the AI can be a part of the object
+                  mutationKind: aiAttribution ? 'patchYaml' : 'applyYaml',
                   desiredReplicas: null,
                   yamlContent: editedYaml,
                   configMapData: null,

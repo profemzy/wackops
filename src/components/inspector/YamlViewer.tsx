@@ -294,8 +294,8 @@ export function YamlViewer({
       {editing && draftAttribution && (
         <div className="state-banner warning" role="status" style={{ fontSize: '0.78rem' }}>
           <span>
-            <strong>Untrusted AI draft ({draftAttribution}).</strong> Review every line carefully and verify via
-            server-side dry-run preview before applying.
+            <strong>Untrusted AI draft ({draftAttribution}).</strong> Only the fields in it change. Review every line
+            carefully and verify via server-side dry-run preview before applying.
           </span>
         </div>
       )}

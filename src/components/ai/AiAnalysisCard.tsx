@@ -235,22 +235,13 @@ export function AiAnalysisCard({
             targetRevision: null,
             aiAttribution: attribution,
           };
+        // The AI only guesses whether the object exists. The preview finds out.
         case 'applyYamlPatch':
-          return {
-            contextId: draft.target.contextId,
-            target: draft.target,
-            mutationKind: 'applyYaml',
-            desiredReplicas: null,
-            yamlContent: draft.yamlContent,
-            configMapData: null,
-            targetRevision: null,
-            aiAttribution: attribution,
-          };
         case 'createYaml':
           return {
             contextId: draft.target.contextId,
             target: draft.target,
-            mutationKind: 'createYaml',
+            mutationKind: 'patchYaml',
             desiredReplicas: null,
             yamlContent: draft.yamlContent,
             configMapData: null,
@@ -316,11 +307,7 @@ export function AiAnalysisCard({
               onClick={() => onPreviewDraftMutation(toMutationRequest())}
             >
               <ShieldAlert size={13} aria-hidden="true" />
-              {isGitOps
-                ? 'Preview live hotfix'
-                : draft.kind === 'createYaml'
-                  ? 'Preview Create YAML'
-                  : 'Preview in Mutation Dialog'}
+              {isGitOps ? 'Preview live hotfix' : 'Preview in Mutation Dialog'}
             </button>
           )}
         </div>

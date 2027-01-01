@@ -17,6 +17,7 @@ import { IncidentLensView } from '@/views/IncidentLensView';
 import type {
   ActivityEntry,
   ActionPreview,
+  AiAnalysisStructuredResult,
   AiConnectionTestResult,
   AiProviderProfile,
   AiSettings,
@@ -1296,6 +1297,7 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
     });
     setApiClientForTesting(mock);
     const noop = () => {};
+    const preview = vi.fn();
     const inspector = (target: ResourceRef | null) => (
       <ResourceInspector
         target={target}
@@ -1314,7 +1316,7 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
         onResizeWidth={noop}
         onResizeHeight={noop}
         onClose={noop}
-        onPreviewMutation={noop}
+        onPreviewMutation={preview}
       />
     );
     const openTab = (name: string) => fireEvent.click(screen.getByRole('tab', { name }));
@@ -1326,6 +1328,16 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
     openTab('AI');
     fireEvent.click(screen.getByRole('button', { name: /Open in YAML Editor/i }));
     expect(await screen.findByLabelText('YAML manifest editor')).toHaveValue('name: first-patched');
+
+    // A draft can be a part of the object, unlike the YAML that the user edits
+    const previewYaml = () => fireEvent.click(screen.getByRole('button', { name: 'Preview YAML apply' }));
+    previewYaml();
+    expect(preview.mock.lastCall![0]).toMatchObject({ mutationKind: 'patchYaml', yamlContent: 'name: first-patched' });
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel edit' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Edit YAML' }));
+    fireEvent.change(screen.getByLabelText('YAML manifest editor'), { target: { value: 'name: mine' } });
+    previewYaml();
+    expect(preview.mock.lastCall![0]).toMatchObject({ mutationKind: 'applyYaml', aiAttribution: null });
 
     rerender(inspector(pod('second')));
     openTab('Exec & Ports');
@@ -1512,6 +1524,32 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
     expect(prepareSpy).toHaveBeenCalledTimes(1);
     expect(result.current.state.manifest).toBeNull();
     expect(result.current.state.preparing).toBe(false);
+  });
+
+  it.each(['applyYamlPatch', 'createYaml'] as const)('previews a %s draft as a change of its fields only', (kind) => {
+    const target = { contextId: 'ctx-1', kind: 'Deployment', name: 'api' } as ResourceRef;
+    const preview = vi.fn();
+    const draft = { kind, title: 'Raise the limit', rationale: '', target, yamlContent: 'kind: Deployment' };
+    render(
+      <AiAnalysisCard
+        title="Pod/api-0"
+        streaming={false}
+        streamText=""
+        result={{ rawMarkdown: 'Done', drafts: [draft], citations: [] } as unknown as AiAnalysisStructuredResult}
+        errorState={null}
+        errorDetail={null}
+        usage={null}
+        durationMs={1}
+        answerEnd="finished"
+        isStaleGeneration={false}
+        onStop={() => {}}
+        onRegenerate={() => {}}
+        onClear={() => {}}
+        onPreviewDraftMutation={preview}
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Preview in Mutation Dialog' }));
+    expect(preview).toHaveBeenCalledWith(expect.objectContaining({ mutationKind: 'patchYaml', target }));
   });
 
   it('MutationPreviewDialog shows Source: AI Draft badge and security warnings', () => {

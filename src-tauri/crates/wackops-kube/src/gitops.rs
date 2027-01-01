@@ -27,9 +27,11 @@ const RUNTIME_ANNOTATIONS: [&str; 3] = [
 ];
 
 /// The patch that makes the change of `req` in Git. `live` is the object that the preview read,
-/// `title` says what the change does, and `now` is the time of a restart.
+/// `after` is what a partial YAML makes of it, `title` says what the change does, and `now` is the
+/// time of a restart.
 pub fn build_git_patch(
     live: &Value,
+    after: Option<&Value>,
     object: &ResourceSummary,
     req: &MutationRequest,
     title: &str,
@@ -47,7 +49,7 @@ pub fn build_git_patch(
             target.kind
         )));
     }
-    let desired = desired_object(live, req, now)?;
+    let desired = desired_object(live, after, req, now)?;
     let version = |object: &Value| {
         object["metadata"]["resourceVersion"]
             .as_str()
@@ -162,7 +164,8 @@ fn escape_regex(name: &str) -> String {
     text
 }
 
-fn without_runtime_fields(object: &Value) -> Value {
+/// The object without what only Kubernetes sets.
+pub fn without_server_fields(object: &Value) -> Value {
     let mut object = object.clone();
     if let Some(root) = object.as_object_mut() {
         root.remove("status");
@@ -171,22 +174,33 @@ fn without_runtime_fields(object: &Value) -> Value {
         for field in RUNTIME_FIELDS {
             metadata.remove(field);
         }
-        if let Some(annotations) = metadata
+    }
+    object
+}
+
+fn without_runtime_fields(object: &Value) -> Value {
+    let mut object = without_server_fields(object);
+    if let Some(metadata) = object["metadata"].as_object_mut()
+        && let Some(annotations) = metadata
             .get_mut("annotations")
             .and_then(Value::as_object_mut)
-        {
-            for key in RUNTIME_ANNOTATIONS {
-                annotations.remove(key);
-            }
-            if annotations.is_empty() {
-                metadata.remove("annotations");
-            }
+    {
+        for key in RUNTIME_ANNOTATIONS {
+            annotations.remove(key);
+        }
+        if annotations.is_empty() {
+            metadata.remove("annotations");
         }
     }
     object
 }
 
-fn desired_object(live: &Value, req: &MutationRequest, now: &str) -> Result<Value, KubeError> {
+fn desired_object(
+    live: &Value,
+    after: Option<&Value>,
+    req: &MutationRequest,
+    now: &str,
+) -> Result<Value, KubeError> {
     let mut desired = live.clone();
     let change = match req.mutation_kind {
         MutationKind::Scale => {
@@ -204,6 +218,11 @@ fn desired_object(live: &Value, req: &MutationRequest, now: &str) -> Result<Valu
         MutationKind::PatchConfigMap => {
             desired["data"] = json!(req.config_map_data.clone().unwrap_or_default());
             return Ok(desired);
+        }
+        MutationKind::PatchYaml => {
+            return after.map(without_server_fields).ok_or_else(|| {
+                KubeError::InvalidInput("It is not known what this change does.".into())
+            });
         }
         MutationKind::ApplyYaml => {
             let yaml = req.yaml_content.as_deref().unwrap_or_default();
@@ -453,8 +472,15 @@ mod tests {
         let t = &req.target;
         let summary =
             project_dynamic_object(&t.context_id, &t.api_version, &t.kind, &t.plural, &object);
-        build_git_patch(live, &summary, req, "Change it", "2027-01-01T00:00:00Z")
-            .map_err(|e| e.to_string())
+        build_git_patch(
+            live,
+            None,
+            &summary,
+            req,
+            "Change it",
+            "2027-01-01T00:00:00Z",
+        )
+        .map_err(|e| e.to_string())
     }
 
     fn edited(edit: impl FnOnce(&mut Value)) -> MutationRequest {
