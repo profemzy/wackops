@@ -262,7 +262,10 @@ impl WackOpsEngine {
         Ok(details)
     }
 
-    async fn read_summary(&self, target: &ResourceRef) -> Result<ResourceSummary, KubeError> {
+    pub(crate) async fn read_summary(
+        &self,
+        target: &ResourceRef,
+    ) -> Result<ResourceSummary, KubeError> {
         if let Some(demo) = self.demo_clusters.read().await.get(&target.context_id) {
             if demo.simulated_offline {
                 return Err(KubeError::Offline("simulated".into()));
@@ -390,6 +393,7 @@ mod tests {
         /// In the namespace `ai`.
         deployments: Option<Vec<Value>>,
         replica_sets: Option<Vec<Value>>,
+        stateful_sets: Option<Vec<Value>>,
         scalers: Option<Vec<Value>>,
         queues: Option<Vec<Value>>,
         queued: Option<Vec<Value>>,
@@ -466,6 +470,13 @@ mod tests {
                     "replicasets",
                     "ReplicaSet",
                     &self.replica_sets,
+                ),
+                (
+                    "apps",
+                    "v1",
+                    "statefulsets",
+                    "StatefulSet",
+                    &self.stateful_sets,
                 ),
             ];
             let mut api_groups: Vec<Value> = Vec::new();
@@ -846,6 +857,9 @@ mod tests {
         of_set["metadata"]["ownerReferences"] = json!([{
             "apiVersion": "apps/v1", "kind": "StatefulSet", "controller": true, "name": "rank", "uid": "set-rank"
         }]);
+        let mut ending =
+            of_deployment(pod("ai", "ending-v5-x", "gpu-1", gpus("1")), "ending", "v5");
+        ending["metadata"]["deletionTimestamp"] = json!("2026-12-31T10:00:00Z");
         let of_kind = |kind: &str, mut scaler: Value| {
             scaler["spec"]["scaleTargetRef"]["kind"] = json!(kind);
             scaler
@@ -864,7 +878,11 @@ mod tests {
                 deployment("web", 0, web.clone()),
                 deployment("unscaled", 0, gpu.clone()),
                 deployment("embed", 1, gpu.clone()),
+                deployment("ending", 0, gpu.clone()),
+                // Wanted, but without a Pod yet
+                deployment("starting", 1, gpu.clone()),
             ]),
+            stateful_sets: Some(vec![deployment("ranker", 0, gpu.clone())]),
             scalers: Some(vec![
                 scaler("for-chat", "chat-predictor", "False"),
                 scaler("for-whisper", "whisper", "False"),
@@ -873,6 +891,9 @@ mod tests {
                 scaler("for-embed", "embed", "True"),
                 scaler("for-busy", "busy-predictor", "True"),
                 of_kind("StatefulSet", scaler("for-set", "rank", "True")),
+                of_kind("StatefulSet", scaler("for-ranker", "ranker", "False")),
+                scaler("for-ending", "ending", "False"),
+                scaler("for-starting", "starting", "True"),
                 of_kind("InferenceService", scaler("for-direct", "direct", "True")),
             ]),
             denied,
@@ -886,6 +907,7 @@ mod tests {
                 of_deployment(pod("ai", "rank-v3-x", "gpu-1", gpus("1")), "rank", "v3"),
                 of_deployment(predictor("busy", "gpu-1"), "busy-predictor", "v4"),
                 of_set.clone(),
+                ending.clone(),
             ])
         };
         let connected = cluster(vec![]).connect().await;
@@ -895,7 +917,8 @@ mod tests {
         let shown: Vec<_> = shown
             .iter()
             .map(|w| {
-                let scaler = w.scaler.as_ref().map(|s| (s.name.as_str(), s.facts.state));
+                let scaler = w.scaler.as_ref();
+                let scaler = scaler.map(|s| (s.target.name.as_str(), s.facts.state));
                 (w.target.name.as_str(), scaler)
             })
             .collect();
@@ -909,10 +932,12 @@ mod tests {
                 ("direct", active("for-direct")),
                 ("embed-v1-x", active("for-embed")),
                 ("embed-v2-x", None),
+                ("ending-v5-x", idle("for-ending")),
                 ("llama", idle("for-llama")),
                 ("other", None),
                 ("rank-0", active("for-set")),
                 ("rank-v3-x", None),
+                ("ranker", idle("for-ranker")),
                 ("whisper", idle("for-whisper")),
             ]
         );
@@ -925,15 +950,18 @@ mod tests {
         assert_eq!((facts.min, facts.max), (0, 4));
         assert!(overview.unread.is_empty() && overview.services_complete);
 
+        let mut embed = whisper.target.clone();
+        (embed.name, embed.uid) = ("embed".into(), "deploy-embed".into());
         let change = SimulatedChange::ScaleToZero;
         let radius = connected
             .engine
-            .simulate_change(&whisper.target, change)
+            .simulate_change(&embed, change)
             .await
             .unwrap();
         let affected = radius.affected.iter();
         let affected: Vec<_> = affected.map(|a| a.resource.name.as_str()).collect();
-        assert_eq!(affected, ["for-whisper"]);
+        assert!(affected.contains(&"for-embed"), "{affected:?}");
+        assert!(!affected.contains(&"for-whisper"), "{affected:?}");
 
         // Without KEDA, no Deployments are read
         let deployments = "/apis/apps/v1/deployments".to_string();
@@ -948,6 +976,7 @@ mod tests {
         for (path, kind) in [
             ("/apis/keda.sh/v1alpha1/scaledobjects", "ScaledObject"),
             ("/apis/apps/v1/deployments", "Deployment"),
+            ("/apis/apps/v1/statefulsets", "StatefulSet"),
         ] {
             let connected = cluster(vec![path]).connect().await;
             let overview = connected.overview(&NamespaceScope::AllNamespaces).await;
@@ -2127,6 +2156,13 @@ mod tests {
             }
         }
         assert_eq!(found.len(), 4, "{found:?}");
+
+        let context = &demo.resources[0].resource_ref.context_id;
+        let all = NamespaceScope::AllNamespaces;
+        let overview = engine.get_gpu_overview(context, Generation(1), &all).await;
+        let overview = overview.data.unwrap();
+        let scaler = &workload(&overview, "transcribe").scaler;
+        assert_eq!(scaler.as_ref().unwrap().facts.state, ScalerState::Idle);
     }
 
     impl Connected {
@@ -2386,18 +2422,19 @@ mod tests {
             }
             .connect()
             .await;
-            let request = MutationRequest {
+            let target = ResourceRef {
                 context_id: context.clone(),
-                target: ResourceRef {
-                    context_id: context,
-                    api_version: "apps/v1".into(),
-                    kind: "Deployment".into(),
-                    plural: "deployments".into(),
-                    namespace: Some("ai".into()),
-                    name: "chat".into(),
-                    uid: "chat".into(),
-                    resource_version: None,
-                },
+                api_version: "apps/v1".into(),
+                kind: "Deployment".into(),
+                plural: "deployments".into(),
+                namespace: Some("ai".into()),
+                name: "chat".into(),
+                uid: "chat".into(),
+                resource_version: None,
+            };
+            let request = MutationRequest {
+                context_id: context,
+                target: target.clone(),
                 mutation_kind: kind,
                 desired_replicas: Some(2),
                 yaml_content: yaml.map(|y| y.to_string()),
@@ -2408,7 +2445,12 @@ mod tests {
             };
             let preview = engine.preview_action(request).await.unwrap();
             let radius = engine.get_blast_radius(&preview.preview_id).await.unwrap();
-            radius.unwrap().warnings.join(" ")
+            let warnings = radius.unwrap().warnings;
+            if kind == MutationKind::Restart {
+                let simulated = engine.simulate_change(&target, SimulatedChange::Restart);
+                assert_eq!(simulated.await.unwrap().warnings, warnings);
+            }
+            warnings.join(" ")
         };
         let waits = warnings(MutationKind::Restart, None, vec![]).await;
         assert!(waits.starts_with("The update will wait"), "{waits}");

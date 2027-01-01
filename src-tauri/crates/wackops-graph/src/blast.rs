@@ -6,7 +6,7 @@ use crate::gpu_room::GpuNeed;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use wackops_domain::{
     AffectedObject, BlastRadius, GpuCounts, GpuFacts, HealthStatus, OwnerRefSummary, ResourceRef,
-    ResourceSummary, Rollout, ScalerState, UseKind,
+    ResourceSummary, Rollout, ScaleDirection, ScalerState, UseKind,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,24 +98,22 @@ pub fn gpu_need(target: &ResourceRef, change: Change, all: &[Object]) -> Option<
         .copied()
         .filter(|o| is_running(o))
         .collect();
-    let (stopped, replaced, extra, replicas) = match change {
+    let (mut replaced, started, added, replicas) = match change {
         // A node takes its GPUs with it
         Change::Delete if radius.pods_come_back() && !radius.is_core("Node") => {
-            (Vec::new(), pods.stopped, 0, None)
+            let count = pods.stopped.len();
+            (pods.stopped.clone(), count, 0, None)
         }
         Change::Pods { scale_to, template } => {
-            let wanted = scale_to.map_or(running.len(), |n| n.max(0) as usize);
+            let replicas = scale_to.or(radius.root?.replicas_desired);
+            let wanted = replicas.map_or(running.len(), |n| n.max(0) as usize);
+            let added = wanted.saturating_sub(running.len());
             let replaced = match template {
                 Template::Changed => pods.replaced,
                 _ => Vec::new(),
             };
-            let replicas = scale_to.or(radius.root?.replicas_desired).or(Some(1));
-            (
-                pods.stopped,
-                replaced,
-                wanted.saturating_sub(running.len()),
-                replicas,
-            )
+            let started = if replaced.is_empty() { added } else { wanted };
+            (replaced, started, added, replicas.or(Some(1)))
         }
         _ => return None,
     };
@@ -129,15 +127,24 @@ pub fn gpu_need(target: &ResourceRef, change: Change, all: &[Object]) -> Option<
         .iter()
         .min_by_key(|p| p.age_seconds.unwrap_or(i64::MAX))?;
     let per_pod = active_pod(newest)?.requests.clone();
-    if per_pod.values().all(|n| *n == 0) || replaced.len() + extra == 0 {
+    if per_pod.values().all(|n| *n == 0) || started == 0 {
         return None;
     }
+    let stopped = match change {
+        Change::Delete => &[][..],
+        _ => &pods.stopped,
+    };
+    replaced.sort_by_key(|p| (is_ready(p), p.node_name.is_some()));
+    let surplus = replaced.len().saturating_sub(started);
     let uids = |pods: &[&Object]| pods.iter().map(|p| uid_of(p).to_string()).collect();
     Some(GpuNeed {
         per_pod,
-        stopped: uids(&stopped),
+        stopped: uids(stopped),
         replaced: uids(&replaced),
-        extra,
+        surplus: uids(&replaced[..surplus]),
+        started,
+        added,
+        uncertain: pods.uncertain,
         new_first: replicas
             .zip(radius.root)
             .is_some_and(|(n, root)| i64::from(n) <= root.relations.new_first_up_to),
@@ -601,11 +608,26 @@ impl<'a> Radius<'a> {
         for scaler in self.all.iter().filter(|r| scales(r, self.target)) {
             // KEDA also starts Pods from 0, and a paused one leaves the number as it is
             let effect = match (&scaler.gpu, self.change) {
-                (Some(GpuFacts::Scaler(facts)), Change::Pods { .. }) => {
-                    let is_off = facts.state == ScalerState::Paused && facts.paused_at.is_none();
-                    match is_off {
-                        true => "Is paused, so it does not change the number of Pods now.",
-                        false => "Sets the number of Pods itself, so it can undo this change.",
+                (
+                    Some(GpuFacts::Scaler(facts)),
+                    Change::Pods {
+                        scale_to: Some(wanted),
+                        ..
+                    },
+                ) => {
+                    let now = self.root.and_then(|root| root.replicas_desired);
+                    let removes = now.is_some_and(|now| wanted < now);
+                    match (facts.state, facts.paused_direction) {
+                        (ScalerState::Paused, _) if facts.paused_at.is_none() => {
+                            "Is paused, so it does not change the number of Pods now."
+                        }
+                        (_, Some(ScaleDirection::Out)) if removes => {
+                            "Is paused for scaling out, so it adds no Pods now."
+                        }
+                        (_, Some(ScaleDirection::In)) if !removes => {
+                            "Is paused for scaling in, so it removes no Pods now."
+                        }
+                        _ => "Sets the number of Pods itself, so it can undo this change.",
                     }
                 }
                 _ => effect,
@@ -710,7 +732,7 @@ fn leads_to(route: &Object, service: &Object) -> bool {
     backends.any(|b| *b == full_name || (same_namespace && *b == service.name))
 }
 
-fn plural(count: usize, what: &str) -> String {
+pub(crate) fn plural(count: usize, what: &str) -> String {
     format!("{count} {what}{}", if count == 1 { "" } else { "s" })
 }
 
@@ -875,10 +897,32 @@ mod tests {
         assert!(effect_on(&effects, "HorizontalPodAutoscaler/api").contains("Stops scaling"));
 
         // KEDA starts Pods again, unless it is paused
-        for (state, paused_at, expected) in [
-            (ScalerState::Idle, None, "can undo this"),
-            (ScalerState::Paused, Some(2), "can undo this"),
-            (ScalerState::Paused, None, "Is paused"),
+        find(&mut all, "Deployment").replicas_desired = Some(2);
+        use ScaleDirection::*;
+        for (state, paused_at, paused_direction, expected, expected_for_more) in [
+            (ScalerState::Idle, None, None, "can undo", "can undo"),
+            (ScalerState::Paused, Some(2), None, "can undo", "can undo"),
+            (
+                ScalerState::Paused,
+                None,
+                None,
+                "Is paused, so",
+                "Is paused, so",
+            ),
+            (
+                ScalerState::Idle,
+                None,
+                Some(In),
+                "can undo",
+                "removes no Pods",
+            ),
+            (
+                ScalerState::Idle,
+                None,
+                Some(Out),
+                "adds no Pods",
+                "can undo",
+            ),
         ] {
             let scaler = find(&mut all, "HorizontalPodAutoscaler");
             scaler.gpu = Some(GpuFacts::Scaler(ScalerFacts {
@@ -886,12 +930,16 @@ mod tests {
                 max: 4,
                 state,
                 paused_at,
+                paused_direction,
                 problem: None,
                 triggers: Vec::new(),
             }));
             let (_, effects) = run(&all, "Deployment", "api", scale(0));
             let effect = effect_on(&effects, "HorizontalPodAutoscaler/api");
             assert!(effect.contains(expected), "{effect}");
+            let (_, effects) = run(&all, "Deployment", "api", scale(3));
+            let effect = effect_on(&effects, "HorizontalPodAutoscaler/api");
+            assert!(effect.contains(expected_for_more), "{effect}");
             let (_, effects) = run(&all, "Deployment", "api", Change::Delete);
             let effect = effect_on(&effects, "HorizontalPodAutoscaler/api");
             assert!(effect.contains("nothing left to scale"), "{effect}");
@@ -1083,7 +1131,7 @@ mod tests {
             assert_says(
                 &found,
                 &[
-                    "The update will wait, and the old Pods keep running. Of the new Pods, no node that accepts Pods has 1 x nvidia.com/gpu free, even after the old Pod stops.",
+                    "The update will wait, and the old Pods keep running. No node that accepts Pods has 1 x nvidia.com/gpu free, even after the old Pod stops.",
                     "does not make enough room",
                 ],
             );
@@ -1185,8 +1233,7 @@ mod tests {
         assert_eq!(restart(&with(other_gpu), &mixed), "");
         // One of its own Pods is not a rival
         let own = shop(vec![pod("a"), waiting("b", 1)]);
-        let found = restart(&own, &full);
-        assert_says(&found, &["only 1 of 2"]);
+        assert_says(&restart(&own, &full), &["only 1 of 2"]);
         let own = shop(vec![pod("a"), pod("b"), waiting("c", 1)]);
         let down = Change::Pods {
             scale_to: Some(2),
@@ -1200,6 +1247,56 @@ mod tests {
         let delete = |kind, name| warning(&all, kind, name, Change::Delete, &full);
         assert_says(&delete("Pod", "a"), &[rival]);
         assert_eq!(delete("Deployment", "api") + &delete("Node", "n1"), "");
+    }
+
+    #[test]
+    fn an_unfinished_update_has_more_pods_than_wanted() {
+        let one = |mut all: Vec<Object>| {
+            find(&mut all, "Deployment").replicas_desired = Some(1);
+            all
+        };
+        let hangs = vec![pod("old"), not_ready(waiting("new", 1))];
+        let advice = [
+            "The update will wait until a GPU is free",
+            "set maxSurge to 0",
+        ];
+        let found = restart(&one(new_first(hangs.clone())), &[open("n1", 1)]);
+        assert_says(&found, &advice);
+        assert_eq!(restart(&one(shop(hangs.clone())), &[open("n1", 1)]), "");
+        let closed = restart(&one(new_first(hangs)), &[closed("n1", 1)]);
+        assert_says(&closed, &["keep running. No node", "enough room"]);
+
+        // A new Pod that does not get ready stops first, and its GPU is free for the next one
+        let broken = vec![pod("old"), not_ready(pod("new"))];
+        assert_eq!(restart(&one(new_first(broken)), &[open("n1", 2)]), "");
+    }
+
+    #[test]
+    fn an_update_that_also_scales_up_first_adds_old_pods() {
+        let change = Change::Pods {
+            scale_to: Some(2),
+            template: Template::Changed,
+        };
+        let all = new_first(vec![pod("a")]);
+        let found = |gpus| warning(&all, "Deployment", "api", change, &[open("n1", gpus)]);
+        assert_says(
+            &found(2),
+            &[
+                "The update will wait until a GPU is free: it first adds 1 Pod with the old template",
+                "then has 1 x nvidia.com/gpu free. The old Pods keep running.",
+            ],
+        );
+        assert_eq!(found(3), "");
+        let only_scaled = warning(&all, "Deployment", "api", scale(2), &[open("n1", 2)]);
+        assert_eq!(only_scaled, "");
+    }
+
+    #[test]
+    fn does_not_promise_how_many_pods_a_partial_update_replaces() {
+        let mut all = shop(two_pods()[..2].to_vec());
+        find(&mut all, "Deployment").relations.rollout = Rollout::Partial;
+        let found = restart(&all, &[open("n1", 1)]);
+        assert_says(&found, &["New Pods may have to wait: only 1 of 2 find"]);
     }
 
     #[test]

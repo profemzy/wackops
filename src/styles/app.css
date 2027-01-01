@@ -2034,6 +2034,20 @@ textarea {
   white-space: normal;
 }
 
+.gpu-cell-link {
+  max-width: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.gpu-cell-link:hover {
+  text-decoration: underline;
+}
+
 .gpu-cell-sub.danger {
   color: var(--wackops-danger-text);
 }

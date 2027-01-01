@@ -40,15 +40,24 @@ pub enum GpuFacts {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ScalerState {
-    /// At least one trigger asks for Pods.
     Active,
     Idle,
     /// Someone stopped it on purpose.
     Paused,
-    /// Its triggers cannot be read, so it keeps a fixed number of Pods.
+    /// At least one trigger cannot be read, so it uses what is set for that case.
     Fallback,
     NotReady,
     Unknown,
+}
+
+/// The direction in which a scaler does nothing, while it still works in the other one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ScaleDirection {
+    /// It removes no Pods.
+    In,
+    /// It adds no Pods.
+    Out,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,7 +68,8 @@ pub struct ScalerFacts {
     pub state: ScalerState,
     /// The number of Pods that it keeps while it is paused, if someone set one.
     pub paused_at: Option<i64>,
-    /// Why it is not ready, as KEDA reports it.
+    pub paused_direction: Option<ScaleDirection>,
+    /// Why it is not ready or only partly works, as KEDA reports it.
     pub problem: Option<String>,
     /// Types of its triggers, such as `prometheus`.
     pub triggers: Vec<String>,
@@ -122,7 +132,7 @@ pub struct QueuedWorkload {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkloadScaler {
-    pub name: String,
+    pub target: ResourceRef,
     #[serde(flatten)]
     pub facts: ScalerFacts,
 }

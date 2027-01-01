@@ -634,18 +634,24 @@ export interface WorkloadPods {
   start: StartStep[];
 }
 
-/** An AI service, or a Pod without one that uses GPUs or runs an AI server. */
 export interface WorkloadScaler {
-  name: string;
+  target: ResourceRef;
   min: number;
   max: number;
   state: 'active' | 'idle' | 'paused' | 'fallback' | 'notReady' | 'unknown';
   /** The number of Pods that it keeps while it is paused, if someone set one. */
   pausedAt: number | null;
+  /** It removes ("in") or adds ("out") no Pods, and still works in the other direction. */
+  pausedDirection: 'in' | 'out' | null;
+  /** Why it is not ready or only partly works. */
   problem: string | null;
   triggers: string[];
 }
 
+/**
+ * An AI service, or a Pod without one that uses GPUs or runs an AI server. Also a Deployment or
+ * StatefulSet with such Pods that KEDA scaled to 0.
+ */
 export interface GpuWorkload {
   target: ResourceRef;
   health: HealthStatus;

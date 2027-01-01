@@ -28,23 +28,35 @@ export function describeQueue({ waiting, admitted, cohort }: GpuQueue): string {
 }
 
 const SCALER_STATE: Record<WorkloadScaler['state'], { label: string; detail: string }> = {
-  active: { label: 'active', detail: 'A trigger asks for Pods now.' },
-  idle: { label: 'idle', detail: 'No trigger asks for Pods now.' },
-  paused: { label: 'paused', detail: 'It is paused, so it does not change the number of Pods.' },
-  fallback: { label: 'fallback', detail: 'It cannot read its triggers, so it keeps a fixed number of Pods.' },
-  notReady: { label: 'not ready', detail: 'It is not ready, so it may not scale.' },
-  unknown: { label: 'state unknown', detail: 'KEDA does not report yet what it does.' },
+  active: { label: 'Active', detail: 'KEDA reports it as active.' },
+  idle: { label: 'Idle', detail: 'No trigger asks for Pods now.' },
+  paused: { label: 'Paused', detail: 'It is paused, so it does not change the number of Pods.' },
+  fallback: { label: 'Fallback', detail: 'At least one trigger cannot be read, so KEDA uses its fallback.' },
+  notReady: { label: 'Not ready', detail: 'It is not ready, so it may not scale.' },
+  unknown: { label: 'Unknown', detail: 'KEDA does not report yet what it does.' },
+};
+
+const PAUSED_DIRECTION = {
+  in: 'Scaling in is paused, so it removes no Pods.',
+  out: 'Scaling out is paused, so it adds no Pods.',
 };
 
 /** What KEDA does with a workload, short and in full. */
 export function describeScaler(scaler: WorkloadScaler): { text: string; detail: string } {
-  const { name, min, max, state, pausedAt, problem, triggers } = scaler;
+  const { target, min, max, state, pausedAt, pausedDirection, problem, triggers } = scaler;
   const held = state === 'paused' && pausedAt !== null;
   const now = held ? `It is paused and keeps ${plural(pausedAt, 'Pod')}.` : SCALER_STATE[state].detail;
   const by = triggers.length > 0 ? `, with ${triggers.join(', ')}` : '';
   return {
-    text: `KEDA ${SCALER_STATE[state].label}, ${min}-${max}`,
-    detail: [`ScaledObject ${name} keeps ${min} to ${max} Pods${by}.`, now, problem].filter(Boolean).join(' '),
+    text: `${SCALER_STATE[state].label}, ${min}-${max} (KEDA)`,
+    detail: [
+      `ScaledObject ${target.name} can set ${min} to ${max} Pods${by}.`,
+      now,
+      pausedDirection && PAUSED_DIRECTION[pausedDirection],
+      problem,
+    ]
+      .filter(Boolean)
+      .join(' '),
   };
 }
 
