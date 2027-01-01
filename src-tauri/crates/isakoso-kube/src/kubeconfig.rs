@@ -1,10 +1,14 @@
 use crate::KubeError;
+use hyper_util::client::legacy::{Client as HyperClient, connect::HttpConnector};
+use hyper_util::rt::TokioExecutor;
 use isakoso_domain::{AuthMode, ContextId, ContextInfo, RequestState};
+use kube::client::ConfigExt;
 use kube::config::{AuthInfo, KubeConfigOptions, Kubeconfig};
 use kube::{Client, Config};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use tower::{BoxError, ServiceBuilder};
 
 #[derive(Debug, Clone)]
 pub struct LoadedKubeconfigs {
@@ -226,9 +230,23 @@ pub fn load_kubeconfig_from_file(path: &Path) -> Result<LoadedKubeconfigs, KubeE
     })
 }
 
+#[cfg(not(test))]
+const REQUEST_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+#[cfg(test)]
+const REQUEST_IDLE_TIMEOUT: Duration = Duration::from_secs(1);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientUse {
+    /// Requests that should answer promptly.
+    Requests,
+    /// Log follow, exec and port-forward, which can be silent for any length of time.
+    Streams,
+}
+
 pub async fn build_client_for_context(
     kubeconfig: &Kubeconfig,
     context_name: &str,
+    client_use: ClientUse,
 ) -> Result<Client, KubeError> {
     let options = KubeConfigOptions {
         context: Some(context_name.to_string()),
@@ -242,10 +260,37 @@ pub async fn build_client_for_context(
         })?;
 
     config.connect_timeout = Some(Duration::from_secs(5));
-    config.read_timeout = Some(Duration::from_secs(15));
+    if client_use == ClientUse::Streams {
+        return build_stream_client(config).map_err(KubeError::from_kube);
+    }
+    config.read_timeout = Some(REQUEST_IDLE_TIMEOUT);
+    // Without this, time a pooled connection sat idle counts against the next request.
+    config.reset_reader_on_write = true;
     config.write_timeout = Some(Duration::from_secs(15));
 
     Client::try_from(config).map_err(KubeError::from_kube)
+}
+
+/// Like `Client::try_from`, but with TCP keepalive, which kube has no setting for. With no read
+/// timeout, it is the only way to notice that the network dropped under a quiet stream.
+fn build_stream_client(config: Config) -> Result<Client, kube::Error> {
+    if config.proxy_url.is_some() {
+        return Client::try_from(config);
+    }
+    let mut connector = HttpConnector::new();
+    connector.enforce_http(false);
+    connector.set_connect_timeout(config.connect_timeout);
+    connector.set_keepalive(Some(Duration::from_secs(30)));
+    connector.set_keepalive_interval(Some(Duration::from_secs(10)));
+    connector.set_keepalive_retries(Some(3));
+    let https = config.rustls_https_connector_with_connector(connector)?;
+    let service = ServiceBuilder::new()
+        .layer(config.base_uri_layer())
+        .option_layer(config.auth_layer()?)
+        .layer(config.extra_headers_layer()?)
+        .map_err(BoxError::from)
+        .service(HyperClient::builder(TokioExecutor::new()).build(https));
+    Ok(Client::new(service, config.default_namespace))
 }
 
 fn classify_auth_mode(info: &AuthInfo) -> AuthMode {
@@ -268,6 +313,51 @@ fn classify_auth_mode(info: &AuthInfo) -> AuthMode {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[tokio::test]
+    async fn only_stream_clients_wait_through_silence() {
+        use crate::client::{open_pod_log_stream, read_next_log_line};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let _ = socket.read(&mut [0u8; 4096]).await;
+                    let head = "HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\nfirst\n";
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    tokio::time::sleep(REQUEST_IDLE_TIMEOUT * 3).await;
+                    let _ = socket.write_all(b"second\n").await;
+                });
+            }
+        });
+        let kubeconfig = Kubeconfig::from_yaml(&format!(
+            "{{apiVersion: v1, kind: Config, current-context: t, \
+             clusters: [{{name: t, cluster: {{server: 'http://{addr}'}}}}], \
+             contexts: [{{name: t, context: {{cluster: t, user: t}}}}], \
+             users: [{{name: t, user: {{}}}}]}}"
+        ))
+        .unwrap();
+        let second_line = async |client_use| {
+            let client = build_client_for_context(&kubeconfig, "t", client_use)
+                .await
+                .unwrap();
+            let mut logs = open_pod_log_stream(&client, "ns", "pod", None, false, false, 10)
+                .await
+                .unwrap();
+            let first = read_next_log_line(&mut logs).await.unwrap();
+            assert_eq!(first.as_deref(), Some("first"));
+            read_next_log_line(&mut logs).await
+        };
+
+        let (request, stream) = tokio::join!(
+            second_line(ClientUse::Requests),
+            second_line(ClientUse::Streams)
+        );
+        assert!(request.is_err());
+        assert_eq!(stream.unwrap().as_deref(), Some("second"));
+    }
 
     #[test]
     fn parses_kubeconfig_without_exposing_tokens() {

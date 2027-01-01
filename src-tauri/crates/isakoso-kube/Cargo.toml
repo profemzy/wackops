@@ -13,6 +13,7 @@ directories.workspace = true
 flate2.workspace = true
 futures.workspace = true
 http.workspace = true
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 k8s-openapi.workspace = true
 kube.workspace = true
 serde.workspace = true
@@ -21,5 +22,6 @@ serde_yaml_ng.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+tower = { version = "0.5", features = ["util"] }
 tracing.workspace = true
 uuid.workspace = true

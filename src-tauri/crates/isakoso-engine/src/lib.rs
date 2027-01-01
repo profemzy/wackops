@@ -27,7 +27,7 @@ use isakoso_kube::client::{
     read_next_log_line, reveal_secret_key, standard_descriptors, validate_manifest_target_identity,
 };
 use isakoso_kube::helm::diff_helm_revisions;
-use isakoso_kube::kubeconfig::{build_client_for_context, load_kubeconfigs};
+use isakoso_kube::kubeconfig::{ClientUse, build_client_for_context, load_kubeconfigs};
 use isakoso_storage::AppStorage;
 use k8s_openapi::api::core::v1::Pod;
 use kube::Client;
@@ -39,7 +39,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -47,6 +47,7 @@ use uuid::Uuid;
 struct ContextRuntime {
     info: ContextInfo,
     client: Option<Client>,
+    stream_client: Option<Client>,
     descriptors: Vec<ApiResourceDescriptor>,
     descriptors_discovered: bool,
     namespaces: Vec<String>,
@@ -54,6 +55,15 @@ struct ContextRuntime {
     cached_events: Vec<EventSummary>,
     last_good_at: Option<chrono::DateTime<Utc>>,
     write_mode: WriteModeState,
+}
+
+impl ContextRuntime {
+    fn client_slot(&mut self, client_use: ClientUse) -> &mut Option<Client> {
+        match client_use {
+            ClientUse::Requests => &mut self.client,
+            ClientUse::Streams => &mut self.stream_client,
+        }
+    }
 }
 
 pub(crate) struct ActiveStream {
@@ -66,6 +76,8 @@ struct ActivePortForward {
     cancel: CancellationToken,
 }
 
+/// Limit on opening a stream. Once open, it may be silent for any length of time.
+const STREAM_OPEN_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 15 });
 const PREVIEW_TTL: Duration = Duration::from_secs(600);
 
 struct CachedPreviewEntry {
@@ -179,6 +191,7 @@ impl IsakosoEngine {
                     map.entry(id.clone()).or_insert_with(|| ContextRuntime {
                         info: ctx.clone(),
                         client: None,
+                        stream_client: None,
                         descriptors: standard_descriptors(),
                         descriptors_discovered: false,
                         namespaces: Vec::new(),
@@ -224,6 +237,7 @@ impl IsakosoEngine {
             map.entry(id.clone()).or_insert_with(|| ContextRuntime {
                 info: demo.context.clone(),
                 client: None,
+                stream_client: None,
                 descriptors: demo.descriptors.clone(),
                 descriptors_discovered: true,
                 namespaces: demo.namespaces.clone(),
@@ -418,12 +432,28 @@ impl IsakosoEngine {
     }
 
     async fn get_or_build_client(&self, context_id: &ContextId) -> Result<Client, KubeError> {
+        self.client_for(context_id, ClientUse::Requests).await
+    }
+
+    /// For log follow, exec and port-forward. The request client drops connections that go quiet.
+    async fn get_or_build_stream_client(
+        &self,
+        context_id: &ContextId,
+    ) -> Result<Client, KubeError> {
+        self.client_for(context_id, ClientUse::Streams).await
+    }
+
+    async fn client_for(
+        &self,
+        context_id: &ContextId,
+        client_use: ClientUse,
+    ) -> Result<Client, KubeError> {
         if let Some(client) = self
             .contexts
-            .read()
+            .write()
             .await
-            .get(context_id)
-            .and_then(|r| r.client.clone())
+            .get_mut(context_id)
+            .and_then(|rt| rt.client_slot(client_use).clone())
         {
             return Ok(client);
         }
@@ -433,9 +463,9 @@ impl IsakosoEngine {
             .await
             .clone()
             .ok_or_else(|| KubeError::Kubeconfig("No kubeconfig loaded".into()))?;
-        let client = build_client_for_context(&kc, context_id.as_str()).await?;
+        let client = build_client_for_context(&kc, context_id.as_str(), client_use).await?;
         if let Some(rt) = self.contexts.write().await.get_mut(context_id) {
-            rt.client = Some(client.clone());
+            *rt.client_slot(client_use) = Some(client.clone());
         }
         Ok(client)
     }
@@ -1538,17 +1568,37 @@ impl IsakosoEngine {
         }
 
         let client = self
-            .get_or_build_client(&context_id)
+            .get_or_build_stream_client(&context_id)
             .await
             .map_err(|e| e.to_error_detail())?;
-        let mut reader = open_pod_log_stream(
-            &client, &namespace, &pod_name, container, previous, timestamps, tail_lines,
-        )
-        .await
-        .map_err(|e| e.to_error_detail())?;
 
         let sid = stream_id.clone();
         tokio::spawn(async move {
+            // Kubernetes may not answer until the container writes its first line, so open the
+            // stream here, where the operator can still stop it.
+            let opened = tokio::select! {
+                _ = cancel.cancelled() => return,
+                res = open_pod_log_stream(
+                    &client, &namespace, &pod_name, container, previous, timestamps, tail_lines,
+                ) => res,
+            };
+            let mut reader = match opened {
+                Ok(reader) => reader,
+                Err(e) => {
+                    emit(LogBatch {
+                        stream_id: sid,
+                        context_id,
+                        generation,
+                        pod_name,
+                        container_name: c_label,
+                        lines: Vec::new(),
+                        dropped_count: 0,
+                        ended: true,
+                        error: Some(e.to_error_detail()),
+                    });
+                    return;
+                }
+            };
             let mut seq = 1u64;
             let mut buffer: Vec<LogLine> = Vec::with_capacity(256);
             let mut flush_tick = tokio::time::interval(Duration::from_millis(55));
@@ -1771,7 +1821,7 @@ impl IsakosoEngine {
             ));
         }
 
-        let client = match self.get_or_build_client(context_id).await {
+        let client = match self.get_or_build_stream_client(context_id).await {
             Ok(c) => c,
             Err(e) => {
                 let err = e.to_error_detail();
@@ -1798,10 +1848,14 @@ impl IsakosoEngine {
         if let Some(c) = container {
             ap = ap.container(c);
         }
-        let mut attached = match pods.exec(pod_name, command, &ap).await {
+        let opened = tokio::time::timeout(STREAM_OPEN_TIMEOUT, pods.exec(pod_name, command, &ap))
+            .await
+            .map_err(|_| KubeError::Timeout("pod exec did not start".into()))
+            .and_then(|opened| opened.map_err(KubeError::from_kube));
+        let mut attached = match opened {
             Ok(a) => a,
             Err(e) => {
-                let err = KubeError::from_kube(e).to_error_detail();
+                let err = e.to_error_detail();
                 self.record_exec_activity(
                     context_id,
                     namespace,
@@ -1887,12 +1941,20 @@ impl IsakosoEngine {
             output.push_str(&String::from_utf8_lossy(&err_buf));
         }
 
-        if let Some(status) = status_res
-            && status.status.as_deref() == Some("Failure")
-        {
-            let msg = status
-                .message
-                .unwrap_or_else(|| "Command exited with non-zero status".to_string());
+        let failure = match status_res {
+            Some(status) if status.status.as_deref() == Some("Failure") => Some((
+                "EXEC_NONZERO_EXIT",
+                status
+                    .message
+                    .unwrap_or_else(|| "Command exited with non-zero status".to_string()),
+            )),
+            Some(_) => None,
+            None => Some((
+                "EXEC_STATUS_UNKNOWN",
+                "The connection closed before the command reported its exit status. It may still have run.".to_string(),
+            )),
+        };
+        if let Some((code, msg)) = failure {
             // Session Activity is saved to disk, so it gets the exit status but never the output.
             self.record_exec_activity(
                 context_id,
@@ -1910,13 +1972,7 @@ impl IsakosoEngine {
             } else {
                 format!("{msg}\n{output}")
             };
-            return Err(ErrorDetail::new(
-                "EXEC_NONZERO_EXIT",
-                detail_msg,
-                None,
-                false,
-                None,
-            ));
+            return Err(ErrorDetail::new(code, detail_msg, None, false, None));
         }
 
         self.record_exec_activity(
@@ -2016,7 +2072,11 @@ impl IsakosoEngine {
                 }
                 RbacVerdict::Allowed => {}
             }
-            Some(client)
+            Some(
+                self.get_or_build_stream_client(&context_id)
+                    .await
+                    .map_err(|e| e.to_error_detail())?,
+            )
         };
 
         let bind_addr = format!("127.0.0.1:{local_port}");
@@ -2052,36 +2112,31 @@ impl IsakosoEngine {
         let diag = Arc::clone(&self.diagnostics);
         tokio::spawn(async move {
             loop {
-                tokio::select! {
+                let (local_stream, _) = tokio::select! {
                     _ = task_cancel.cancelled() => break,
-                    accepted = listener.accept() => {
-                        let Ok((mut local_stream, _)) = accepted else { break; };
-                        if let Some(ref client) = client_opt {
-                            let pods: Api<Pod> = Api::namespaced(client.clone(), &namespace);
-                            match pods.portforward(&pod_name, &[remote_port]).await {
-                                Ok(mut pf) => {
-                                    if let Some(mut upstream) = pf.take_stream(remote_port) {
-                                        let conn_cancel = task_cancel.clone();
-                                        tokio::spawn(async move {
-                                            tokio::select! {
-                                                _ = conn_cancel.cancelled() => {}
-                                                _ = tokio::io::copy_bidirectional(&mut local_stream, &mut upstream) => {}
-                                            }
-                                            let _ = pf.join().await;
-                                        });
-                                    }
-                                }
-                                Err(e) => {
-                                    diag.record(
-                                        "WARN",
-                                        "port-forward",
-                                        &format!("Port-forward tunnel to {namespace}/{pod_name}:{remote_port} failed: {}", KubeError::from_kube(e)),
-                                    );
-                                }
-                            }
-                        }
+                    accepted = listener.accept() => match accepted {
+                        Ok(accepted) => accepted,
+                        Err(_) => break,
+                    },
+                };
+                let Some(client) = client_opt.clone() else {
+                    continue;
+                };
+                let pods: Api<Pod> = Api::namespaced(client, &namespace);
+                let target = format!("{namespace}/{pod_name}:{remote_port}");
+                let (pod_name, cancel) = (pod_name.clone(), task_cancel.clone());
+                let diag = Arc::clone(&diag);
+                tokio::spawn(async move {
+                    let forwarded =
+                        forward_connection(&pods, &pod_name, remote_port, local_stream, &cancel);
+                    if let Err(e) = forwarded.await {
+                        diag.record(
+                            "WARN",
+                            "port-forward",
+                            &format!("Port-forward tunnel to {target} failed: {e}"),
+                        );
                     }
-                }
+                });
             }
         });
 
@@ -3409,6 +3464,36 @@ impl IsakosoEngine {
     }
 }
 
+/// Carries one local connection to the pod until either side closes it or `cancel` fires.
+async fn forward_connection(
+    pods: &Api<Pod>,
+    pod_name: &str,
+    remote_port: u16,
+    mut local: TcpStream,
+    cancel: &CancellationToken,
+) -> Result<(), KubeError> {
+    let ports = [remote_port];
+    let open = tokio::time::timeout(STREAM_OPEN_TIMEOUT, pods.portforward(pod_name, &ports));
+    let mut forward = tokio::select! {
+        _ = cancel.cancelled() => return Ok(()),
+        opened = open => opened
+            .map_err(|_| KubeError::Timeout("port-forward did not open".into()))?
+            .map_err(KubeError::from_kube)?,
+    };
+    let Some(mut upstream) = forward.take_stream(remote_port) else {
+        return Ok(());
+    };
+    tokio::select! {
+        _ = cancel.cancelled() => forward.abort(),
+        _ = tokio::io::copy_bidirectional(&mut local, &mut upstream) => {
+            // `join` waits for the tunnel to close, which needs our end dropped first
+            drop(upstream);
+            let _ = forward.join().await;
+        }
+    }
+    Ok(())
+}
+
 fn mutation_payload_hash(req: &MutationRequest) -> String {
     let mut hasher = Sha256::new();
     let canonical = serde_json::json!({
@@ -3925,8 +4010,8 @@ mod tests {
         assert!(activity.iter().any(|a| a.action == "Exec" && a.outcome == "succeeded"));
     }
 
-    /// Serves one pod exec over WebSocket: prints `stdout`, then exits with code 3.
-    async fn serve_failing_exec(listener: TcpListener, stdout: &'static str) {
+    /// Serves one pod exec over WebSocket: sends each `(channel, payload)` frame, then closes.
+    async fn serve_exec(listener: TcpListener, frames: Vec<(u8, String)>) {
         use futures::SinkExt;
         use tokio_tungstenite::tungstenite::{
             Message,
@@ -3945,6 +4030,44 @@ mod tests {
         let mut ws = tokio_tungstenite::accept_hdr_async(stream, accept_v5)
             .await
             .unwrap();
+        for (channel, payload) in frames {
+            let frame = [&[channel], payload.as_bytes()].concat();
+            ws.send(Message::Binary(frame.into())).await.unwrap();
+        }
+        let _ = ws.close(None).await;
+    }
+
+    /// Runs an exec against `serve_exec` and returns its error and the one activity entry.
+    async fn run_failing_exec(frames: Vec<(u8, String)>) -> (ErrorDetail, ActivityEntry) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(serve_exec(listener, frames));
+
+        let engine = IsakosoEngine::new_for_test();
+        engine.enable_demo_mode().await;
+        let ctx = ContextId::new(DEMO_CTX_PRIMARY);
+        engine.demo_clusters.write().await.remove(&ctx);
+        let client = Client::try_from(kube::Config::new(url.parse().unwrap())).unwrap();
+        engine
+            .contexts
+            .write()
+            .await
+            .get_mut(&ctx)
+            .unwrap()
+            .stream_client = Some(client);
+        engine.set_write_mode(ctx.clone(), true, None).await;
+
+        let err = engine
+            .exec_pod_command(&ctx, "payments", "api-0", None, vec!["report".into()])
+            .await
+            .unwrap_err();
+        let mut activity = engine.list_activity(Some(ctx.as_str()), 10);
+        assert_eq!(activity.len(), 1);
+        (err, activity.remove(0))
+    }
+
+    #[tokio::test]
+    async fn failed_exec_output_reaches_the_operator_but_not_session_activity() {
         let status = serde_json::json!({
             "kind": "Status",
             "apiVersion": "v1",
@@ -3953,41 +4076,121 @@ mod tests {
             "reason": "NonZeroExitCode",
             "message": "command terminated with non-zero exit code: exit status 3"
         });
-        for (channel, payload) in [(1u8, stdout.to_string()), (3u8, status.to_string())] {
-            let frame = [&[channel], payload.as_bytes()].concat();
-            ws.send(Message::Binary(frame.into())).await.unwrap();
-        }
-        let _ = ws.close(None).await;
+        let (err, activity) = run_failing_exec(vec![
+            (1, "customer row 4471".into()),
+            (3, status.to_string()),
+        ])
+        .await;
+        assert_eq!(err.code, "EXEC_NONZERO_EXIT");
+        assert!(err.message.contains("customer row 4471"));
+        assert_eq!(activity.outcome, "failed");
+        assert_eq!(
+            activity.error_message.as_deref(),
+            Some("command terminated with non-zero exit code: exit status 3")
+        );
     }
 
-    #[tokio::test]
-    async fn failed_exec_output_reaches_the_operator_but_not_session_activity() {
+    /// Allows every access review, never answers an exec, and opens port-forwards that send "hi".
+    async fn serve_streams(listener: TcpListener) {
+        use futures::{SinkExt, StreamExt};
+        use tokio::io::AsyncWriteExt;
+        use tokio_tungstenite::tungstenite::{
+            Message,
+            handshake::server::{Request, Response},
+        };
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut head = [0u8; 1024];
+                let n = socket.peek(&mut head).await.unwrap();
+                let head = String::from_utf8_lossy(&head[..n]).to_string();
+                if head.contains("/exec?") {
+                    std::future::pending::<()>().await;
+                }
+                if !head.contains("/portforward") {
+                    let _ = socket.read(&mut [0u8; 4096]).await;
+                    let body = r#"{"apiVersion":"authorization.k8s.io/v1","kind":"SelfSubjectAccessReview","metadata":{},"spec":{},"status":{"allowed":true}}"#;
+                    let response = format!(
+                        "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    return;
+                }
+                #[allow(clippy::result_large_err)]
+                let accept_v4 = |_: &Request, mut res: Response| {
+                    res.headers_mut().insert(
+                        "sec-websocket-protocol",
+                        "v4.channel.k8s.io".parse().unwrap(),
+                    );
+                    Ok(res)
+                };
+                let mut ws = tokio_tungstenite::accept_hdr_async(socket, accept_v4)
+                    .await
+                    .unwrap();
+                // Each channel starts with the port number, 8080, in little endian
+                for frame in [&b"\x00\x90\x1f"[..], b"\x01\x90\x1f", b"\x00hi"] {
+                    ws.send(Message::Binary(frame.to_vec().into()))
+                        .await
+                        .unwrap();
+                }
+                while let Some(Ok(_)) = ws.next().await {}
+            });
+        }
+    }
+
+    async fn engine_with_streams() -> (IsakosoEngine, ContextId) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(serve_failing_exec(listener, "customer row 4471"));
-
+        tokio::spawn(serve_streams(listener));
         let engine = IsakosoEngine::new_for_test();
         engine.enable_demo_mode().await;
         let ctx = ContextId::new(DEMO_CTX_PRIMARY);
         engine.demo_clusters.write().await.remove(&ctx);
         let client = Client::try_from(kube::Config::new(url.parse().unwrap())).unwrap();
-        engine.contexts.write().await.get_mut(&ctx).unwrap().client = Some(client);
+        {
+            let mut contexts = engine.contexts.write().await;
+            let rt = contexts.get_mut(&ctx).unwrap();
+            rt.client = Some(client.clone());
+            rt.stream_client = Some(client);
+        }
         engine.set_write_mode(ctx.clone(), true, None).await;
+        (engine, ctx)
+    }
 
-        let err = engine
-            .exec_pod_command(&ctx, "payments", "api-0", None, vec!["report".into()])
+    #[tokio::test]
+    async fn exec_the_server_never_answers_times_out() {
+        let (engine, ctx) = engine_with_streams().await;
+        let exec = engine.exec_pod_command(&ctx, "payments", "api-0", None, vec!["id".into()]);
+        let result = tokio::time::timeout(STREAM_OPEN_TIMEOUT * 5, exec).await;
+        let err = result.expect("exec hangs").unwrap_err();
+        assert_eq!(err.code, "REQUEST_TIMEOUT");
+    }
+
+    #[tokio::test]
+    async fn stopping_a_port_forward_closes_its_open_connections() {
+        let (engine, ctx) = engine_with_streams().await;
+        let info = engine
+            .start_port_forward(ctx, "payments".into(), "api-0".into(), 8080, 0)
             .await
-            .unwrap_err();
-        assert_eq!(err.code, "EXEC_NONZERO_EXIT");
-        assert!(err.message.contains("customer row 4471"));
+            .unwrap();
+        let mut local = tokio::net::TcpStream::connect(&info.bind_address)
+            .await
+            .unwrap();
+        let mut greeting = [0u8; 2];
+        local.read_exact(&mut greeting).await.unwrap();
+        assert_eq!(&greeting, b"hi");
 
-        let activity = engine.list_activity(Some(ctx.as_str()), 10);
-        assert_eq!(activity.len(), 1);
-        assert_eq!(activity[0].outcome, "failed");
-        assert_eq!(
-            activity[0].error_message.as_deref(),
-            Some("command terminated with non-zero exit code: exit status 3")
-        );
+        engine.stop_port_forward(&info.id).await;
+        let rest = tokio::time::timeout(Duration::from_secs(5), local.read(&mut greeting)).await;
+        assert!(matches!(rest, Ok(Ok(0) | Err(_))), "still open: {rest:?}");
+    }
+
+    #[tokio::test]
+    async fn exec_without_an_exit_status_is_not_reported_as_success() {
+        let (err, activity) = run_failing_exec(vec![(1, "partial output".into())]).await;
+        assert_eq!(err.code, "EXEC_STATUS_UNKNOWN");
+        assert!(err.message.contains("partial output"));
+        assert_eq!(activity.outcome, "failed");
     }
 
     #[tokio::test]

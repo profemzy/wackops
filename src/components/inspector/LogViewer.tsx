@@ -251,6 +251,7 @@ export function LogViewer({
     setStreamEnded(false);
     setAutoScrollLocked(true);
     setLines([]);
+    let endedEarly = false;
     try {
       const sid = await getApi().startLogStream(
         contextId,
@@ -277,7 +278,8 @@ export function LogViewer({
             });
           }
           if (batch.ended) {
-            setStreamEnded(true);
+            endedEarly = true;
+            setStreamEnded(!batch.error);
             setFollowing(false);
           }
         },
@@ -286,6 +288,7 @@ export function LogViewer({
         await getApi().stopLogStream(sid).catch(() => {});
         return;
       }
+      if (endedEarly) return;
       streamIdRef.current = sid;
       setFollowing(true);
     } catch (err) {
@@ -598,7 +601,9 @@ export function LogViewer({
             {loading && parsedLines.length === 0
               ? 'Loading container logs from Kubernetes API...'
               : filteredLines.length === 0
-                ? 'No log lines match the current query.'
+                ? following && parsedLines.length === 0
+                  ? 'Waiting for the next log line...'
+                  : 'No log lines match the current query.'
                 : filteredLines.map((l) => {
                     const levelClass =
                       l.level === 'error'
