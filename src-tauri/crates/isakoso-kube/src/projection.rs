@@ -1186,13 +1186,13 @@ pub fn build_resource_detail(
 fn metrics_note_for_kind(kind: &str) -> &'static str {
     match kind {
         "Node" => {
-            "Live CPU/Memory utilization is not queried (metrics-server API not enabled); inspect node capacity and allocatable specs above and Conditions below."
+            "Live CPU and memory usage is not shown because this app does not read it. Check node capacity and allocatable above, and Conditions below."
         }
         "Pod" => {
-            "Live CPU/Memory utilization is not queried (metrics-server API not enabled); inspect container spec requests/limits below."
+            "Live CPU and memory usage is not shown because this app does not read it. Check container spec requests/limits below."
         }
         "Deployment" | "StatefulSet" | "DaemonSet" | "ReplicaSet" => {
-            "Live CPU/Memory utilization is not queried (metrics-server API not enabled); inspect pod templates in YAML or individual Pods."
+            "Live CPU and memory usage is not shown because this app does not read it. Check pod templates in YAML or individual Pods."
         }
         _ => "",
     }
@@ -1810,6 +1810,11 @@ mod tests {
             vec![],
         );
         assert!(dep_detail.metrics_note.contains("pod templates"));
+
+        // The app never checks for metrics-server, so it must not say anything about it
+        for detail in [node_detail, pod_detail, dep_detail] {
+            assert!(!detail.metrics_note.contains("metrics-server"));
+        }
     }
 
     #[test]

@@ -908,12 +908,7 @@ export function ResourceInspector({
                       color: 'var(--isakoso-ink-muted)',
                     }}
                   >
-                    {effectiveKind === 'Node' && /container/i.test(detail.metricsNote)
-                      ? 'Live CPU/Memory utilization is not queried (metrics-server API not enabled); inspect node capacity and allocatable specs above and Conditions below.'
-                      : ['Deployment', 'StatefulSet', 'DaemonSet', 'ReplicaSet'].includes(effectiveKind) &&
-                          /container/i.test(detail.metricsNote)
-                        ? 'Live CPU/Memory utilization is not queried (metrics-server API not enabled); inspect pod templates in YAML or individual Pods.'
-                        : detail.metricsNote}
+                    {detail.metricsNote}
                   </div>
                 )}
               </div>
@@ -1134,7 +1129,7 @@ export function ResourceInspector({
                     onClick={() =>
                       triggerResourceAi(
                         'diagnoseIncident',
-                        `Explain the Kubernetes Events for ${effectiveKind} '${target.name}' and identify the root cause.`,
+                        `Explain the Kubernetes Events for ${effectiveKind} '${target.name}' and the likely cause of any problem they show.`,
                         [],
                         false,
                       )
@@ -1191,7 +1186,7 @@ export function ResourceInspector({
                   ? (payload: { container: string | null; previous: boolean; lines: LogLine[] }) =>
                       triggerResourceAi(
                         'analyzeLogs',
-                        `Analyze these ${payload.previous ? 'previous ' : ''}container logs from Pod '${resolvedRef.name}' and isolate the primary error chain with [Log L<seq>] citations.`,
+                        `Analyze these ${payload.previous ? 'previous ' : ''}container logs from Pod '${resolvedRef.name}' and explain what they show, with [Log L<seq>] citations. If there is an error, isolate the primary error chain. If there is none, say so.`,
                         [
                           {
                             kind: 'podLogs',
