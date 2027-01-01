@@ -651,7 +651,13 @@ export function ResourceInspector({
           <div className="inspector-header-top">
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', minWidth: 0 }}>
               <span className="status-pill info">{effectiveKind}</span>
-              {detail && <HealthBadge health={detail.summary.health} label={detail.summary.statusLabel} />}
+              {detail && (
+                <HealthBadge
+                  health={detail.summary.health}
+                  label={detail.summary.statusLabel}
+                  title={detail.summary.statusLabel}
+                />
+              )}
               {maximized && <span className="status-pill stale">Focus Mode</span>}
             </div>
 
@@ -746,18 +752,7 @@ export function ResourceInspector({
 
           {/* Row 2: Full-width resource name + Copy */}
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
-            <h2
-              className="mono"
-              style={{
-                margin: 0,
-                fontSize: '0.98rem',
-                overflow: 'hidden',
-                textOverflow: 'ellipsis',
-                whiteSpace: 'nowrap',
-                minWidth: 0,
-              }}
-              title={target.name}
-            >
+            <h2 className="mono inspector-title" title={target.name}>
               {target.name}
             </h2>
             <button
@@ -788,7 +783,7 @@ export function ResourceInspector({
               {target.contextId} · {target.namespace ? `ns: ${target.namespace}` : 'cluster-scoped'}
             </div>
             {gitOpsOwner && (
-              <span className="status-pill stale gitops-pill" title={gitOpsDriftWarning(gitOpsOwner)}>
+              <span className="status-pill stale" title={gitOpsDriftWarning(gitOpsOwner)}>
                 <GitBranch size={12} aria-hidden="true" />
                 <span>{gitOpsOwnerName(gitOpsOwner)}</span>
               </span>
