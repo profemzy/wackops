@@ -637,6 +637,41 @@ describe('WackOps UI truthfulness and safety invariants', () => {
     );
   });
 
+  it('asks about a denied request once, and not again when the RBAC view is opened later', async () => {
+    const api = buildMockApi({ offline: false });
+    const settings = await api.getAiSettings();
+    const profile = await api.saveAiProfile({ name: 'Local', model: 'm' } as Parameters<WackOpsApi['saveAiProfile']>[0]);
+    const { listResources } = api;
+    const prepareAiPrompt = vi.fn(async (_req: PrepareAiPromptRequest) => new Promise<never>(() => {}));
+    Object.assign(api, {
+      getAiSettings: async () => ({ ...settings, enabled: true }),
+      listAiProfiles: async () => [profile],
+      prepareAiPrompt,
+      listResources: async (...args: Parameters<WackOpsApi['listResources']>) => ({
+        ...(await listResources(...args)),
+        state: 'unauthorized',
+        data: null,
+        error: {
+          code: 'FORBIDDEN',
+          message: 'pods is forbidden',
+          httpStatus: 403,
+          retryable: false,
+          nextStep: null,
+          correlationId: 'c',
+        },
+      }),
+    });
+    setApiClientForTesting(api);
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: /^Pods/ }));
+    fireEvent.click(await screen.findByRole('button', { name: /Explain/ }));
+    await waitFor(() => expect(prepareAiPrompt).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getByRole('button', { name: /^Help/ }));
+    fireEvent.click(screen.getByRole('button', { name: /^Access \/ RBAC/ }));
+    await act(async () => {});
+    expect(prepareAiPrompt).toHaveBeenCalledTimes(1);
+  });
+
   it('shows Access denied on Helm 403 instead of a misleading 0 releases', async () => {
     setApiClientForTesting(buildMockApi({ offline: false }));
     render(<App />);

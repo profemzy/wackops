@@ -40,6 +40,8 @@ interface RbacViewProps {
   density: 'comfortable' | 'compact';
   aiAvailability?: AiAvailability;
   externalDenial?: ExternalRbacDenialTrigger | null;
+  /** The view asks the AI about the denial once. It must not ask again when it is opened later. */
+  onExternalDenialHandled?: () => void;
   onSelectResource: (ref: ResourceRef, initialTab?: InspectorTab) => void;
   onVisibleResourcesChange?: (refs: ResourceRef[]) => void;
   onPreviewMutation: (req: MutationRequest) => void;
@@ -64,6 +66,7 @@ export function RbacView({
   density,
   aiAvailability = 'unconfigured',
   externalDenial = null,
+  onExternalDenialHandled,
   onSelectResource,
   onVisibleResourcesChange,
   onPreviewMutation,
@@ -122,6 +125,7 @@ export function RbacView({
       setNs(externalDenial.namespace ?? '');
       setCheckerExpanded(true);
       triggerRbacAi(externalDenial);
+      onExternalDenialHandled?.();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [aiReady, context?.id, externalDenial]);
