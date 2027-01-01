@@ -28,7 +28,7 @@ src-tauri/                       Tauri 2 native host and Cargo workspace
 docs/adr/                        Architecture Decision Records
 docs/design/                     Warm Precision design system and accessibility specification
 docs/release/                    Performance budgets, Windows packaging spec, release checklist
-.github/workflows/build.yml      Checks and installers for Windows, macOS and Linux
+scripts/build-unix.sh            Checks and installers for macOS and Linux
 scripts/build-windows.ps1        Repeatable Windows x64 NSIS build, checksum, and size-budget script
 ```
 
@@ -37,7 +37,7 @@ scripts/build-windows.ps1        Repeatable Windows x64 NSIS build, checksum, an
 - Rust, Node.js 22+ and `pnpm`
 - **Windows 10 / 11 x64:** Rust MSVC toolchain (`x86_64-pc-windows-msvc`), Visual Studio Build Tools 2022, and Microsoft Edge WebView2 Runtime (preinstalled on Windows 11)
 - **macOS 13+:** Xcode Command Line Tools
-- **Linux:** the packages listed in `.github/workflows/build.yml`.
+- **Linux:** `build-essential curl file libayatana-appindicator3-dev libdbus-1-dev librsvg2-dev libssl-dev libwebkit2gtk-4.1-dev libxdo-dev patchelf pkg-config xdg-utils` (names on Ubuntu and Debian).
   Saved AI keys also need a running Secret Service, for example GNOME Keyring or KWallet.
 
 ## Development, Testing, and Packaging
@@ -59,10 +59,10 @@ cargo clippy --manifest-path src-tauri/Cargo.toml --workspace --all-targets -- -
 # Run desktop app in development mode
 pnpm tauri dev
 
-# Build the installers for the system you are on into src-tauri/target/release/bundle/
-pnpm tauri build
-
-# Windows release build: NSIS installer, checksum and size check in dist/release/
+# Check, test and build the installers for the system you are on into dist/release/
+# macOS and Linux
+scripts/build-unix.sh
+# Windows
 powershell -ExecutionPolicy Bypass -File scripts/build-windows.ps1
 ```
 
@@ -90,14 +90,15 @@ It installs next to the old app as a separate program.
 
 ## Release Artifacts and Signing
 
-The `Build` workflow runs on every pull request and on `v*` tags, and can be started by hand.
-It keeps these files as artifacts of the run and does not publish a release:
+There are no automated builds.
+Build each installer on a computer that runs that system.
+The scripts put it into `dist/release/`, together with a checksum file.
 
 | System | Files |
 | --- | --- |
 | Windows x64 | `.exe` installer |
-| macOS 13+, Apple silicon and Intel | `.dmg` |
-| Linux x64 and arm64 with glibc 2.39+, such as Ubuntu 24.04, Debian 13 or Fedora 40 | `.deb`, `.rpm`, `.AppImage` |
+| macOS 13+, with the same processor type (Apple silicon or Intel) as the Mac that built it | `.dmg` |
+| Linux, with the same or a newer glibc than the computer that built it | `.deb`, `.rpm`, `.AppImage` |
 
 These files are not signed by a known publisher.
 macOS blocks the app on its first start until you allow it under System Settings > Privacy & Security.
