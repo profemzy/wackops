@@ -923,6 +923,14 @@ pub struct HomeOverview {
     pub hygiene_count: Option<usize>,
 }
 
+/// The app could not open its database, so this session keeps everything in memory only.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageProblem {
+    pub reason: String,
+    pub database_path: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DiagnosticsReport {

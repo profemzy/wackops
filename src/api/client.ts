@@ -38,6 +38,7 @@ import type {
   ResourceSummary,
   ScopedResponse,
   SearchResultItem,
+  StorageProblem,
   UserPreferences,
   WriteModeState,
 } from '@/types/ipc';
@@ -49,6 +50,7 @@ export function isTauriRuntime(): boolean {
 export interface WackOpsApi {
   setZoomLevel(zoomPercent: number): Promise<number>;
   getStartupMetrics(): Promise<number>;
+  getStorageProblem(): Promise<StorageProblem | null>;
   listContexts(): Promise<ContextInfo[]>;
   enableDemoMode(): Promise<ContextInfo[]>;
   setDemoOffline(contextId: ContextId, offline: boolean): Promise<ContextInfo>;
@@ -201,6 +203,7 @@ export interface WackOpsApi {
 const tauriApi: WackOpsApi = {
   setZoomLevel: (zoomPercent) => invoke<number>('set_zoom_level', { zoomPercent }),
   getStartupMetrics: () => invoke<number>('get_startup_metrics'),
+  getStorageProblem: () => invoke<StorageProblem | null>('get_storage_problem'),
   listContexts: () => invoke<ContextInfo[]>('list_contexts'),
   enableDemoMode: () => invoke<ContextInfo[]>('enable_demo_mode'),
   setDemoOffline: (contextId, offline) => invoke<ContextInfo>('set_demo_offline', { contextId, offline }),

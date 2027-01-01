@@ -522,6 +522,12 @@ export interface HomeOverview {
   topHygieneRules?: HygieneRuleSummary[];
 }
 
+/** Set if the app could not open its database: this session keeps everything in memory only. */
+export interface StorageProblem {
+  reason: string;
+  databasePath: string;
+}
+
 export interface DiagnosticsReport {
   appName: string;
   appVersion: string;

@@ -1489,6 +1489,12 @@ textarea {
   border-color: var(--wackops-danger-icon);
 }
 
+.state-banner.storage-problem {
+  flex-shrink: 0;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
 .state-banner.warning {
   background: var(--wackops-warning-bg);
   color: var(--wackops-warning-text);

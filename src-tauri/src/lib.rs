@@ -13,8 +13,8 @@ use wackops_domain::{
     HelmListResult, HelmReleaseSummary, HelmRevisionDiff, HomeOverview, IncidentReport, LogBatch,
     LogLine, MutationRequest, NamespaceScope, PortForwardInfo, PrepareAiPromptRequest,
     PreparedPromptManifest, ProjectDefinition, RbacCheckRequest, RbacCheckResult, ResourceDetail,
-    ResourceRef, ResourceSummary, ScopedResponse, SearchResultItem, UserPreferences,
-    WriteModeState,
+    ResourceRef, ResourceSummary, ScopedResponse, SearchResultItem, StorageProblem,
+    UserPreferences, WriteModeState,
 };
 use wackops_engine::WackOpsEngine;
 
@@ -35,6 +35,11 @@ fn set_zoom_level(window: tauri::WebviewWindow, zoom_percent: u32) -> Result<u32
 #[tauri::command]
 async fn get_startup_metrics(state: State<'_, AppState>) -> Result<u64, String> {
     Ok(state.started_at.elapsed().as_millis() as u64)
+}
+
+#[tauri::command]
+async fn get_storage_problem(state: State<'_, AppState>) -> Result<Option<StorageProblem>, String> {
+    Ok(state.engine.storage_problem())
 }
 
 #[tauri::command]
@@ -634,6 +639,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             set_zoom_level,
             get_startup_metrics,
+            get_storage_problem,
             list_contexts,
             enable_demo_mode,
             set_demo_offline,

@@ -97,7 +97,7 @@ export function SettingsView({
           ) : (
             <>
               <Check size={14} aria-hidden="true" />
-              Saved
+              No changes
             </>
           )}
         </button>
