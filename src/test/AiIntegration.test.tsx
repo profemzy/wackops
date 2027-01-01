@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
 import tauriConf from '../../src-tauri/tauri.conf.json';
 import defaultCaps from '../../src-tauri/capabilities/default.json';
 import { App } from '@/App';
@@ -7,6 +7,7 @@ import { AiAnalysisCard } from '@/components/ai/AiAnalysisCard';
 import { AiMarkdown } from '@/components/ai/AiMarkdown';
 import { AiSettingsSection } from '@/components/ai/AiSettingsSection';
 import { useAiSession } from '@/components/ai/useAiSession';
+import { ResourceInspector } from '@/components/inspector/ResourceInspector';
 import { MutationPreviewDialog } from '@/components/MutationPreviewDialog';
 import { resetApiClient, setApiClientForTesting, type IsakosoApi } from '@/api/client';
 import type {
@@ -15,7 +16,10 @@ import type {
   AiSettings,
   AiStreamEnvelope,
   ContextInfo,
+  PrepareAiPromptRequest,
   PreparedPromptManifest,
+  ResourceDetail,
+  ResourceRef,
 } from '@/types/ipc';
 
 function defaultAiSettings(enabled = false): AiSettings {
@@ -727,6 +731,178 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
       expect(cancelSpy).toHaveBeenCalledWith('stream-xyz');
       expect(screen.getByTestId('stream-text').textContent).toBe('');
     });
+  });
+
+  it('does not carry a prompt or AI drafts over to the next resource', async () => {
+    const pod = (name: string): ResourceRef => ({
+      contextId: 'ctx-1',
+      apiVersion: 'v1',
+      kind: 'Pod',
+      plural: 'pods',
+      namespace: 'default',
+      name,
+      uid: `uid-${name}`,
+      resourceVersion: '1',
+    });
+    const mock = buildMinimalMockApi({
+      getResourceDetail: async (target, generation) => ({
+        contextId: target.contextId,
+        generation,
+        scope: { kind: 'clusterScoped' },
+        state: 'live',
+        data: {
+          summary: {
+            resourceRef: target,
+            statusLabel: 'Running',
+            health: 'healthy',
+            createdAt: null,
+            ageSeconds: null,
+            labels: {},
+            annotations: {},
+            ownerRefs: [],
+            summaryFields: {},
+            containers: [],
+            selector: {},
+            configRefs: [],
+            ingressBackends: [],
+          },
+          yaml: `name: ${target.name}`,
+          conditions: [],
+          events: [],
+          secretKeys: null,
+          configData: null,
+          metricsNote: '',
+        } as unknown as ResourceDetail,
+        lastSuccessAt: null,
+        error: null,
+        durationMs: 1,
+      }),
+      prepareAiPrompt: async (req) =>
+        ({
+          manifestId: 'man',
+          contextId: req.contextId,
+          generation: req.generation,
+          egressPolicy: 'allow',
+        }) as PreparedPromptManifest,
+      sendAiPrompt: async (_id, onEvent) => {
+        onEvent({
+          streamId: 's',
+          contextId: 'ctx-1',
+          generation: 1,
+          payload: {
+            type: 'completed',
+            result: {
+              summary: 'Done',
+              rootCauseHypotheses: [],
+              recommendedChecks: [],
+              citations: [],
+              drafts: [
+                {
+                  kind: 'applyYamlPatch',
+                  title: 'Patch',
+                  rationale: '',
+                  target: pod('first'),
+                  yamlContent: 'name: first-patched',
+                },
+                {
+                  kind: 'diagnosticExec',
+                  title: 'Check',
+                  rationale: '',
+                  namespace: 'default',
+                  podName: 'first',
+                  container: null,
+                  command: ['cat', '/first'],
+                },
+              ],
+              rawMarkdown: 'Done',
+              structuredModeUsed: 'markdown',
+            },
+            usage: null,
+            durationMs: 1,
+            truncated: false,
+          },
+        } as unknown as AiStreamEnvelope);
+        return 's';
+      },
+    });
+    setApiClientForTesting(mock);
+    const noop = () => {};
+    const inspector = (target: ResourceRef | null) => (
+      <ResourceInspector
+        target={target}
+        generation={1}
+        writeModeActive
+        aiAvailability="ready"
+        aiTrigger={{ seq: 1, taskKind: 'diagnoseIncident', prompt: 'Why is first failing?' }}
+        dock="right"
+        maximized={false}
+        width={540}
+        height={380}
+        pinned={false}
+        onToggleDock={noop}
+        onToggleMaximize={noop}
+        onTogglePin={noop}
+        onResizeWidth={noop}
+        onResizeHeight={noop}
+        onClose={noop}
+        onPreviewMutation={noop}
+      />
+    );
+    const openTab = (name: string) => fireEvent.click(screen.getByRole('tab', { name }));
+    const { rerender } = render(inspector(pod('first')));
+
+    expect(screen.getByLabelText('Ask AI about this resource')).toHaveValue('Why is first failing?');
+    fireEvent.click(await screen.findByRole('button', { name: /Load into Exec input/i }));
+    expect(await screen.findByLabelText('Command to execute in container')).toHaveValue('cat /first');
+    openTab('AI');
+    fireEvent.click(screen.getByRole('button', { name: /Open in YAML Editor/i }));
+    expect(await screen.findByLabelText('YAML manifest editor')).toHaveValue('name: first-patched');
+
+    rerender(inspector(pod('second')));
+    openTab('Exec & Ports');
+    expect(await screen.findByLabelText('Command to execute in container')).not.toHaveValue('cat /first');
+    openTab('YAML');
+    expect(screen.getByLabelText('Search YAML manifest')).toBeInTheDocument();
+    expect(screen.queryByLabelText('YAML manifest editor')).not.toBeInTheDocument();
+    openTab('AI');
+    expect(screen.getByLabelText('Ask AI about this resource')).toHaveValue('');
+  });
+
+  it('drops a prompt that was waiting for the previous answer to stop when the session is cleared', async () => {
+    let finishCancel = () => {};
+    const prepareSpy = vi.fn(
+      async () =>
+        ({ manifestId: 'man', contextId: 'ctx-a', generation: 5, egressPolicy: 'ask' }) as PreparedPromptManifest,
+    );
+    setApiClientForTesting(
+      buildMinimalMockApi({
+        prepareAiPrompt: prepareSpy,
+        sendAiPrompt: async () => 'stream-1',
+        cancelAiAnalysis: () => new Promise<void>((resolve) => (finishCancel = resolve)),
+      }),
+    );
+    const request: PrepareAiPromptRequest = {
+      contextId: 'ctx-a',
+      generation: 5,
+      taskKind: 'explainResource',
+      userPrompt: 'Explain',
+      attachments: [],
+    };
+    const { result } = renderHook(() => useAiSession('ctx-a', 5));
+    await act(async () => {
+      await result.current.prepare(request);
+    });
+    await act(async () => {
+      await result.current.sendManifest(result.current.state.manifest!);
+    });
+    await act(async () => {
+      void result.current.prepare(request);
+      void result.current.clear();
+      finishCancel();
+    });
+    expect(prepareSpy).toHaveBeenCalledTimes(1);
+    expect(result.current.state.manifest).toBeNull();
+    expect(result.current.state.preparing).toBe(false);
   });
 
   it('MutationPreviewDialog shows Source: AI Draft badge and security warnings', () => {
