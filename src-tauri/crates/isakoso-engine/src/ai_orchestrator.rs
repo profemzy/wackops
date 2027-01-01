@@ -13,9 +13,9 @@ use isakoso_ai::{
 };
 use isakoso_domain::{
     ActivityEntry, AiAnswerEnd, AiAttachmentSpec, AiConnectionTestResult, AiContextEgressPolicy,
-    AiContextPolicyEntry, AiModelsResult, AiProviderProfile, AiProviderProfileInput, AiSettings,
-    AiStreamEnvelope, AiStreamPayload, ContextId, ErrorDetail, PrepareAiPromptRequest,
-    PreparedPromptManifest, ResourceRef,
+    AiContextPolicyEntry, AiModelsResult, AiProviderProfile, AiProviderProfileInput,
+    AiRequestDetails, AiSettings, AiStreamEnvelope, AiStreamPayload, ContextId, ErrorDetail,
+    PrepareAiPromptRequest, PreparedPromptManifest, ResourceRef,
 };
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -1120,6 +1120,7 @@ impl IsakosoEngine {
                 (cur_seq, partial_all)
             });
 
+            let started = Instant::now();
             let stream_res = provider
                 .stream_chat_completion(
                     &profile,
@@ -1137,9 +1138,63 @@ impl IsakosoEngine {
             drop(tx);
             let (final_seq, partial_text) = forwarder.await.unwrap_or((seq, String::new()));
 
-            let included_atts = manifest.attachments.iter().filter(|a| a.included).count();
-            let redactions = manifest.redaction_stats.total();
-            let corr_id = Uuid::new_v4().to_string();
+            let target = bundle.default_target.as_ref();
+            let attachment_kinds: Vec<String> = manifest
+                .attachments
+                .iter()
+                .filter(|a| a.included)
+                .map(|a| a.kind.clone())
+                .collect();
+            let mut details = AiRequestDetails {
+                target: target.map(|t| format!("{}/{}", t.kind, t.name)),
+                profile_name: profile.name.clone(),
+                model: profile.model.clone(),
+                endpoint_class: profile.endpoint_class,
+                egress_policy: policy,
+                pseudonymized: manifest.scrub_network_and_pii,
+                attachment_kinds,
+                context_bytes: manifest.total_bytes,
+                redactions: manifest.redaction_stats.total(),
+                duration_ms: started.elapsed().as_millis() as u64,
+                end: None,
+                usage: None,
+                citations: None,
+            };
+            let record = |outcome: &str, error: Option<String>, details: AiRequestDetails| {
+                let note = match outcome {
+                    "cancelled" | "failed" => format!(" {outcome}"),
+                    _ => String::new(),
+                };
+                let tokens = details
+                    .usage
+                    .as_ref()
+                    .and_then(|u| u.total_tokens)
+                    .map(|t| format!(", {t} tokens"))
+                    .unwrap_or_default();
+                let _ = storage.record_activity(&ActivityEntry {
+                    id: Uuid::new_v4().to_string(),
+                    timestamp: Utc::now(),
+                    context_id: manifest.context_id.as_str().to_string(),
+                    namespace: target.and_then(|t| t.namespace.clone()),
+                    kind: "AiAssistant".into(),
+                    name: manifest.endpoint_host.clone(),
+                    action: manifest.task_kind.label().into(),
+                    summary: format!(
+                        "{} via '{}' ({}, {:?}){note} - {} attachments, {} bytes, {} redactions{tokens}",
+                        manifest.task_kind.label(),
+                        details.profile_name,
+                        details.model,
+                        details.endpoint_class,
+                        details.attachment_kinds.len(),
+                        details.context_bytes,
+                        details.redactions,
+                    ),
+                    outcome: outcome.into(),
+                    error_message: error,
+                    correlation_id: Uuid::new_v4().to_string(),
+                    ai: Some(details),
+                });
+            };
 
             match stream_res {
                 Ok(outcome) => {
@@ -1163,44 +1218,16 @@ impl IsakosoEngine {
                             Some("The AI server stopped before the answer was done.".to_string())
                         }
                     };
-                    let tok_summary = outcome
-                        .usage
-                        .as_ref()
-                        .and_then(|u| u.total_tokens)
-                        .map(|t| format!(", {t} tokens"))
-                        .unwrap_or_default();
-                    let summary_line = format!(
-                        "{} via '{}' ({}, {:?}) - {} attachments, {} bytes, {} redactions{}",
-                        manifest.task_kind.label(),
-                        profile.name,
-                        profile.model,
-                        profile.endpoint_class,
-                        included_atts,
-                        manifest.total_bytes,
-                        redactions,
-                        tok_summary
-                    );
-                    let _ = storage.record_activity(&ActivityEntry {
-                        id: Uuid::new_v4().to_string(),
-                        timestamp: Utc::now(),
-                        context_id: manifest.context_id.as_str().to_string(),
-                        namespace: bundle
-                            .default_target
-                            .as_ref()
-                            .and_then(|t| t.namespace.clone()),
-                        kind: "AiAssistant".into(),
-                        name: manifest.endpoint_host.clone(),
-                        action: manifest.task_kind.label().into(),
-                        summary: summary_line,
-                        outcome: if incomplete.is_some() {
-                            "partial"
-                        } else {
-                            "succeeded"
-                        }
-                        .into(),
-                        error_message: incomplete,
-                        correlation_id: corr_id,
-                    });
+                    details.duration_ms = outcome.duration_ms;
+                    details.end = Some(outcome.end);
+                    details.usage = outcome.usage.clone();
+                    details.citations = Some(structured.citations.len());
+                    let recorded = if incomplete.is_some() {
+                        "partial"
+                    } else {
+                        "succeeded"
+                    };
+                    record(recorded, incomplete, details);
                     emit(AiStreamEnvelope {
                         stream_id: sid.clone(),
                         manifest_id: manifest.manifest_id.clone(),
@@ -1216,30 +1243,7 @@ impl IsakosoEngine {
                     });
                 }
                 Err(isakoso_ai::AiError::Cancelled) => {
-                    let _ = storage.record_activity(&ActivityEntry {
-                        id: Uuid::new_v4().to_string(),
-                        timestamp: Utc::now(),
-                        context_id: manifest.context_id.as_str().to_string(),
-                        namespace: bundle
-                            .default_target
-                            .as_ref()
-                            .and_then(|t| t.namespace.clone()),
-                        kind: "AiAssistant".into(),
-                        name: manifest.endpoint_host.clone(),
-                        action: manifest.task_kind.label().into(),
-                        summary: format!(
-                            "{} via '{}' ({}) cancelled - {} attachments, {} bytes, {} redactions",
-                            manifest.task_kind.label(),
-                            profile.name,
-                            profile.model,
-                            included_atts,
-                            manifest.total_bytes,
-                            redactions
-                        ),
-                        outcome: "cancelled".into(),
-                        error_message: None,
-                        correlation_id: corr_id,
-                    });
+                    record("cancelled", None, details);
                     emit(AiStreamEnvelope {
                         stream_id: sid.clone(),
                         manifest_id: manifest.manifest_id.clone(),
@@ -1255,38 +1259,20 @@ impl IsakosoEngine {
                 Err(err) => {
                     let state = err.to_request_state();
                     let detail = err.to_error_detail();
+                    let stored = err.stored_message();
                     diagnostics.record(
                         "WARN",
                         "ai",
                         &format!(
                             "AI stream failed ({:?}) on host '{}': {}",
-                            state, manifest.endpoint_host, detail.message
+                            state, manifest.endpoint_host, stored
                         ),
                     );
-                    let _ = storage.record_activity(&ActivityEntry {
-                        id: Uuid::new_v4().to_string(),
-                        timestamp: Utc::now(),
-                        context_id: manifest.context_id.as_str().to_string(),
-                        namespace: bundle
-                            .default_target
-                            .as_ref()
-                            .and_then(|t| t.namespace.clone()),
-                        kind: "AiAssistant".into(),
-                        name: manifest.endpoint_host.clone(),
-                        action: manifest.task_kind.label().into(),
-                        summary: format!(
-                            "{} via '{}' ({}) failed - {} attachments, {} bytes, {} redactions",
-                            manifest.task_kind.label(),
-                            profile.name,
-                            profile.model,
-                            included_atts,
-                            manifest.total_bytes,
-                            redactions
-                        ),
-                        outcome: "failed".into(),
-                        error_message: Some(detail.message.clone()),
-                        correlation_id: corr_id,
-                    });
+                    if let isakoso_ai::AiError::NoAnswer { end, usage, .. } = err {
+                        details.end = Some(end);
+                        details.usage = usage;
+                    }
+                    record("failed", Some(stored), details);
                     emit(AiStreamEnvelope {
                         stream_id: sid.clone(),
                         manifest_id: manifest.manifest_id.clone(),

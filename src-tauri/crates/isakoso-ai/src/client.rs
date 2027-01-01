@@ -843,6 +843,7 @@ impl OpenAiCompatProvider {
             return Err(AiError::NoAnswer {
                 end,
                 output_limit: output_token_limit(profile),
+                usage: final_usage,
             });
         }
         Ok(StreamCompletionOutcome {

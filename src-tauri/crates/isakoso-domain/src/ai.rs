@@ -577,6 +577,28 @@ pub struct AiTokenUsage {
     pub total_tokens: Option<u32>,
 }
 
+/// What Session Activity keeps about an AI request. Never the prompt, the attached data or the
+/// answer (ADR 0003).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiRequestDetails {
+    /// Kind and name of the resource the request was about
+    pub target: Option<String>,
+    pub profile_name: String,
+    pub model: String,
+    pub endpoint_class: AiEndpointClass,
+    pub egress_policy: AiContextEgressPolicy,
+    pub pseudonymized: bool,
+    pub attachment_kinds: Vec<String>,
+    pub context_bytes: usize,
+    pub redactions: usize,
+    pub duration_ms: u64,
+    /// `None` if the request was cancelled or failed before the answer ended
+    pub end: Option<AiAnswerEnd>,
+    pub usage: Option<AiTokenUsage>,
+    pub citations: Option<usize>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum AiStreamPayload {

@@ -142,7 +142,7 @@ Extend `isakoso-diagnostics` before shipping AI egress to close existing blind s
 ## 5. Storage and Auditability (`PRAGMA user_version = 2`)
 
 - `isakoso.db` (`%APPDATA%\Isakoso\isakoso.db`) migrates from `user_version = 1` to `2` adding `ai_profiles` (non-secret metadata only) and `ai_context_policies`, storing `AiSettings` in `preferences` under `key = 'ai_settings'`.
-- `session_activity` records metadata-only AI entries (`kind = "AiAssistant"`, profile/model, endpoint host/class, attachment types, bytes sent, redaction stats, token usage, outcome, correlation ID) and NEVER stores prompts, cluster excerpts, or responses.
+- `session_activity` records metadata-only AI entries (`kind = "AiAssistant"`, profile/model, endpoint host/class, resource kind and name, context policy, pseudonymization, attachment types, context size, redaction count, duration, how the answer ended, token usage, citation count, outcome, correlation ID) and NEVER stores prompts, cluster excerpts, or responses.
 - Active chat messages, staged manifests, and drafts stay strictly in volatile RAM and clear on context switch or app exit.
 - `DiagnosticsStore::export_zip` scrubs `%USERPROFILE%` paths and includes only sanitized AI profile counts/classes and redacted lifecycle logs.
 

@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { act, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, renderHook, screen, waitFor, within } from '@testing-library/react';
 import tauriConf from '../../src-tauri/tauri.conf.json';
 import defaultCaps from '../../src-tauri/capabilities/default.json';
 import { App } from '@/App';
@@ -11,8 +11,10 @@ import { useAiSession } from '@/components/ai/useAiSession';
 import { ResourceInspector } from '@/components/inspector/ResourceInspector';
 import { MutationPreviewDialog } from '@/components/MutationPreviewDialog';
 import { resetApiClient, setApiClientForTesting, type IsakosoApi } from '@/api/client';
+import { ActivityView } from '@/views/ActivityView';
 import { IncidentLensView } from '@/views/IncidentLensView';
 import type {
+  ActivityEntry,
   ActionPreview,
   AiProviderProfile,
   AiSettings,
@@ -1206,6 +1208,69 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
     expect(screen.queryByLabelText('YAML manifest editor')).not.toBeInTheDocument();
     openTab('AI');
     expect(screen.getByLabelText('Ask AI about this resource')).toHaveValue('');
+  });
+
+  it('shows what was sent and how the answer ended for an AI request in Session Activity', async () => {
+    const entry: ActivityEntry = {
+      id: 'new',
+      timestamp: '2026-12-31T02:29:38Z',
+      contextId: 'ctx-1',
+      namespace: 'default',
+      kind: 'AiAssistant',
+      name: '127.0.0.1:11434',
+      action: 'Incident Diagnosis',
+      summary: 'summary line',
+      outcome: 'partial',
+      errorMessage: 'The answer stopped at a token limit (the output limit is 1536).',
+      correlationId: 'corr-1',
+      ai: {
+        target: 'Pod/api-0',
+        profileName: 'Local Ollama',
+        model: 'qwen2.5:14b',
+        endpointClass: 'loopback',
+        egressPolicy: 'ask',
+        pseudonymized: false,
+        attachmentKinds: ['summary', 'helmDiff', 'somethingNew'],
+        contextBytes: 11537,
+        redactions: 7,
+        durationMs: 7900,
+        end: 'tokenLimit',
+        usage: { promptTokens: 4023, completionTokens: 1536, totalTokens: 5559 },
+        citations: 0,
+      },
+    };
+    const noTotal = { promptTokens: 12, completionTokens: 3 };
+    const helm = { ...entry, id: 'helm', action: 'Helm', ai: { ...entry.ai!, target: null, usage: noTotal } };
+    const older = { ...entry, id: 'old', action: 'Question', summary: 'recorded by an older version', ai: null };
+    setApiClientForTesting(buildMinimalMockApi({ listActivity: async () => [entry, helm, older] }));
+    render(<ActivityView activeContext={null} />);
+
+    const row = await screen.findByText('Incident Diagnosis');
+    fireEvent.click(row);
+    fireEvent.click(row);
+    const details = within(screen.getByRole('region', { name: 'Selected activity details' }));
+    for (const text of [
+      'Pod/api-0',
+      'Local · 127.0.0.1:11434',
+      'Summary, Helm changes, somethingNew',
+      'Stopped at a token limit',
+      '7.9s',
+      '4023 in / 1536 out (5559 total)',
+      entry.errorMessage!,
+    ]) {
+      expect(details.getByText(text)).toBeInTheDocument();
+    }
+
+    fireEvent.click(screen.getByText('Helm'));
+    expect(screen.getByText('12 in / 3 out')).toBeInTheDocument();
+    expect(screen.queryByText('About')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByText('Question'));
+    const olderDetails = within(screen.getByRole('region', { name: 'Selected activity details' }));
+    expect(olderDetails.getByText('recorded by an older version')).toBeInTheDocument();
+    fireEvent.click(olderDetails.getByRole('button', { name: 'Close activity details' }));
+    expect(screen.queryByRole('region', { name: 'Selected activity details' })).not.toBeInTheDocument();
+    expect(screen.getByText('Question').closest('tr')).toHaveFocus();
   });
 
   it('sends a typed question as a question, also after a diagnosis', async () => {

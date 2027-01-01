@@ -2,10 +2,11 @@ use chrono::{DateTime, Utc};
 use isakoso_diagnostics::redact_text;
 use isakoso_domain::{
     ActivityEntry, AiAuthMode, AiContextEgressPolicy, AiContextPolicyEntry, AiEndpointClass,
-    AiProviderPreset, AiProviderProfile, AiProxyMode, AiSettings, AiStructuredOutputMode,
-    ContextId, DEFAULT_MAX_OUTPUT_TOKENS, ProjectDefinition, UserPreferences,
+    AiProviderPreset, AiProviderProfile, AiProxyMode, AiRequestDetails, AiSettings,
+    AiStructuredOutputMode, ContextId, DEFAULT_MAX_OUTPUT_TOKENS, ProjectDefinition,
+    UserPreferences,
 };
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -138,6 +139,7 @@ impl AppStorage {
                 COMMIT;",
             )?;
         }
+        Self::add_ai_details_column(conn)?;
         let after_v2: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         // From here a failure must not stop the app from opening its database. The next start
         // tries again.
@@ -149,6 +151,21 @@ impl AppStorage {
             let _ = Self::raise_default_output_limit(conn);
         }
         Ok(())
+    }
+
+    /// Not tied to a schema version, because the later steps may be left for the next start and
+    /// every read and write of the table needs this column.
+    fn add_ai_details_column(conn: &Connection) -> rusqlite::Result<()> {
+        let exists = || conn.column_exists(None, "session_activity", "ai_json");
+        if exists()? {
+            return Ok(());
+        }
+        // Another process may add it at the same time
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        if !exists()? {
+            tx.execute_batch("ALTER TABLE session_activity ADD COLUMN ai_json TEXT")?;
+        }
+        tx.commit()
     }
 
     /// Schema v4: 1536 was the default output limit and could not be edited, so nobody chose it.
@@ -409,10 +426,21 @@ impl AppStorage {
         let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
         let safe_summary = redact_text(&entry.summary);
         let safe_error = entry.error_message.as_deref().map(redact_text);
+        let ai_json = entry
+            .ai
+            .as_ref()
+            .map(|ai| {
+                serde_json::to_string(&AiRequestDetails {
+                    profile_name: redact_text(&ai.profile_name),
+                    model: redact_text(&ai.model),
+                    ..ai.clone()
+                })
+            })
+            .transpose()?;
         conn.execute(
             "INSERT OR REPLACE INTO session_activity
-             (id, timestamp, context_id, namespace, kind, name, action, summary, outcome, error_message, correlation_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+             (id, timestamp, context_id, namespace, kind, name, action, summary, outcome, error_message, correlation_id, ai_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 entry.id,
                 entry.timestamp.to_rfc3339(),
@@ -425,6 +453,7 @@ impl AppStorage {
                 entry.outcome,
                 safe_error,
                 entry.correlation_id,
+                ai_json,
             ],
         )?;
         conn.execute(
@@ -446,7 +475,7 @@ impl AppStorage {
         let effective_limit = limit.clamp(1, MAX_ACTIVITY_ROWS) as i64;
         if let Some(ctx) = context_filter {
             let mut stmt = conn.prepare(
-                "SELECT id, timestamp, context_id, namespace, kind, name, action, summary, outcome, error_message, correlation_id
+                "SELECT id, timestamp, context_id, namespace, kind, name, action, summary, outcome, error_message, correlation_id, ai_json
                  FROM session_activity
                  WHERE context_id = ?1
                  ORDER BY timestamp DESC
@@ -458,7 +487,7 @@ impl AppStorage {
             }
         } else {
             let mut stmt = conn.prepare(
-                "SELECT id, timestamp, context_id, namespace, kind, name, action, summary, outcome, error_message, correlation_id
+                "SELECT id, timestamp, context_id, namespace, kind, name, action, summary, outcome, error_message, correlation_id, ai_json
                  FROM session_activity
                  ORDER BY timestamp DESC
                  LIMIT ?1",
@@ -589,6 +618,9 @@ fn row_to_activity(row: &rusqlite::Row<'_>) -> Result<ActivityEntry, rusqlite::E
         outcome: row.get(8)?,
         error_message: row.get(9)?,
         correlation_id: row.get(10)?,
+        ai: row
+            .get::<_, Option<String>>(11)?
+            .and_then(|json| serde_json::from_str(&json).ok()),
     })
 }
 
@@ -612,6 +644,7 @@ mod tests {
             outcome: "succeeded".into(),
             error_message: Some("token=my-leaked-token-999".into()),
             correlation_id: "corr-1".into(),
+            ai: None,
         };
         store.record_activity(&entry).unwrap();
         let rows = store.list_activity(Some("ctx-a"), 10).unwrap();
@@ -624,6 +657,56 @@ mod tests {
                 .unwrap_or("")
                 .contains("my-leaked-token-999")
         );
+    }
+
+    #[test]
+    fn ai_details_are_kept_and_older_rows_still_load() {
+        let tmp = std::env::temp_dir().join(format!("isakoso-ai-details-{}", Uuid::new_v4()));
+        {
+            let store = AppStorage::open(&tmp).unwrap();
+            let conn = store.conn.lock().unwrap();
+            // As an older version left it, with a later step still to do
+            conn.execute_batch(
+                "ALTER TABLE session_activity DROP COLUMN ai_json;
+                 INSERT INTO session_activity VALUES ('old', '2026-01-01T00:00:00Z', 'ctx-a', NULL,
+                    'AiAssistant', 'host', 'Question', 'summary', 'succeeded', NULL, 'corr');
+                 PRAGMA user_version = 2;",
+            )
+            .unwrap();
+        }
+        let store = AppStorage::open(&tmp).unwrap();
+        let mut entry = store.list_activity(None, 10).unwrap().remove(0);
+        assert!(entry.ai.is_none());
+
+        entry.id = "new".into();
+        entry.timestamp = Utc::now();
+        entry.ai = Some(AiRequestDetails {
+            target: Some("Pod/api-0".into()),
+            profile_name: "Local token=my-leaked-token-999".into(),
+            model: "qwen2.5:14b".into(),
+            endpoint_class: AiEndpointClass::Loopback,
+            egress_policy: AiContextEgressPolicy::Ask,
+            pseudonymized: false,
+            attachment_kinds: vec!["summary".into(), "logs".into()],
+            context_bytes: 11_537,
+            redactions: 7,
+            duration_ms: 7900,
+            end: None,
+            usage: None,
+            citations: None,
+        });
+        store.record_activity(&entry).unwrap();
+        drop(store);
+
+        let store = AppStorage::open(&tmp).unwrap();
+        let rows = store.list_activity(Some("ctx-a"), 10).unwrap();
+        let ai = rows[0].ai.as_ref().unwrap();
+        assert_eq!(ai.attachment_kinds, ["summary", "logs"]);
+        assert_eq!((ai.model.as_str(), ai.duration_ms), ("qwen2.5:14b", 7900));
+        assert!(!ai.profile_name.contains("my-leaked-token-999"));
+        assert!(rows[1].ai.is_none());
+        drop(store);
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
@@ -713,6 +796,7 @@ mod tests {
             outcome: "failed".into(),
             error_message: Some(error.into()),
             correlation_id: "corr-1".into(),
+            ai: None,
         };
         {
             let store = AppStorage::open(&tmp).unwrap();
