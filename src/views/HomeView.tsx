@@ -189,7 +189,7 @@ export function HomeView({
 
   if (!context) {
     return (
-      <div className="main-scroll">
+      <div className="main-scroll home-view">
         <div className="view-header">
           <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
             <BrandMark size={38} variant="tile" />
@@ -275,7 +275,7 @@ export function HomeView({
   const topHygieneRules = podsReadable ? scopedOverview?.topHygieneRules ?? [] : [];
 
   return (
-    <div className="main-scroll">
+    <div className="main-scroll home-view">
       <div className="view-header">
         <div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
@@ -512,7 +512,7 @@ export function HomeView({
       <div className="home-lower-grid">
         {/* Left: Top Active Incidents + Top Hygiene Rules when clear */}
         <section className="card" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          <div className="home-card-head">
             <h2 style={{ margin: 0, fontSize: '0.96rem', display: 'flex', alignItems: 'center', gap: 6 }}>
               <ShieldAlert size={15} aria-hidden="true" />
               Top Active Incidents
@@ -582,9 +582,11 @@ export function HomeView({
                       <div className="incident-row-main">
                         <div className="incident-row-title">
                           <span className="stat-dot hygiene" aria-hidden="true" />
-                          <span>{rule.title}</span>
-                          <span className="status-pill hygiene tabular" style={{ fontSize: '0.7rem', padding: '1px 7px' }}>
-                            {rule.count} {rule.count === 1 ? 'item' : 'items'}
+                          <span className="incident-row-name">
+                            <span>{rule.title}</span>{' '}
+                            <span className="status-pill hygiene tabular" style={{ fontSize: '0.7rem', padding: '1px 7px' }}>
+                              {rule.count} {rule.count === 1 ? 'item' : 'items'}
+                            </span>
                           </span>
                         </div>
                         <div className="incident-row-summary">
@@ -612,12 +614,14 @@ export function HomeView({
                         className={`stat-dot ${inc.severity === 'critical' ? 'danger' : 'warning'}`}
                         aria-hidden="true"
                       />
-                      <span>{inc.title}</span>
-                      {inc.target.namespace && (
-                        <span className="status-pill stale mono" style={{ fontSize: '0.7rem', padding: '1px 6px' }}>
-                          {inc.target.namespace}
-                        </span>
-                      )}
+                      <span className="incident-row-name">
+                        <span>{inc.title}</span>{' '}
+                        {inc.target.namespace && (
+                          <span className="status-pill stale mono" style={{ fontSize: '0.7rem', padding: '1px 6px' }}>
+                            {inc.target.namespace}
+                          </span>
+                        )}
+                      </span>
                     </div>
                     <div className="incident-row-summary">{inc.summary}</div>
                   </div>
@@ -631,7 +635,7 @@ export function HomeView({
         {/* Right: Stacked Warning Events + Session Activity */}
         <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
           <section className="card">
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+            <div className="home-card-head" style={{ marginBottom: 10 }}>
               <h2 style={{ margin: 0, fontSize: '0.96rem', display: 'flex', alignItems: 'center', gap: 6 }}>
                 <AlertTriangle size={15} aria-hidden="true" />
                 Recent Warning Events
@@ -678,9 +682,9 @@ export function HomeView({
                       fontSize: '0.8rem',
                     }}
                   >
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: '4px 8px' }}>
                       <HealthBadge health="warning" label={ev.reason} />
-                      <span className="mono" style={{ color: 'var(--wackops-ink-muted)', fontSize: '0.73rem' }}>
+                      <span className="mono" style={{ minWidth: 0, color: 'var(--wackops-ink-muted)', fontSize: '0.73rem' }}>
                         {ev.involvedKind}/{ev.involvedName} (x{ev.count})
                       </span>
                     </div>
@@ -692,7 +696,7 @@ export function HomeView({
           </section>
 
           <section className="card" style={{ flex: 1 }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+            <div className="home-card-head" style={{ marginBottom: 10 }}>
               <h2 style={{ margin: 0, fontSize: '0.96rem', display: 'flex', alignItems: 'center', gap: 6 }}>
                 <Activity size={15} aria-hidden="true" />
                 Recent Session Activity

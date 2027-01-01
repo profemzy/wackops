@@ -1111,15 +1111,26 @@ textarea {
   gap: 12px;
 }
 
+/* The inspector can leave Home much less space than the window has */
+.home-view {
+  container: home / inline-size;
+}
+
 .home-kpi-grid {
   display: grid;
-  grid-template-columns: repeat(4, minmax(195px, 1fr));
+  grid-template-columns: minmax(0, 1fr);
   gap: 12px;
 }
 
-@media (max-width: 1180px) {
+@container home (min-width: 524px) {
   .home-kpi-grid {
-    grid-template-columns: repeat(2, minmax(220px, 1fr));
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@container home (min-width: 1060px) {
+  .home-kpi-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
   }
 }
 
@@ -1276,8 +1287,9 @@ textarea {
 /* Home Ring Summary + Lower Triage Grid */
 .health-ring-layout {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 14px;
+  gap: 8px 14px;
   margin-top: 6px;
 }
 
@@ -1286,7 +1298,7 @@ textarea {
 }
 
 .health-ring-list {
-  flex: 1;
+  flex: 1 1 112px;
   min-width: 0;
   display: flex;
   flex-direction: column;
@@ -1311,14 +1323,71 @@ textarea {
 
 .home-lower-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(320px, 1fr));
+  grid-template-columns: minmax(0, 1fr);
   gap: 12px;
   align-items: stretch;
+  overflow-wrap: anywhere;
 }
 
-@media (max-width: 1040px) {
+@container home (min-width: 760px) {
   .home-lower-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.home-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 2px 8px;
+}
+
+.home-card-head .card-link-btn {
+  margin-left: -9px;
+}
+
+.home-view .view-scope-subtitle,
+.home-view .state-banner > :first-child {
+  overflow-wrap: anywhere;
+}
+
+.home-lower-grid .status-pill {
+  max-width: 100%;
+  white-space: normal;
+}
+
+/* The pill follows the last word of the title, so neither squeezes the other */
+.home-view .incident-row-title {
+  align-items: baseline;
+}
+
+.incident-row-name {
+  min-width: 0;
+}
+
+.incident-row-name > span:first-child {
+  margin-right: 3px;
+}
+
+.incident-row-name .status-pill {
+  margin-top: 2px;
+  border-radius: 10px;
+}
+
+@container home (max-width: 420px) {
+  .activity-row {
+    flex-wrap: wrap;
+  }
+}
+
+@container home (max-width: 620px) {
+  .state-banner {
+    flex-wrap: wrap;
+  }
+
+  .state-banner > .toolbar-row {
+    max-width: 100%;
   }
 }
 
@@ -1502,6 +1571,10 @@ textarea {
   font-size: 0.84rem;
 }
 
+.state-banner svg {
+  flex-shrink: 0;
+}
+
 .state-banner.danger {
   background: var(--wackops-danger-bg);
   color: var(--wackops-danger-text);
@@ -1577,7 +1650,7 @@ textarea {
   display: grid;
   flex: 1 1 480px;
   min-width: 0;
-  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr));
   gap: 10px 20px;
 }
 
