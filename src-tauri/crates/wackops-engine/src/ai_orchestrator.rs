@@ -9,7 +9,7 @@ use uuid::Uuid;
 use wackops_ai::client::{MAX_OUTPUT_TOKENS, NetworkGuardContext, output_token_limit};
 use wackops_ai::context::{
     ContextAttachmentInput, StagedPromptBundle, build_staged_prompt, conversation_text,
-    format_deduplicated_logs, parse_and_verify_analysis,
+    format_deduplicated_logs, parse_and_verify_analysis, refer_to_answer,
 };
 use wackops_ai::credentials::{
     ApiKeySecret, delete_secret_async, load_secret_async, store_secret_async,
@@ -498,6 +498,7 @@ impl WackOpsEngine {
 
         // Gather & sanitize attachments strictly in Rust
         let mut att_inputs: Vec<ContextAttachmentInput> = Vec::new();
+        let mut user_prompt = req.user_prompt.clone();
         let mut default_target: Option<ResourceRef> = None;
 
         for (idx, spec) in req.attachments.into_iter().enumerate() {
@@ -953,12 +954,13 @@ impl WackOpsEngine {
                     });
                 }
                 AiAttachmentSpec::Conversation { turns } => {
+                    user_prompt = refer_to_answer(&user_prompt, turns.len());
                     att_inputs.push(ContextAttachmentInput {
                         id: format!("conversation-{idx}"),
                         label: "Earlier questions and answers".into(),
                         kind: "conversation".into(),
                         priority: 1,
-                        raw_text: conversation_text(&turns, settings.max_context_tokens),
+                        raw_text: conversation_text(&turns),
                         raw_json: None,
                         log_seqs: Vec::new(),
                         event_reasons: Vec::new(),
@@ -980,7 +982,7 @@ impl WackOpsEngine {
             is_prod,
             &settings,
             scrub_pii,
-            &req.user_prompt,
+            &user_prompt,
             att_inputs,
             &disabled_set,
             default_target,

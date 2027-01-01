@@ -128,6 +128,14 @@ export interface ResourceQuestionSpec extends Pick<AiPlaybook, 'taskKind' | 'pro
   logs?: LogSource;
 }
 
+/** A question with what was added to it, so that the next one can build on it. */
+export interface AskedQuestion {
+  question: ResourceQuestionSpec;
+  extraAttachments: AiAttachmentSpec[];
+  includeYaml: boolean;
+  followsUp: boolean;
+}
+
 interface ResourceQuestion {
   target: ResourceRef;
   detail: ResourceDetail | null;

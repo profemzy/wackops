@@ -35,7 +35,7 @@ import { AiAnalysisCard, formatShellCommand } from '@/components/ai/AiAnalysisCa
 import { useAiSession } from '@/components/ai/useAiSession';
 import { AiPlaybooks } from '@/components/ai/AiPlaybooks';
 import { AiConversation } from '@/components/ai/AiConversation';
-import { buildResourceQuestion, type ResourceQuestionSpec } from '@/components/ai/evidence';
+import { buildResourceQuestion, type AskedQuestion } from '@/components/ai/evidence';
 import { playbooksFor, type AiPlaybook, type LogSource } from '@/components/ai/playbooks';
 import { GpuDetailsCard } from './GpuDetailsCard';
 import { YamlViewer } from './YamlViewer';
@@ -67,14 +67,6 @@ export interface InspectorAiTrigger {
   /** Include the connected resources. */
   neighbors?: boolean;
   extraAttachments?: AiAttachmentSpec[];
-}
-
-/** A question with what was added to it, so that the next one can build on it. */
-interface AskedQuestion {
-  question: ResourceQuestionSpec;
-  extraAttachments: AiAttachmentSpec[];
-  includeYaml: boolean;
-  followsUp: boolean;
 }
 
 interface ResourceInspectorProps {
@@ -333,7 +325,10 @@ export function ResourceInspector({
     const asked = { question: { taskKind, prompt, neighbors }, extraAttachments, includeYaml: true, followsUp: false };
     setAiPromptInput(prompt);
     setAiAsked(asked);
-    void aiSession.prepare(() => buildResourceQuestion({ ...asked, target, detail: null, generation: effectiveAiGen }));
+    void aiSession.prepare(async () => ({
+      ...(await buildResourceQuestion({ ...asked, target, detail: null, generation: effectiveAiGen })),
+      asked,
+    }));
   }, [aiReady, target, aiTrigger, effectiveAiGen, aiSession]);
 
   if (!target) return null;
@@ -390,7 +385,10 @@ export function ResourceInspector({
     setAiPromptInput(asked.question.prompt);
     setAiAsked(asked);
     void aiSession.prepare(
-      () => buildResourceQuestion({ ...asked, target: resolvedRef, detail, generation: effectiveAiGen }),
+      async () => ({
+        ...(await buildResourceQuestion({ ...asked, target: resolvedRef, detail, generation: effectiveAiGen })),
+        asked,
+      }),
       { mode: asked.followsUp ? 'followUp' : 'new' },
     );
   };
@@ -409,16 +407,17 @@ export function ResourceInspector({
     });
   // Keeps the connections and the choice of logs, and reads them again
   const askFollowUp = (prompt: string) => {
-    const extra = aiAsked?.extraAttachments ?? [];
+    const base = aiSession.state.asked ?? aiAsked;
+    const extra = base?.extraAttachments ?? [];
     const shown = extra.find((a) => a.kind === 'podLogs');
     askResource({
       question: {
         taskKind: 'askQuestion',
         prompt,
-        neighbors: aiAsked?.question.neighbors,
+        neighbors: base?.question.neighbors,
         logs: shown?.container
           ? { container: shown.container, previous: shown.previous ?? false }
-          : aiAsked?.question.logs,
+          : base?.question.logs,
       },
       extraAttachments: extra.filter((a) => a.kind !== 'podLogs'),
       includeYaml: true,

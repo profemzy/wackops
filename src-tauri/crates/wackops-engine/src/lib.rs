@@ -5276,13 +5276,17 @@ mod tests {
                 generation: gen1,
                 task_kind: AiTaskKind::AskQuestion,
                 profile_id: Some(prof.id.clone()),
-                user_prompt: "And now?".into(),
+                user_prompt: "Is [IP_1] up now?".into(),
                 attachments: vec![conversation.unwrap()],
                 disabled_attachment_ids: Vec::new(),
                 scrub_network_and_pii: None,
             })
             .await
             .unwrap();
+        assert_eq!(
+            follow_up.user_prompt_redacted,
+            "Is [IP_1 of answer 1] up now?"
+        );
         let sent = &follow_up.attachments[0];
         assert!(sent.included && sent.kind == "conversation");
         assert!(sent.redacted_preview.starts_with("Question 1: Why?"));

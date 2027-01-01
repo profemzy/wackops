@@ -762,8 +762,12 @@ describe('ready-made questions in the details panel', () => {
       await waitFor(() => expect(box()).toHaveValue(''));
       expect(screen.getByText(first)).toHaveClass('ai-question');
 
-      fireEvent.click(next.getByRole('button', { name: 'Is the Service up?' }));
+      const button = next.getByRole('button', { name: 'Is the Service up?' });
+      button.focus();
+      fireEvent.click(button);
       await screen.findByText('It is not.');
+      // The button is gone, but not the place of the keyboard
+      expect(within(earlier()!).getByText(first)).toHaveFocus();
       expect(asked[1]).toMatchObject({ taskKind: 'askQuestion', userPrompt: 'Is the Service up?' });
       expect(kinds(asked[1]!)).toEqual([
         'resourceSummary',
@@ -823,10 +827,29 @@ describe('ready-made questions in the details panel', () => {
       type('Never mind');
       await waitFor(() => expect(asked).toHaveLength(2));
       ask('Cancel');
+      // The answer is back, also after it was to be replaced
+      expect(screen.getByText('One.')).toBeInTheDocument();
+      expect(earlier()).not.toBeInTheDocument();
+      ask('Regenerate');
+      await waitFor(() => expect(asked).toHaveLength(3));
+      expect(screen.queryByText('One.')).not.toBeInTheDocument();
+      ask('Cancel');
+      expect(screen.getByText('One.')).toBeInTheDocument();
       hold = Promise.resolve();
-      expect(within(earlier()!).getByText('One.')).toBeInTheDocument();
       type('And now?');
       await screen.findByText('Two.');
+      expect(turnsOf(asked[3])!.map((t) => t.answer)).toEqual(['One.']);
+    });
+
+    it('keeps the conversation if an answer could not be replaced', async () => {
+      const failed = { type: 'error', state: 'error', error: { code: 'X', message: 'gone' }, partialText: '' };
+      const { asked } = await start(chat(completed('One.'), failed as unknown as Payload, completed('Three.')));
+      fireEvent.click(await screen.findByRole('button', { name: /Why does it crash/ }));
+      await screen.findByText('One.');
+      ask('Regenerate');
+      await screen.findByText(/gone/);
+      type('And now?');
+      await screen.findByText('Three.');
       expect(turnsOf(asked[2])!.map((t) => t.answer)).toEqual(['One.']);
     });
 
@@ -840,7 +863,9 @@ describe('ready-made questions in the details panel', () => {
       expect(screen.queryByText(/Ask next:/)).not.toBeInTheDocument();
       type('Shorter please');
       await screen.findByText('Two.');
-      expect(turnsOf(asked[1])!.map((t) => t.answer.trim())).toEqual(['It panics.\n\n### Ask next door\nOK']);
+      expect(turnsOf(asked[1])!.map((t) => t.answer.trim())).toEqual([
+        'It panics.\n\n### Ask next door\nOK\n\n(This answer is incomplete.)',
+      ]);
     });
 
     it('reads the logs that the first question was about again', async () => {
@@ -855,6 +880,9 @@ describe('ready-made questions in the details panel', () => {
       });
       await screen.findByText('One.');
       expect(fetchPodLogs).not.toHaveBeenCalled();
+      // Also if the text box was emptied by hand before
+      fireEvent.change(box(), { target: { value: 'x' } });
+      fireEvent.change(box(), { target: { value: '' } });
       type('Is it better now?');
       await screen.findByText('Two.');
       expect(fetchPodLogs.mock.calls).toEqual([['ctx-1', 'shop', 'api-0', 'proxy', false, true, 200]]);
@@ -880,6 +908,16 @@ describe('ready-made questions in the details panel', () => {
       await waitFor(() => expect(asked).toHaveLength(3));
       expect(asked[2]).toMatchObject({ userPrompt: 'And now?', scrubNetworkAndPii: asked[1]!.scrubNetworkAndPii });
       expect(asked[1]!.scrubNetworkAndPii).toBe(true);
+      // Also after a question that was not sent
+      fireEvent.click(await screen.findByRole('button', { name: 'Dismiss' }));
+      type('And then?');
+      await waitFor(() => expect(asked).toHaveLength(4));
+      expect(asked[3]).toMatchObject({ userPrompt: 'And then?', scrubNetworkAndPii: true });
+      // A new conversation has the default again
+      fireEvent.click(await screen.findByRole('button', { name: 'Dismiss' }));
+      ask(/Why does it crash/);
+      await waitFor(() => expect(asked).toHaveLength(5));
+      expect(asked[4]!.scrubNetworkAndPii).toBeUndefined();
     });
   });
 

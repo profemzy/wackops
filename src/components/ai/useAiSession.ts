@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { getApi } from '@/api/client';
+import type { AskedQuestion } from './evidence';
 import type {
   AiAnalysisStructuredResult,
   AiAnswerEnd,
+  AiAttachmentSpec,
   AiConversationTurn,
   AiStreamEnvelope,
   AiTokenUsage,
@@ -19,6 +21,10 @@ export interface AiSessionState {
   question: string | null;
   /** Earlier questions and answers that the current question follows up on, oldest first. */
   turns: AiConversationTurn[];
+  /** What a follow-up continues if the current question has no answer. */
+  kept: AiConversationTurn[];
+  /** How the evidence for the question was chosen, if it is about a resource. */
+  asked: AskedQuestion | null;
   preparing: boolean;
   /** What the answer would need but could not be read. */
   gaps: string[];
@@ -39,6 +45,8 @@ export interface AiSessionState {
 const INITIAL_STATE: AiSessionState = {
   question: null,
   turns: [],
+  kept: [],
+  asked: null,
   preparing: false,
   gaps: [],
   manifest: null,
@@ -61,20 +69,27 @@ interface BuiltRequest {
   request: PrepareAiPromptRequest;
   gaps: string[];
   question: string;
+  asked?: AskedQuestion;
 }
 
 /** The suggested questions become buttons when the answer is complete. */
 export function withoutSuggestedQuestions(answer: string): string {
-  return answer.replace(/(^|\n)(#{1,6} *|\*\*)ask next[:* ]*(\n[\s\S]*)?$/i, '');
+  return answer.replace(/(^|\n)(#{1,6} *|\*\*)ask next( questions)?[:* ]*(\n[\s\S]*)?$/i, '');
 }
+
+const answerOf = ({ result, streamText }: AiSessionState) =>
+  (result?.rawMarkdown || withoutSuggestedQuestions(streamText)).trim();
 
 /** The conversation with the current answer, if there is one. */
-function withCurrentAnswer({ turns, question, result, streamText }: AiSessionState): AiConversationTurn[] {
-  const answer = result?.rawMarkdown || withoutSuggestedQuestions(streamText);
-  return question && answer.trim() ? [...turns, { question, answer }] : turns;
+function conversationOf(state: AiSessionState): AiConversationTurn[] {
+  const answer = answerOf(state);
+  if (!state.question || !answer) return state.kept;
+  const note = state.answerEnd === 'finished' ? '' : '\n\n(This answer is incomplete.)';
+  return [...state.turns, { question: state.question, answer: answer + note }];
 }
 
-export function useAiSession(contextId: ContextId | null, generation: Generation) {
+/** `subject` is what the questions are about. Another one starts over. */
+export function useAiSession(contextId: ContextId | null, generation: Generation, subject = '') {
   const [state, setState] = useState<AiSessionState>(INITIAL_STATE);
   const streamIdRef = useRef<string | null>(null);
   const lastRequestRef = useRef<PrepareAiPromptRequest | null>(null);
@@ -82,6 +97,10 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
   const activeGenRef = useRef<Generation>(generation);
   const runSeqRef = useRef(0);
   const stateRef = useRef(state);
+  /** The last answer and its request, which come back if the next question is cancelled. */
+  const answeredRef = useRef<{ state: AiSessionState; request: PrepareAiPromptRequest | null } | null>(null);
+  /** The user's choice to hide names and addresses holds for the whole conversation. */
+  const scrubRef = useRef<boolean | null | undefined>(undefined);
   stateRef.current = state;
 
   activeContextRef.current = contextId;
@@ -96,17 +115,24 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
     setState((prev) => (prev.streaming ? { ...prev, streaming: false } : prev));
   }, []);
 
-  // Cancel stream and clear volatile AI state on context switch or unmount
-  const prevCtxRef = useRef<ContextId | null>(contextId);
+  const clear = useCallback(async () => {
+    runSeqRef.current += 1;
+    lastRequestRef.current = null;
+    answeredRef.current = null;
+    scrubRef.current = undefined;
+    setState(INITIAL_STATE);
+    await stopStream();
+  }, [stopStream]);
+
+  // Cancel stream and clear volatile AI state when the context or subject changes
+  const subjectKey = `${contextId}\n${subject}`;
+  const prevSubjectRef = useRef(subjectKey);
   useEffect(() => {
-    if (prevCtxRef.current !== contextId) {
-      prevCtxRef.current = contextId;
-      runSeqRef.current += 1;
-      void stopStream();
-      lastRequestRef.current = null;
-      setState(INITIAL_STATE);
+    if (prevSubjectRef.current !== subjectKey) {
+      prevSubjectRef.current = subjectKey;
+      void clear();
     }
-  }, [contextId, stopStream]);
+  }, [subjectKey, clear]);
 
   useEffect(() => {
     return () => {
@@ -220,8 +246,12 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
     ) => {
       const seq = ++runSeqRef.current;
       const before = stateRef.current;
-      const previous = lastRequestRef.current;
-      const turns = mode === 'new' ? [] : mode === 'followUp' ? withCurrentAnswer(before) : before.turns;
+      if (answerOf(before)) {
+        answeredRef.current = { state: { ...before, streaming: false }, request: lastRequestRef.current };
+      }
+      const kept = mode === 'new' ? [] : conversationOf(before);
+      const turns = mode === 'same' ? before.turns : kept;
+      if (mode === 'new') scrubRef.current = undefined;
       lastRequestRef.current = mode === 'same' && typeof request !== 'function' ? request : null;
       await stopStream();
       if (seq !== runSeqRef.current) return null;
@@ -229,8 +259,9 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
         ...prev,
         preparing: true,
         turns,
+        kept,
         // The manifest of an earlier question must not be sent in place of this one
-        ...(mode === 'same' ? {} : { manifest: null, gaps: [], question: null }),
+        ...(mode === 'same' ? {} : { manifest: null, gaps: [], question: null, asked: null }),
         result: null,
         streamText: '',
         errorState: null,
@@ -245,21 +276,21 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
         if (mode === 'same' && typeof request !== 'function') {
           req = request;
         } else {
-          const built =
+          const built: BuiltRequest =
             typeof request === 'function' ? await request() : { request, gaps: [], question: request.userPrompt };
           if (seq !== runSeqRef.current) return null;
-          setState((prev) => ({ ...prev, gaps: built.gaps, question: built.question }));
-          req = built.request;
-          if (turns.length > 0) {
-            req = {
-              ...req,
-              // The user's choice to hide names and addresses holds for the whole conversation
-              scrubNetworkAndPii: req.scrubNetworkAndPii ?? previous?.scrubNetworkAndPii,
-              attachments: [...req.attachments.filter((a) => a.kind !== 'conversation'), { kind: 'conversation', turns }],
-            };
-          }
+          const { gaps, question, asked = null } = built;
+          setState((prev) => ({ ...prev, gaps, question, asked }));
+          const attachments: AiAttachmentSpec[] = built.request.attachments.filter((a) => a.kind !== 'conversation');
+          if (turns.length > 0) attachments.push({ kind: 'conversation', turns });
+          req = {
+            ...built.request,
+            attachments,
+            scrubNetworkAndPii: built.request.scrubNetworkAndPii ?? scrubRef.current,
+          };
           lastRequestRef.current = req;
         }
+        scrubRef.current = req.scrubNetworkAndPii;
         const manifest = await getApi().prepareAiPrompt(req);
         if (seq !== runSeqRef.current) return null;
         setState((prev) => ({
@@ -351,20 +382,16 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
     [prepare],
   );
 
-  /** Drops the question that is being prepared, and keeps the conversation. */
+  /** Drops the question that is being prepared. The answer before it comes back. */
   const cancelQuestion = useCallback(async () => {
+    const answered = answeredRef.current;
+    if (!answered) return clear();
     runSeqRef.current += 1;
-    lastRequestRef.current = null;
-    setState((prev) => ({ ...INITIAL_STATE, turns: prev.turns }));
+    lastRequestRef.current = answered.request;
+    scrubRef.current ||= answered.request?.scrubNetworkAndPii;
+    setState({ ...answered.state, preparing: false });
     await stopStream();
-  }, [stopStream]);
-
-  const clear = useCallback(async () => {
-    runSeqRef.current += 1;
-    lastRequestRef.current = null;
-    setState(INITIAL_STATE);
-    await stopStream();
-  }, [stopStream]);
+  }, [clear, stopStream]);
 
   const lastRequest = useCallback(() => lastRequestRef.current, []);
 

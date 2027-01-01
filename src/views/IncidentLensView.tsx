@@ -82,7 +82,7 @@ export function IncidentLensView({
 }: IncidentLensViewProps) {
   const aiReady = aiAvailability === 'ready';
   const effectiveAiGen = aiGeneration ?? generation;
-  const aiSession = useAiSession(context?.id ?? null, effectiveAiGen);
+  const aiSession = useAiSession(context?.id ?? null, effectiveAiGen, scopeLabel(scope));
   const [state, setState] = useState<RequestState>('idle');
   const [report, setReport] = useState<IncidentReport | null>(null);
   const [error, setError] = useState<ErrorDetail | null>(null);
