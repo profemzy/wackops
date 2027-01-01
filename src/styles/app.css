@@ -1347,8 +1347,14 @@ textarea {
   margin-left: -9px;
 }
 
-.home-view .view-scope-subtitle {
+.home-view .view-scope-subtitle,
+.home-view .state-banner > :first-child {
   overflow-wrap: anywhere;
+}
+
+.home-lower-grid .status-pill {
+  max-width: 100%;
+  white-space: normal;
 }
 
 /* The pill follows the last word of the title, so neither squeezes the other */
@@ -1365,10 +1371,8 @@ textarea {
 }
 
 .incident-row-name .status-pill {
-  max-width: 100%;
   margin-top: 2px;
   border-radius: 10px;
-  white-space: normal;
 }
 
 @container home (max-width: 420px) {
