@@ -5295,6 +5295,9 @@ mod tests {
         let text = |i: usize| check.attachments[i].redacted_preview.as_str();
         assert!(text(0).starts_with("Scope: All namespaces\nKubernetes: v"));
         assert!(text(0).contains("\nNodes: ") && !text(0).contains("could not be read"));
+        for attachment in &check.attachments {
+            assert!(!attachment.redacted_preview.contains("[REDACTED"));
+        }
         assert!(
             text(1).starts_with("Found: ") && text(1).contains("\nActive now:\n- [Critical] [")
         );
@@ -5302,7 +5305,14 @@ mod tests {
         // A follow-up carries the conversation as the interface sends it, without secrets
         let conversation = serde_json::from_value(serde_json::json!({
             "kind": "conversation",
-            "turns": [{ "question": "Why?", "answer": "It uses password=hunter2secret" }]
+            "turns": [{
+                "question": "Why?",
+                "answer": "[IP_2] uses password=hunter2secret",
+                "hiddenNames": [
+                    { "placeholder": "[IP_1]", "value": "10.9.9.7" },
+                    { "placeholder": "[IP_2]", "value": "10.9.9.9" }
+                ]
+            }]
         }));
         let follow_up = engine
             .prepare_ai_prompt(PrepareAiPromptRequest {
@@ -5310,7 +5320,7 @@ mod tests {
                 generation: gen1,
                 task_kind: AiTaskKind::AskQuestion,
                 profile_id: Some(prof.id.clone()),
-                user_prompt: "Is [IP_1] up now?".into(),
+                user_prompt: "Is [IP_2] or 10.9.9.9 up now, or 10.9.9.8 [Log L4]?".into(),
                 attachments: vec![conversation.unwrap()],
                 disabled_attachment_ids: Vec::new(),
                 scrub_network_and_pii: None,
@@ -5319,11 +5329,12 @@ mod tests {
             .unwrap();
         assert_eq!(
             follow_up.user_prompt_redacted,
-            "Is [IP_1 of answer 1] up now?"
+            "Is [IP_2] or [IP_2] up now, or [IP_3] [a log line of answer 1]?"
         );
         let sent = &follow_up.attachments[0];
         assert!(sent.included && sent.kind == "conversation");
         assert!(sent.redacted_preview.starts_with("Question 1: Why?"));
+        assert!(sent.redacted_preview.contains("[IP_2] uses"));
         assert!(!sent.redacted_preview.contains("hunter2secret"));
 
         // 4. Context switch purges staged manifests immediately
@@ -5377,7 +5388,7 @@ mod tests {
                 generation,
                 task_kind: wackops_domain::AiTaskKind::DiagnoseIncident,
                 profile_id: None,
-                user_prompt: "Is it healthy?".into(),
+                user_prompt: "Is it healthy? It runs at 10.0.0.7.".into(),
                 attachments: Vec::new(),
                 disabled_attachment_ids: Vec::new(),
                 scrub_network_and_pii: None,
@@ -6043,6 +6054,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_draft_has_the_real_value_of_a_placeholder_that_is_no_valid_yaml() {
+        let (last, _) = ask_ai(concat!(
+            r#"data: {"choices":[{"delta":{"content":"Set it.\n```yaml\napiVersion: v1\nkind: Node\nmetadata:\n  name: w\nspec:\n  podCIDR: [IP_1]/32\n```"},"finish_reason":"stop"}]}"#,
+            "\n\n"
+        ))
+        .await;
+        let wackops_domain::AiStreamPayload::Completed { result, .. } = last else {
+            panic!("{last:?}");
+        };
+        assert!(result.raw_markdown.contains("podCIDR: [IP_1]/32"));
+        let draft = serde_json::to_string(&result.drafts).unwrap();
+        assert!(draft.contains("podCIDR: 10.0.0.7/32"), "{draft}");
+    }
+
+    #[tokio::test]
     async fn only_a_finished_ai_answer_is_recorded_as_succeeded() {
         use wackops_domain::{AiAnswerEnd, AiStreamPayload};
         for (body, outcome, expected) in [
@@ -6177,13 +6203,29 @@ mod tests {
                 generation,
                 task_kind: wackops_domain::AiTaskKind::AskQuestion,
                 profile_id: None,
-                user_prompt: "Is it healthy?".into(),
+                user_prompt: "Is it healthy? It calls 10.0.0.7 and db.shop.svc.".into(),
                 attachments: vec![attachment(target.clone())],
                 disabled_attachment_ids: Vec::new(),
-                scrub_network_and_pii: Some(true),
+                scrub_network_and_pii: None,
             })
             .await
             .unwrap();
+
+        // The real names are only for the screen
+        let hidden = |placeholder: &str, value: &str| {
+            let is = |n: &&wackops_domain::HiddenName| n.placeholder == placeholder;
+            manifest.hidden_names.iter().find(is).unwrap().value == value
+        };
+        assert!(hidden("[IP_1]", "10.0.0.7") && hidden("[HOST_1]", "db.shop.svc"));
+        {
+            let staged = engine.staged_manifests.read().await;
+            let bundle = &staged[&manifest.manifest_id].bundle;
+            let sent = format!("{}{}", bundle.system_prompt, bundle.user_message);
+            assert!(sent.contains("It calls [IP_1] and [HOST_1]."));
+            for name in &manifest.hidden_names {
+                assert!(!sent.contains(&name.value), "{}", name.placeholder);
+            }
+        }
 
         let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
         let emit = move |event: wackops_domain::AiStreamEnvelope| {
