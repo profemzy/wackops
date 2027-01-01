@@ -58,7 +58,7 @@ impl AppStorage {
     pub fn open_or_import(
         data_dir: &Path,
         legacy_data_dir: &Path,
-        import_key: &dyn Fn(&str) -> Result<(), String>,
+        import_key: &dyn Fn(&str) -> Result<bool, String>,
     ) -> Result<(Self, bool), StorageError> {
         fs::create_dir_all(data_dir)?;
         let imported = Self::import(
@@ -82,7 +82,7 @@ impl AppStorage {
     fn import(
         legacy: &Path,
         db_path: &Path,
-        import_key: &dyn Fn(&str) -> Result<(), String>,
+        import_key: &dyn Fn(&str) -> Result<bool, String>,
     ) -> Result<bool, StorageError> {
         if db_path.exists() {
             Self::remove_unfinished_imports(db_path);
@@ -135,7 +135,7 @@ impl AppStorage {
     fn copy_database(
         from: &Path,
         to: &Path,
-        import_key: &dyn Fn(&str) -> Result<(), String>,
+        import_key: &dyn Fn(&str) -> Result<bool, String>,
     ) -> Result<(), StorageError> {
         let source = Connection::open_with_flags(
             from,
@@ -148,10 +148,15 @@ impl AppStorage {
             return Err(StorageError::LegacyLocked);
         }
         let profiles = Self::profiles_with_key(&target)?;
-        target.close().map_err(|(_, err)| err)?;
         for (id, _) in &profiles {
-            import_key(id).map_err(StorageError::KeyImport)?;
+            if !import_key(id).map_err(StorageError::KeyImport)? {
+                target.execute(
+                    "UPDATE ai_profiles SET has_api_key = 0, key_last4 = NULL, key_updated_at = NULL WHERE id = ?1",
+                    [id],
+                )?;
+            }
         }
+        target.close().map_err(|(_, err)| err)?;
         // The old app may be open and have moved a profile to another server in the meantime
         if Self::profiles_with_key(&source)? != profiles {
             return Err(StorageError::LegacyChanged);
@@ -784,14 +789,14 @@ mod tests {
         assert!(old_dir.join("isakoso.db-wal").metadata().unwrap().len() > 0);
 
         let (store, imported) =
-            AppStorage::open_or_import(&new_dir, &old_dir, &|_| Ok(())).unwrap();
+            AppStorage::open_or_import(&new_dir, &old_dir, &|_| Ok(true)).unwrap();
         assert!(imported);
         assert_eq!(store.load_preferences().unwrap().zoom_percent, 140);
         store.save_preferences(&with_zoom(90)).unwrap();
         drop(store);
 
         let (store, imported) =
-            AppStorage::open_or_import(&new_dir, &old_dir, &|_| Ok(())).unwrap();
+            AppStorage::open_or_import(&new_dir, &old_dir, &|_| Ok(true)).unwrap();
         assert!(!imported, "newer data must not be replaced");
         assert_eq!(store.load_preferences().unwrap().zoom_percent, 90);
         drop(store);
@@ -826,6 +831,7 @@ mod tests {
                     auth_mode_json, proxy_mode_json, structured_output_mode, has_api_key,
                     created_at, updated_at)
                  VALUES ('keyed', '', '', 'https://a', '', '', '', '', '', 1, '', ''),
+                        ('lost-key', '', '', 'https://a', '', '', '', '', '', 1, '', ''),
                         ('no-key', '', '', 'https://a', '', '', '', '', '', 0, '', '');",
             )
             .unwrap();
@@ -839,7 +845,7 @@ mod tests {
             old_app
                 .execute("UPDATE ai_profiles SET base_url = 'https://b'", [])
                 .unwrap();
-            Ok(())
+            Ok(true)
         };
         assert!(AppStorage::open_or_import(&new_dir, &old_dir, &moved_meanwhile).is_err());
         assert_eq!(files(), 0);
@@ -848,12 +854,16 @@ mod tests {
         let import = |id: &str| {
             assert!(!new_dir.join(DB_FILE).exists(), "keys come first");
             keys.lock().unwrap().push(id.to_string());
-            Ok(())
+            Ok(id == "keyed")
         };
         for _ in 0..2 {
             AppStorage::open_or_import(&new_dir, &old_dir, &import).unwrap();
         }
-        assert_eq!(*keys.lock().unwrap(), ["keyed"]);
+        assert_eq!(*keys.lock().unwrap(), ["keyed", "lost-key"]);
+        let copy = Connection::open(new_dir.join(DB_FILE)).unwrap();
+        let with_key = AppStorage::profiles_with_key(&copy).unwrap();
+        assert_eq!(with_key, [("keyed".into(), "https://b".into())]);
+        drop(copy);
         drop(old_app);
         let _ = fs::remove_dir_all(&root);
     }
@@ -869,12 +879,12 @@ mod tests {
             .execute_batch("CREATE TABLE t (x); BEGIN EXCLUSIVE;")
             .unwrap();
         // Another program keeps it locked: this must end, because there is no window yet
-        assert!(AppStorage::open_or_import(&new_dir, &old_dir, &|_| Ok(())).is_err());
+        assert!(AppStorage::open_or_import(&new_dir, &old_dir, &|_| Ok(true)).is_err());
         assert_eq!(files(), 0);
 
         legacy.execute_batch("COMMIT").unwrap();
         assert!(
-            AppStorage::open_or_import(&new_dir, &old_dir, &|_| Ok(()))
+            AppStorage::open_or_import(&new_dir, &old_dir, &|_| Ok(true))
                 .unwrap()
                 .1
         );
@@ -883,7 +893,7 @@ mod tests {
         let partial = new_dir.join(format!("{IMPORT_PREFIX}1"));
         fs::write(&partial, "x").unwrap();
         assert!(
-            !AppStorage::open_or_import(&new_dir, &old_dir, &|_| Ok(()))
+            !AppStorage::open_or_import(&new_dir, &old_dir, &|_| Ok(true))
                 .unwrap()
                 .1
         );

@@ -2,7 +2,7 @@
 
 ## 1. Product Identity and Visual Direction
 
-WackOps is a Windows desktop Kubernetes operations console whose official display title string is `WackOps - Kubernetes & AI Operations`.
+WackOps is a desktop Kubernetes operations console whose official display title string is `WackOps - Kubernetes & AI Operations`.
 The visual language is named **Warm Precision**.
 Warm Precision pairs tactile architectural calm with high-density engineering clarity so on-call operators can inspect complex clusters for hours without glare, visual fatigue, or ambiguous state signals.
 
@@ -102,7 +102,7 @@ The Read-Only and Write Mode switch in the top command bar is a primary operatio
 
 ## 4. Typography and Unicode Fidelity
 
-All fonts are bundled locally inside the Windows desktop application using `@fontsource` packages licensed under the SIL Open Font License 1.1 so the interface renders identically on air-gapped networks with zero remote CDN fetches.
+All fonts are bundled locally inside the desktop application using `@fontsource` packages licensed under the SIL Open Font License 1.1 so the interface renders identically on air-gapped networks with zero remote CDN fetches.
 
 - UI Sans: `@fontsource/ibm-plex-sans` paired with `@fontsource/noto-sans` fallback so that names from a cluster with accents and other diacritics render correctly.
 - Monospace: `@fontsource/jetbrains-mono` for YAML manifests, container logs, names, and digests.

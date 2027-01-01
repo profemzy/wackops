@@ -24,6 +24,12 @@ url.workspace = true
 uuid.workspace = true
 zeroize.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3.7"
+
+[target.'cfg(not(any(windows, target_os = "macos")))'.dependencies]
+keyring = { version = "3.6", default-features = false, features = ["crypto-rust", "sync-secret-service"] }
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Credentials"] }
 

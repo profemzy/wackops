@@ -307,7 +307,7 @@ pub fn normalize_base_url(raw: &str) -> Result<Url, AiError> {
     }
     if !url.username().is_empty() || url.password().is_some() {
         return Err(AiError::InvalidConfig(
-            "Base URL must not embed credentials. Store API keys in Windows Credential Manager via the API Key field."
+            "Base URL must not embed credentials. Enter the API key in the API Key field."
                 .into(),
         ));
     }

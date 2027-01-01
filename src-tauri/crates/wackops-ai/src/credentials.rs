@@ -5,10 +5,8 @@ use std::sync::Mutex;
 use zeroize::Zeroizing;
 
 pub const MAX_API_KEY_BYTES: usize = 2048;
-#[cfg(any(windows, test))]
 const TARGET_PREFIX: &str = "com.wackops.desktop/ai-profile/";
 /// Used before the product was renamed.
-#[cfg(any(windows, test))]
 const LEGACY_TARGET_PREFIX: &str = "app.isakoso.desktop/ai-profile/";
 
 /// Secret wrapper backed by `Zeroizing<String>`.
@@ -63,8 +61,9 @@ pub trait SecretStore: Send + Sync {
     fn delete_secret(&self, profile_id: &str) -> Result<(), AiError>;
     /// Takes over the key that was saved before the product was renamed. Only for a profile that
     /// was copied at the same moment: later on, the old key may belong to another server.
-    fn import_legacy_secret(&self, _profile_id: &str) -> Result<(), AiError> {
-        Ok(())
+    /// Returns whether there was one.
+    fn import_legacy_secret(&self, _profile_id: &str) -> Result<bool, AiError> {
+        Ok(false)
     }
 }
 
@@ -135,7 +134,6 @@ impl SecretStore for InMemorySecretStore {
     }
 }
 
-#[cfg(any(windows, test))]
 fn target_names(profile_id: &str) -> Result<(String, String), AiError> {
     let trimmed = profile_id.trim();
     if trimmed.is_empty()
@@ -145,7 +143,7 @@ fn target_names(profile_id: &str) -> Result<(String, String), AiError> {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
     {
         return Err(AiError::InvalidConfig(
-            "Invalid AI profile identifier for Credential Manager.".into(),
+            "Invalid AI profile identifier.".into(),
         ));
     }
     Ok((
@@ -155,18 +153,17 @@ fn target_names(profile_id: &str) -> Result<(String, String), AiError> {
 }
 
 /// The system's own storage for secrets, addressed by full target name.
-#[cfg(any(windows, test))]
 trait CredentialVault: Send + Sync {
+    /// Whether the app saved keys here before it was renamed.
+    const HAS_LEGACY_KEYS: bool;
     fn write(&self, target: &str, secret: &ApiKeySecret) -> Result<(), AiError>;
     fn read(&self, target: &str) -> Result<Option<ApiKeySecret>, AiError>;
     /// Succeeds if there is nothing to delete.
     fn delete(&self, target: &str) -> Result<(), AiError>;
 }
 
-#[cfg(any(windows, test))]
 struct VaultSecretStore<V>(V);
 
-#[cfg(any(windows, test))]
 impl<V: CredentialVault> SecretStore for VaultSecretStore<V> {
     fn store_secret(&self, profile_id: &str, secret: &ApiKeySecret) -> Result<(), AiError> {
         let (target, _) = target_names(profile_id)?;
@@ -180,16 +177,21 @@ impl<V: CredentialVault> SecretStore for VaultSecretStore<V> {
 
     fn delete_secret(&self, profile_id: &str) -> Result<(), AiError> {
         let (target, legacy) = target_names(profile_id)?;
-        self.0.delete(&legacy)?;
+        if V::HAS_LEGACY_KEYS {
+            self.0.delete(&legacy)?;
+        }
         self.0.delete(&target)
     }
 
-    fn import_legacy_secret(&self, profile_id: &str) -> Result<(), AiError> {
+    fn import_legacy_secret(&self, profile_id: &str) -> Result<bool, AiError> {
+        if !V::HAS_LEGACY_KEYS {
+            return Ok(false);
+        }
         let (target, legacy) = target_names(profile_id)?;
         // A key that is already here belongs to an earlier copy of the profile, so it must go
         match self.0.read(&legacy)? {
-            Some(secret) => self.0.write(&target, &secret),
-            None => self.0.delete(&target),
+            Some(secret) => self.0.write(&target, &secret).map(|()| true),
+            None => self.0.delete(&target).map(|()| false),
         }
     }
 }
@@ -222,6 +224,8 @@ fn to_wide_null(s: &str) -> Vec<u16> {
 
 #[cfg(windows)]
 impl CredentialVault for WindowsCredentialManager {
+    const HAS_LEGACY_KEYS: bool = true;
+
     fn write(&self, target: &str, secret: &ApiKeySecret) -> Result<(), AiError> {
         use windows_sys::Win32::Foundation::GetLastError;
         use windows_sys::Win32::Security::Credentials::{
@@ -318,15 +322,105 @@ impl CredentialVault for WindowsCredentialManager {
     }
 }
 
+#[cfg(target_os = "macos")]
+struct Keychain;
+
+#[cfg(target_os = "macos")]
+impl Keychain {
+    const ACCOUNT: &str = "wackops-ai";
+
+    /// `None` if there is no such entry.
+    fn found<T>(result: security_framework::base::Result<T>) -> Result<Option<T>, AiError> {
+        const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
+        match result {
+            Ok(value) => Ok(Some(value)),
+            Err(err) if err.code() == ERR_SEC_ITEM_NOT_FOUND => Ok(None),
+            Err(err) => Err(AiError::Credential(format!("macOS Keychain failed: {err}"))),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl CredentialVault for Keychain {
+    const HAS_LEGACY_KEYS: bool = false;
+
+    fn write(&self, target: &str, secret: &ApiKeySecret) -> Result<(), AiError> {
+        use security_framework::passwords::set_generic_password;
+        let raw = secret.expose_secret().as_bytes();
+        Self::found(set_generic_password(target, Self::ACCOUNT, raw))?
+            .ok_or_else(|| AiError::Credential("macOS Keychain did not store the key.".into()))
+    }
+
+    fn read(&self, target: &str) -> Result<Option<ApiKeySecret>, AiError> {
+        use security_framework::passwords::{PasswordOptions, generic_password};
+        let options = PasswordOptions::new_generic_password(target, Self::ACCOUNT);
+        let Some(bytes) = Self::found(generic_password(options))? else {
+            return Ok(None);
+        };
+        let bytes = Zeroizing::new(bytes);
+        let raw = std::str::from_utf8(&bytes).map_err(|_| {
+            AiError::Credential("Stored key in macOS Keychain is not valid UTF-8.".into())
+        })?;
+        ApiKeySecret::new(raw.to_string()).map(Some)
+    }
+
+    fn delete(&self, target: &str) -> Result<(), AiError> {
+        use security_framework::passwords::delete_generic_password;
+        Self::found(delete_generic_password(target, Self::ACCOUNT)).map(|_| ())
+    }
+}
+
+/// The Secret Service, such as GNOME Keyring or KWallet.
+#[cfg(not(any(windows, target_os = "macos")))]
+struct SecretService;
+
+#[cfg(not(any(windows, target_os = "macos")))]
+impl SecretService {
+    fn entry(target: &str) -> Result<keyring::Entry, AiError> {
+        keyring::Entry::new(target, "wackops-ai").map_err(Self::error)
+    }
+
+    fn error(err: keyring::Error) -> AiError {
+        AiError::Credential(format!(
+            "The system keyring failed: {err}. WackOps needs a running and unlocked keyring, such as GNOME Keyring or KWallet."
+        ))
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+impl CredentialVault for SecretService {
+    const HAS_LEGACY_KEYS: bool = false;
+
+    fn write(&self, target: &str, secret: &ApiKeySecret) -> Result<(), AiError> {
+        Self::entry(target)?
+            .set_password(secret.expose_secret())
+            .map_err(Self::error)
+    }
+
+    fn read(&self, target: &str) -> Result<Option<ApiKeySecret>, AiError> {
+        match Self::entry(target)?.get_password() {
+            Ok(raw) => ApiKeySecret::new(raw).map(Some),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(err) => Err(Self::error(err)),
+        }
+    }
+
+    fn delete(&self, target: &str) -> Result<(), AiError> {
+        match Self::entry(target)?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(err) => Err(Self::error(err)),
+        }
+    }
+}
+
 pub fn default_secret_store() -> std::sync::Arc<dyn SecretStore> {
     #[cfg(windows)]
-    {
-        std::sync::Arc::new(VaultSecretStore(WindowsCredentialManager))
-    }
-    #[cfg(not(windows))]
-    {
-        std::sync::Arc::new(InMemorySecretStore::new())
-    }
+    let vault = WindowsCredentialManager;
+    #[cfg(target_os = "macos")]
+    let vault = Keychain;
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let vault = SecretService;
+    std::sync::Arc::new(VaultSecretStore(vault))
 }
 
 #[cfg(test)]
@@ -354,6 +448,8 @@ mod tests {
     }
 
     impl CredentialVault for FakeVault {
+        const HAS_LEGACY_KEYS: bool = true;
+
         fn write(&self, target: &str, secret: &ApiKeySecret) -> Result<(), AiError> {
             self.entries
                 .lock()
@@ -390,7 +486,7 @@ mod tests {
         let store = VaultSecretStore(FakeVault::default());
         store.0.write(OLD, &key("key-for-server-a")).unwrap();
         assert_eq!(loaded(&store), None, "not without an import");
-        store.import_legacy_secret("p").unwrap();
+        assert!(store.import_legacy_secret("p").unwrap());
         assert_eq!(loaded(&store).as_deref(), Some("key-for-server-a"));
 
         // The old app is still used, and moves its own profile to another server
@@ -404,7 +500,7 @@ mod tests {
     fn importing_again_replaces_what_an_earlier_import_left() {
         let store = VaultSecretStore(FakeVault::default());
         store.store_secret("p", &key("key-for-server-c")).unwrap();
-        store.import_legacy_secret("p").unwrap();
+        assert!(!store.import_legacy_secret("p").unwrap());
         assert_eq!(loaded(&store), None, "there is no key to import");
 
         let stuck = VaultSecretStore(FakeVault {
@@ -433,10 +529,12 @@ mod tests {
         assert!(stuck.delete_secret("p").is_err());
     }
 
-    #[cfg(windows)]
+    /// Uses the real key store. Outside Windows it can be locked or ask the user, so it only runs
+    /// with `--ignored`.
+    #[cfg_attr(not(windows), ignore)]
     #[test]
-    fn windows_credential_manager_round_trip_and_cleanup() {
-        let store = VaultSecretStore(WindowsCredentialManager);
+    fn system_key_store_round_trip_and_cleanup() {
+        let store = default_secret_store();
         let test_profile = format!("test-unit-{}", uuid::Uuid::new_v4());
         let secret = ApiKeySecret::new("sk-wackops-credman-roundtrip-9876".into()).unwrap();
 

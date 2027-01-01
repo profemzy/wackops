@@ -18,10 +18,10 @@ use wackops_ai::{
     classify_url_static, enforce_scheme_policy, is_production_context_name, normalize_base_url,
 };
 use wackops_domain::{
-    ActivityEntry, AiAnswerEnd, AiAttachmentSpec, AiConnectionTestResult, AiContextEgressPolicy,
-    AiContextPolicyEntry, AiModelsResult, AiProviderProfile, AiProviderProfileInput,
-    AiRequestDetails, AiSettings, AiStreamEnvelope, AiStreamPayload, ContextId, ErrorDetail,
-    PrepareAiPromptRequest, PreparedPromptManifest, ResourceRef,
+    ActivityEntry, AiAnswerEnd, AiAttachmentSpec, AiAuthMode, AiConnectionTestResult,
+    AiContextEgressPolicy, AiContextPolicyEntry, AiModelsResult, AiProviderProfile,
+    AiProviderProfileInput, AiRequestDetails, AiSettings, AiStreamEnvelope, AiStreamPayload,
+    ContextId, ErrorDetail, PrepareAiPromptRequest, PreparedPromptManifest, ResourceRef,
 };
 
 pub(crate) const MANIFEST_TTL: Duration = Duration::from_secs(300);
@@ -108,9 +108,7 @@ impl WackOpsEngine {
             }
         } else if let Some(id) = &given_id {
             // The ID of a deleted profile, whose key may still be there
-            delete_secret_async(Arc::clone(&self.ai_secrets), id.clone())
-                .await
-                .map_err(|e| e.to_error_detail())?;
+            self.delete_ai_key(id, false).await?;
         }
         let id = existing
             .as_ref()
@@ -169,11 +167,36 @@ impl WackOpsEngine {
         Ok(profile)
     }
 
+    fn ai_key_is_recorded(&self, profile_id: &str) -> Result<bool, ErrorDetail> {
+        self.storage
+            .get_ai_profile(profile_id)
+            .map(|profile| profile.is_some_and(|p| p.has_api_key))
+            .map_err(|e| ErrorDetail::new("STORAGE_ERROR", e.to_string(), None, false, None))
+    }
+
+    /// An unrecorded key is never used. Failing to remove one must not block profiles without a key
+    /// on a computer that has no usable key store.
+    async fn delete_ai_key(&self, profile_id: &str, recorded: bool) -> Result<(), ErrorDetail> {
+        match delete_secret_async(Arc::clone(&self.ai_secrets), profile_id.to_string()).await {
+            Err(err) if recorded => Err(err.to_error_detail()),
+            Err(err) => {
+                self.diagnostics.record(
+                    "WARN",
+                    "ai",
+                    &format!(
+                        "Could not check for a leftover API key of profile '{profile_id}': {err}"
+                    ),
+                );
+                Ok(())
+            }
+            Ok(()) => Ok(()),
+        }
+    }
+
     pub async fn delete_ai_profile(&self, profile_id: &str) -> Result<(), ErrorDetail> {
         // Keep the profile if its key cannot be removed, so that the operator can try again
-        delete_secret_async(Arc::clone(&self.ai_secrets), profile_id.to_string())
-            .await
-            .map_err(|e| e.to_error_detail())?;
+        let recorded = self.ai_key_is_recorded(profile_id)?;
+        self.delete_ai_key(profile_id, recorded).await?;
         self.storage
             .delete_ai_profile(profile_id)
             .map_err(|e| ErrorDetail::new("STORAGE_ERROR", e.to_string(), None, false, None))?;
@@ -217,7 +240,7 @@ impl WackOpsEngine {
         self.diagnostics.record(
             "INFO",
             "ai",
-            &format!("Stored API key in Windows Credential Manager for profile '{profile_id}'."),
+            &format!("Stored API key in the system key store for profile '{profile_id}'."),
         );
 
         self.storage
@@ -232,9 +255,8 @@ impl WackOpsEngine {
         &self,
         profile_id: &str,
     ) -> Result<AiProviderProfile, ErrorDetail> {
-        delete_secret_async(Arc::clone(&self.ai_secrets), profile_id.to_string())
-            .await
-            .map_err(|e| e.to_error_detail())?;
+        let recorded = self.ai_key_is_recorded(profile_id)?;
+        self.delete_ai_key(profile_id, recorded).await?;
 
         self.storage
             .update_ai_profile_key_metadata(profile_id, false, None, None)
@@ -243,7 +265,7 @@ impl WackOpsEngine {
         self.diagnostics.record(
             "INFO",
             "ai",
-            &format!("Cleared API key from Windows Credential Manager for profile '{profile_id}'."),
+            &format!("Cleared API key from the system key store for profile '{profile_id}'."),
         );
 
         self.storage
@@ -317,9 +339,15 @@ impl WackOpsEngine {
                 })
         };
         let profile = read()?;
-        let secret = load_secret_async(Arc::clone(&self.ai_secrets), profile.id.clone())
-            .await
-            .map_err(|e| e.to_error_detail())?;
+        // A key that is not recorded may have been left behind for another server
+        let uses_key = profile.has_api_key && profile.auth_mode != AiAuthMode::None;
+        let secret = if uses_key {
+            load_secret_async(Arc::clone(&self.ai_secrets), profile.id.clone())
+                .await
+                .map_err(|e| e.to_error_detail())?
+        } else {
+            None
+        };
         let now = read()?;
         if now.base_url != profile.base_url || now.updated_at != profile.updated_at {
             return Err(ErrorDetail::new(
@@ -330,8 +358,15 @@ impl WackOpsEngine {
                 Some("Try again.".into()),
             ));
         }
-        // A key that is not recorded may have been left behind for another server
-        let secret = secret.filter(|_| profile.has_api_key);
+        if uses_key && secret.is_none() {
+            return Err(ErrorDetail::new(
+                "AI_KEY_MISSING",
+                "The saved API key of this profile is no longer in the system key store, so nothing was sent.",
+                None,
+                false,
+                Some("Enter the key again in Settings.".into()),
+            ));
+        }
         Ok((profile, secret))
     }
 

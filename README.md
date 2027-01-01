@@ -2,7 +2,7 @@
 
 By InfoTitans ([wackops.com](https://wackops.com) | [infotitans.com](https://infotitans.com)).
 
-Native Windows desktop Kubernetes operations workbench built with Rust, Tauri 2, and React/TypeScript (WebView2).
+Native desktop Kubernetes operations workbench built with Rust, Tauri 2, and React/TypeScript.
 
 ## Core Principles
 
@@ -18,7 +18,7 @@ Native Windows desktop Kubernetes operations workbench built with Rust, Tauri 2,
 
 ```text
 src/                             React 19 + TypeScript (strict) + Vite UI
-src-tauri/                       Tauri 2 native Windows host and Cargo workspace
+src-tauri/                       Tauri 2 native host and Cargo workspace
   crates/wackops-domain/         Pure domain models, RequestState, IPC DTOs
   crates/wackops-kube/           Multi-file kubeconfig, kube-rs/rustls client, Helm v3, RBAC, mutations
   crates/wackops-engine/         Per-context isolated engine, generation guards, fuzzy search, demo sandbox
@@ -69,7 +69,7 @@ It installs next to the old app as a separate program.
 - On the first start, WackOps copies your settings, Projects, AI profiles with their API keys, and Session Activity from the old app, and the window layout.
   The old folder, `%APPDATA%\Isakoso`, stays as a backup.
   Changes that you make in the old app after that are not copied.
-- Deleting an API key in WackOps, or moving its profile to another server, also deletes the old copy in Windows Credential Manager.
+- Deleting an API key in WackOps, or moving its profile to another server, also deletes the copy that the old app saved in Windows Credential Manager.
 - After you have checked that everything is there, uninstall the old app.
   Its data folder stays until you delete it.
   Early versions saved the output of failed Pod commands there, so delete the folder when you no longer need the backup.
