@@ -24,3 +24,6 @@ tokio-util.workspace = true
 tracing.workspace = true
 url.workspace = true
 uuid.workspace = true
+
+[dev-dependencies]
+tokio-tungstenite = "0.30"

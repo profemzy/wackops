@@ -1890,11 +1890,7 @@ impl IsakosoEngine {
             let msg = status
                 .message
                 .unwrap_or_else(|| "Command exited with non-zero status".to_string());
-            let detail_msg = if output.trim().is_empty() {
-                msg
-            } else {
-                format!("{msg}\n{output}")
-            };
+            // Session Activity is saved to disk, so it gets the exit status but never the output.
             self.record_exec_activity(
                 context_id,
                 namespace,
@@ -1904,8 +1900,13 @@ impl IsakosoEngine {
                 &activity_id,
                 &correlation_id,
                 "failed",
-                Some(&detail_msg),
+                Some(&msg),
             );
+            let detail_msg = if output.trim().is_empty() {
+                msg
+            } else {
+                format!("{msg}\n{output}")
+            };
             return Err(ErrorDetail::new(
                 "EXEC_NONZERO_EXIT",
                 detail_msg,
@@ -3770,6 +3771,71 @@ mod tests {
         assert_eq!(activity.len(), 2);
         assert!(activity.iter().any(|a| a.action == "Exec" && a.outcome == "blocked"));
         assert!(activity.iter().any(|a| a.action == "Exec" && a.outcome == "succeeded"));
+    }
+
+    /// Serves one pod exec over WebSocket: prints `stdout`, then exits with code 3.
+    async fn serve_failing_exec(listener: TcpListener, stdout: &'static str) {
+        use futures::SinkExt;
+        use tokio_tungstenite::tungstenite::{
+            Message,
+            handshake::server::{Request, Response},
+        };
+
+        let (stream, _) = listener.accept().await.unwrap();
+        #[allow(clippy::result_large_err)]
+        let accept_v5 = |_: &Request, mut res: Response| {
+            res.headers_mut().insert(
+                "sec-websocket-protocol",
+                "v5.channel.k8s.io".parse().unwrap(),
+            );
+            Ok(res)
+        };
+        let mut ws = tokio_tungstenite::accept_hdr_async(stream, accept_v5)
+            .await
+            .unwrap();
+        let status = serde_json::json!({
+            "kind": "Status",
+            "apiVersion": "v1",
+            "metadata": {},
+            "status": "Failure",
+            "reason": "NonZeroExitCode",
+            "message": "command terminated with non-zero exit code: exit status 3"
+        });
+        for (channel, payload) in [(1u8, stdout.to_string()), (3u8, status.to_string())] {
+            let frame = [&[channel], payload.as_bytes()].concat();
+            ws.send(Message::Binary(frame.into())).await.unwrap();
+        }
+        let _ = ws.close(None).await;
+    }
+
+    #[tokio::test]
+    async fn failed_exec_output_reaches_the_operator_but_not_session_activity() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(serve_failing_exec(listener, "customer row 4471"));
+
+        let engine = IsakosoEngine::new_for_test();
+        engine.enable_demo_mode().await;
+        let ctx = ContextId::new(DEMO_CTX_PRIMARY);
+        engine.demo_clusters.write().await.remove(&ctx);
+        let client = Client::try_from(kube::Config::new(url.parse().unwrap())).unwrap();
+        engine.contexts.write().await.get_mut(&ctx).unwrap().client = Some(client);
+        engine.set_write_mode(ctx.clone(), true, None).await;
+
+        let err = engine
+            .exec_pod_command(&ctx, "payments", "api-0", None, vec!["report".into()])
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "EXEC_NONZERO_EXIT");
+        assert!(err.message.contains("customer row 4471"));
+
+        let activity = engine.list_activity(Some(ctx.as_str()), 10);
+        assert_eq!(activity.len(), 1);
+        assert_eq!(activity[0].outcome, "failed");
+        assert_eq!(
+            activity[0].error_message.as_deref(),
+            Some("command terminated with non-zero exit code: exit status 3")
+        );
     }
 
     #[tokio::test]
