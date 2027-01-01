@@ -17,8 +17,8 @@ use wackops_domain::{
     HelmRevisionDiff, HomeOverview, IncidentReport, LogBatch, LogLine, MutationRequest,
     NamespaceScope, PortForwardInfo, PrepareAiPromptRequest, PreparedPromptManifest,
     ProjectDefinition, RbacCheckRequest, RbacCheckResult, ResourceDetail, ResourceRef,
-    ResourceSummary, ScopedResponse, SearchResultItem, StorageProblem, UserPreferences,
-    WriteModeState,
+    ResourceSummary, ScopedResponse, SearchResultItem, SimulatedChange, StorageProblem,
+    UserPreferences, WriteModeState,
 };
 use wackops_engine::WackOpsEngine;
 
@@ -337,6 +337,15 @@ async fn get_blast_radius(
     preview_id: String,
 ) -> Result<Option<BlastRadius>, ErrorDetail> {
     state.engine.get_blast_radius(&preview_id).await
+}
+
+#[tauri::command]
+async fn simulate_change(
+    state: State<'_, AppState>,
+    target: ResourceRef,
+    change: SimulatedChange,
+) -> Result<BlastRadius, ErrorDetail> {
+    state.engine.simulate_change(&target, change).await
 }
 
 #[tauri::command]
@@ -733,6 +742,7 @@ pub fn run() {
             get_write_mode,
             preview_mutation,
             get_blast_radius,
+            simulate_change,
             execute_mutation,
             fetch_pod_logs,
             start_log_stream,

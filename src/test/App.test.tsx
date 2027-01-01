@@ -398,6 +398,7 @@ function buildMockApi(options?: { offline?: boolean }): WackOpsApi {
       reason: null,
     }),
     getBlastRadius: async () => null,
+    simulateChange: async () => ({ facts: [], warnings: [], affected: [], unread: [], namespace: null }),
     previewMutation: async (req) => ({
       previewId: 'p1',
       contextId: req.contextId,

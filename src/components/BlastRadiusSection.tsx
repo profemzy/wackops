@@ -1,13 +1,13 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { AlertTriangle, ArrowRight } from 'lucide-react';
 import { getApi } from '@/api/client';
-import type { AffectedObject, BlastRadius } from '@/types/ipc';
+import type { AffectedObject, BlastRadius, ResourceRef } from '@/types/ipc';
 
 const SHOWN = 6;
 
-type State =
-  | { previewId: string; status: 'ready'; radius: BlastRadius | null }
-  | { previewId: string; status: 'failed'; error: string };
+export type RadiusState =
+  | { question: string; status: 'ready'; radius: BlastRadius | null }
+  | { question: string; status: 'failed'; error: string };
 
 function errorText(err: unknown): string {
   return typeof err === 'object' && err && 'message' in err
@@ -15,36 +15,60 @@ function errorText(err: unknown): string {
     : String(err);
 }
 
-/** What else a previewed change affects. It only informs, and never holds up the change. */
-export function BlastRadiusSection({ previewId }: { previewId: string }) {
-  const [state, setState] = useState<State | null>(null);
+/** `null` while the answer to this question is not there yet. */
+export function useBlastRadius(
+  question: string | null,
+  load: () => Promise<BlastRadius | null>,
+): RadiusState | null {
+  const [state, setState] = useState<RadiusState | null>(null);
 
   useEffect(() => {
+    if (question === null) return undefined;
     let current = true;
-    getApi()
-      .getBlastRadius(previewId)
-      .then(
-        (radius) => current && setState({ previewId, status: 'ready', radius }),
-        (err) => current && setState({ previewId, status: 'failed', error: errorText(err) }),
-      );
+    load().then(
+      (radius) => current && setState({ question, status: 'ready', radius }),
+      (err) => current && setState({ question, status: 'failed', error: errorText(err) }),
+    );
     return () => {
       current = false;
     };
-  }, [previewId]);
+  }, [question, load]);
 
-  const shown = state?.previewId === previewId ? state : null;
-  if (shown?.status === 'ready' && !shown.radius) return null;
+  return state?.question === question ? state : null;
+}
+
+/** What else a previewed change affects. It only informs, and never holds up the change. */
+export function BlastRadiusSection({ previewId }: { previewId: string }) {
+  const load = useCallback(() => getApi().getBlastRadius(previewId), [previewId]);
+  const state = useBlastRadius(previewId, load);
+  if (state?.status === 'ready' && !state.radius) return null;
 
   return (
     <section className="blast-radius" aria-labelledby="blast-radius-title">
       <h2 id="blast-radius-title">What else it affects</h2>
-      <p role="status" className="blast-radius-note">
-        {!shown && 'Checking...'}
-        {shown?.status === 'failed' && `Could not be checked: ${shown.error}`}
-        {shown?.status === 'ready' && shown.radius && summaryOf(shown.radius)}
-      </p>
-      {shown?.status === 'ready' && shown.radius && <Result key={previewId} radius={shown.radius} />}
+      <BlastRadiusReport state={state} />
     </section>
+  );
+}
+
+export function BlastRadiusReport({
+  state,
+  onSelect,
+}: {
+  state: RadiusState | null;
+  onSelect?: (ref: ResourceRef) => void;
+}) {
+  return (
+    <>
+      <p role="status" className="blast-radius-note">
+        {!state && 'Checking...'}
+        {state?.status === 'failed' && `Could not be checked: ${state.error}`}
+        {state?.status === 'ready' && state.radius && summaryOf(state.radius)}
+      </p>
+      {state?.status === 'ready' && state.radius && (
+        <Result key={state.question} radius={state.radius} onSelect={onSelect} />
+      )}
+    </>
   );
 }
 
@@ -64,7 +88,7 @@ function rank({ isLoss, resource }: AffectedObject): number {
   return (isLoss ? 0 : 2) + (resource.kind === 'Pod' ? 1 : 0);
 }
 
-function Result({ radius }: { radius: BlastRadius }) {
+function Result({ radius, onSelect }: { radius: BlastRadius; onSelect?: (ref: ResourceRef) => void }) {
   const [expanded, setExpanded] = useState(false);
   const listRef = useRef<HTMLUListElement>(null);
   const sorted = [...radius.affected].sort((a, b) => rank(a) - rank(b));
@@ -104,9 +128,15 @@ function Result({ radius }: { radius: BlastRadius }) {
                 <ArrowRight size={14} aria-hidden="true" />
               )}
               <span>
-                <span className="mono">
-                  {resource.kind}/{resource.name}
-                </span>
+                {onSelect ? (
+                  <button type="button" className="card-link-btn mono" onClick={() => onSelect(resource)}>
+                    {resource.kind}/{resource.name}
+                  </button>
+                ) : (
+                  <span className="mono">
+                    {resource.kind}/{resource.name}
+                  </span>
+                )}
                 {radius.namespace === null && resource.namespace && ` in ${resource.namespace}`}: {effect}
               </span>
             </li>

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { BrainCircuit, List, Maximize2, Network, RefreshCw, ZoomIn, ZoomOut } from 'lucide-react';
+import { AlertTriangle, ArrowRight, BrainCircuit, List, Maximize2, Network, RefreshCw, ZoomIn, ZoomOut } from 'lucide-react';
 import { getApi } from '@/api/client';
+import { BlastRadiusReport, useBlastRadius } from '@/components/BlastRadiusSection';
 import { HealthBadge } from '@/components/StatusBadge';
 import { RequestStateBanner } from '@/components/RequestStateBanner';
 import type {
@@ -14,6 +15,7 @@ import type {
   NamespaceScope,
   RequestState,
   ResourceRef,
+  SimulatedChange,
 } from '@/types/ipc';
 import { allowsNumericCount, scopeLabel } from '@/types/ipc';
 
@@ -101,6 +103,12 @@ function compactCardName(name: string, maxLen = 25): string {
   const keepStart = maxLen - keepEnd - 1;
   return `${name.slice(0, keepStart)}…${name.slice(-keepEnd)}`;
 }
+
+const SIMULATIONS: Array<{ change: SimulatedChange; label: string; kinds?: string[] }> = [
+  { change: 'delete', label: 'Delete' },
+  { change: 'restart', label: 'Restart', kinds: ['Deployment', 'StatefulSet', 'DaemonSet'] },
+  { change: 'scaleToZero', label: 'Scale to 0', kinds: ['Deployment', 'StatefulSet'] },
+];
 
 interface PositionedNode {
   node: GraphNode;
@@ -194,6 +202,7 @@ export function DependencyMapView({
   const [showAllNodes, setShowAllNodes] = useState(false);
   const [viewMode, setViewMode] = useState<'graph' | 'list'>('graph');
   const [selectedNode, setSelectedNode] = useState<GraphNode | null>(null);
+  const [simulated, setSimulated] = useState<{ node: GraphNode; change: SimulatedChange } | null>(null);
 
   const canvasRef = useRef<HTMLDivElement>(null);
   const dragRef = useRef<{ x: number; y: number; panX: number; panY: number } | null>(null);
@@ -504,19 +513,37 @@ export function DependencyMapView({
     return () => el.removeEventListener('wheel', onCanvasWheel);
   }, [state, graph, viewMode]);
 
-  const buildNodeResourceRef = (node: GraphNode): ResourceRef | null => {
-    if (!context) return null;
-    return {
-      contextId: context.id,
-      apiVersion: node.apiVersion || guessApiVersion(node.kind),
-      kind: node.kind,
-      plural: node.plural || guessPlural(node.kind),
-      namespace: node.namespace,
-      name: node.name,
-      uid: node.uid,
-      resourceVersion: null,
-    };
-  };
+  const contextId = context?.id;
+  const buildNodeResourceRef = useCallback(
+    (node: GraphNode): ResourceRef | null =>
+      contextId === undefined
+        ? null
+        : {
+            contextId,
+            apiVersion: node.apiVersion || guessApiVersion(node.kind),
+            kind: node.kind,
+            plural: node.plural || guessPlural(node.kind),
+            namespace: node.namespace,
+            name: node.name,
+            uid: node.uid,
+            resourceVersion: null,
+          },
+    [contextId],
+  );
+
+  // It ends when another node is selected or the map is read again
+  const change = simulated && simulated.node === selectedNode ? simulated.change : null;
+  const simulate = useCallback(async () => {
+    const ref = selectedNode && buildNodeResourceRef(selectedNode);
+    return ref && change ? getApi().simulateChange(ref, change) : null;
+  }, [selectedNode, change, buildNodeResourceRef]);
+  const radius = useBlastRadius(change && selectedNode ? `${contextId}|${selectedNode.uid}|${change}` : null, simulate);
+  const affected = useMemo(() => {
+    const found = change && radius?.status === 'ready' ? radius.radius : null;
+    return found && new Map(found.affected.map((a) => [a.resource.uid, a]));
+  }, [change, radius]);
+  const isPartOfChange = (uid: string) => selectedNode?.uid === uid || Boolean(affected?.has(uid));
+  const markedCount = affected ? displayedNodes.filter((n) => affected.has(n.uid)).length : 0;
 
   const openNodeInInspector = (node: GraphNode) => {
     const ref = buildNodeResourceRef(node);
@@ -681,6 +708,7 @@ export function DependencyMapView({
                 displayedNodes.map((node) => {
                   const deg = degreeByUid.get(node.uid) ?? 0;
                   const isSel = selectedNode?.uid === node.uid;
+                  const effect = affected?.get(node.uid);
                   return (
                     <button
                       key={node.uid}
@@ -700,6 +728,16 @@ export function DependencyMapView({
                         <div className="incident-row-summary">
                           {node.statusLabel} · {deg} {deg === 1 ? 'edge' : 'edges'}
                         </div>
+                        {effect && (
+                          <div className={`map-effect${effect.isLoss ? ' loss' : ''}`}>
+                            {effect.isLoss ? (
+                              <AlertTriangle size={13} role="img" aria-label="Loss" />
+                            ) : (
+                              <ArrowRight size={13} aria-hidden="true" />
+                            )}
+                            In the simulation: {effect.effect}
+                          </div>
+                        )}
                       </div>
                       <HealthBadge health={node.health} label={node.statusLabel} />
                     </button>
@@ -812,8 +850,9 @@ export function DependencyMapView({
                       const t = layout.positioned.get(edge.targetUid);
                       if (!s || !t) return null;
                       const meta = EDGE_LABELS[edge.edgeKind];
-                      const highlighted =
-                        selectedNode && (edge.sourceUid === selectedNode.uid || edge.targetUid === selectedNode.uid);
+                      const highlighted = affected
+                        ? isPartOfChange(edge.sourceUid) && isPartOfChange(edge.targetUid)
+                        : selectedNode && (edge.sourceUid === selectedNode.uid || edge.targetUid === selectedNode.uid);
                       const goingRight = s.x <= t.x;
                       const sx = goingRight ? s.x + CARD_W : s.x;
                       const sy = s.y + CARD_H / 2;
@@ -926,7 +965,8 @@ export function DependencyMapView({
                             (e.sourceUid === selectedNode.uid && e.targetUid === node.uid) ||
                             (e.targetUid === selectedNode.uid && e.sourceUid === node.uid),
                         );
-                      const dimmed = Boolean(selectedNode && !isSel && !connectedToSel);
+                      const effect = affected?.get(node.uid);
+                      const dimmed = Boolean(selectedNode && !isSel && !(affected ? effect : connectedToSel));
                       const stripeColor =
                         node.health === 'healthy'
                           ? 'var(--wackops-healthy-icon)'
@@ -937,9 +977,13 @@ export function DependencyMapView({
                               : node.health === 'info'
                                 ? 'var(--wackops-info-icon)'
                                 : 'var(--wackops-stale-icon)';
+                      const EffectIcon = effect?.isLoss ? AlertTriangle : ArrowRight;
+                      const effectColor = effect?.isLoss ? 'var(--wackops-warning-icon)' : 'var(--wackops-info-icon)';
                       const stroke = isSel
                         ? 'var(--wackops-brand-accent)'
-                        : node.health === 'danger'
+                        : effect
+                          ? effectColor
+                          : node.health === 'danger'
                           ? 'var(--wackops-danger-icon)'
                           : node.health === 'warning'
                             ? 'var(--wackops-warning-icon)'
@@ -951,7 +995,7 @@ export function DependencyMapView({
                           role="button"
                           tabIndex={0}
                           opacity={dimmed ? 0.35 : 1}
-                          aria-label={`${node.kind} ${node.name}${node.namespace ? ` in ${node.namespace}` : ''}, ${node.statusLabel}`}
+                          aria-label={`${node.kind} ${node.name}${node.namespace ? ` in ${node.namespace}` : ''}, ${node.statusLabel}${effect ? `. In the simulation: ${effect.effect}` : ''}`}
                           style={{ cursor: 'pointer' }}
                           onMouseDown={(e) => e.stopPropagation()}
                           onClick={(e) => {
@@ -971,7 +1015,7 @@ export function DependencyMapView({
                             rx={8}
                             fill="var(--wackops-bg-surface)"
                             stroke={stroke}
-                            strokeWidth={isSel ? 2.2 : 1.15}
+                            strokeWidth={isSel || effect ? 2.2 : 1.15}
                           />
                           <rect
                             x={1}
@@ -990,7 +1034,8 @@ export function DependencyMapView({
                           <text x={13} y={38} fontSize={12} fontWeight={600} fill="var(--wackops-ink-primary)">
                             {compactCardName(node.name, 25)}
                           </text>
-                          <title>{`${node.kind} ${node.namespace ? `${node.namespace}/` : ''}${node.name} (${node.statusLabel})`}</title>
+                          {effect && <EffectIcon x={CARD_W - 23} y={7} size={15} color={effectColor} aria-hidden="true" />}
+                          <title>{`${node.kind} ${node.namespace ? `${node.namespace}/` : ''}${node.name} (${node.statusLabel})${effect ? `. In the simulation: ${effect.effect}` : ''}`}</title>
                         </g>
                       );
                     })}
@@ -1040,6 +1085,36 @@ export function DependencyMapView({
                     )}
                 </div>
               </div>
+
+              <section className="blast-radius" aria-labelledby="map-simulate-title">
+                <h3 id="map-simulate-title">Simulate a change</h3>
+                <div className="segmented-group" role="group" aria-labelledby="map-simulate-title">
+                  {SIMULATIONS.filter(({ kinds: only }) => !only || only.includes(selectedNode.kind)).map((option) => (
+                    <button
+                      key={option.change}
+                      type="button"
+                      className="segmented-btn"
+                      aria-pressed={change === option.change}
+                      onClick={() =>
+                        setSimulated(change === option.change ? null : { node: selectedNode, change: option.change })
+                      }
+                    >
+                      {option.label}
+                    </button>
+                  ))}
+                </div>
+                {change === null ? (
+                  <p className="blast-radius-note">Shows what it would affect. Nothing changes in the cluster.</p>
+                ) : (
+                  <BlastRadiusReport state={radius} onSelect={onSelectResource} />
+                )}
+                {affected && affected.size > 0 && (
+                  <p className="blast-radius-note">
+                    Marked on the map: {markedCount} of {affected.size} affected objects.
+                    {markedCount < affected.size && ' A filter hides the others, or the map does not show their kind.'}
+                  </p>
+                )}
+              </section>
 
               <div>
                 <h3 style={{ margin: '0 0 6px', fontSize: '0.82rem' }}>

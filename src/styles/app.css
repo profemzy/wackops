@@ -3776,9 +3776,44 @@ dialog::backdrop {
   overflow-y: auto;
 }
 
-.blast-radius h2 {
+.blast-radius h2,
+.blast-radius h3 {
   margin: 0 0 6px;
   font-size: 0.85rem;
+}
+
+.blast-radius h3 {
+  font-size: 0.82rem;
+}
+
+.blast-radius-list .card-link-btn {
+  display: inline;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  font-size: inherit;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
+.blast-radius .segmented-group {
+  margin-bottom: 6px;
+}
+
+.map-effect {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 0.78rem;
+}
+
+.map-effect svg {
+  flex-shrink: 0;
+  color: var(--wackops-info-icon);
+}
+
+.map-effect.loss svg {
+  color: var(--wackops-warning-icon);
 }
 
 .blast-radius-facts,

@@ -72,3 +72,12 @@ pub struct BlastRadius {
     /// The only namespace that was read, or `None` for all of them.
     pub namespace: Option<String>,
 }
+
+/// A change to look at without asking the cluster for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SimulatedChange {
+    Delete,
+    Restart,
+    ScaleToZero,
+}
