@@ -3,6 +3,7 @@ import { getApi } from '@/api/client';
 import type {
   AiAnalysisStructuredResult,
   AiAnswerEnd,
+  AiConversationTurn,
   AiStreamEnvelope,
   AiTokenUsage,
   ContextId,
@@ -14,6 +15,10 @@ import type {
 } from '@/types/ipc';
 
 export interface AiSessionState {
+  /** The question of the current request and answer, without what the app adds to it. */
+  question: string | null;
+  /** Earlier questions and answers that the current question follows up on, oldest first. */
+  turns: AiConversationTurn[];
   preparing: boolean;
   /** What the answer would need but could not be read. */
   gaps: string[];
@@ -32,6 +37,8 @@ export interface AiSessionState {
 }
 
 const INITIAL_STATE: AiSessionState = {
+  question: null,
+  turns: [],
   preparing: false,
   gaps: [],
   manifest: null,
@@ -47,6 +54,26 @@ const INITIAL_STATE: AiSessionState = {
   startedGeneration: null,
 };
 
+/** `same` repeats or changes the current request. `followUp` continues the conversation. */
+type PrepareMode = 'new' | 'followUp' | 'same';
+
+interface BuiltRequest {
+  request: PrepareAiPromptRequest;
+  gaps: string[];
+  question: string;
+}
+
+/** The suggested questions become buttons when the answer is complete. */
+export function withoutSuggestedQuestions(answer: string): string {
+  return answer.replace(/(^|\n)(#{1,6} *|\*\*)ask next[:* ]*(\n[\s\S]*)?$/i, '');
+}
+
+/** The conversation with the current answer, if there is one. */
+function withCurrentAnswer({ turns, question, result, streamText }: AiSessionState): AiConversationTurn[] {
+  const answer = result?.rawMarkdown || withoutSuggestedQuestions(streamText);
+  return question && answer.trim() ? [...turns, { question, answer }] : turns;
+}
+
 export function useAiSession(contextId: ContextId | null, generation: Generation) {
   const [state, setState] = useState<AiSessionState>(INITIAL_STATE);
   const streamIdRef = useRef<string | null>(null);
@@ -54,6 +81,8 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
   const activeContextRef = useRef<ContextId | null>(contextId);
   const activeGenRef = useRef<Generation>(generation);
   const runSeqRef = useRef(0);
+  const stateRef = useRef(state);
+  stateRef.current = state;
 
   activeContextRef.current = contextId;
   activeGenRef.current = generation;
@@ -186,21 +215,22 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
 
   const prepare = useCallback(
     async (
-      request:
-        | PrepareAiPromptRequest
-        | (() => Promise<{ request: PrepareAiPromptRequest; gaps: string[] }>),
-      autoSendIfAllow = true,
+      request: PrepareAiPromptRequest | (() => Promise<BuiltRequest>),
+      { mode = 'new', autoSend = true }: { mode?: PrepareMode; autoSend?: boolean } = {},
     ) => {
       const seq = ++runSeqRef.current;
-      const isNew = typeof request === 'function';
-      lastRequestRef.current = isNew ? null : request;
+      const before = stateRef.current;
+      const previous = lastRequestRef.current;
+      const turns = mode === 'new' ? [] : mode === 'followUp' ? withCurrentAnswer(before) : before.turns;
+      lastRequestRef.current = mode === 'same' && typeof request !== 'function' ? request : null;
       await stopStream();
       if (seq !== runSeqRef.current) return null;
       setState((prev) => ({
         ...prev,
         preparing: true,
+        turns,
         // The manifest of an earlier question must not be sent in place of this one
-        ...(isNew ? { manifest: null, gaps: [] } : {}),
+        ...(mode === 'same' ? {} : { manifest: null, gaps: [], question: null }),
         result: null,
         streamText: '',
         errorState: null,
@@ -211,13 +241,24 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
       }));
 
       try {
-        let req = request;
-        if (typeof req === 'function') {
-          const { request: built, gaps } = await req();
+        let req: PrepareAiPromptRequest;
+        if (mode === 'same' && typeof request !== 'function') {
+          req = request;
+        } else {
+          const built =
+            typeof request === 'function' ? await request() : { request, gaps: [], question: request.userPrompt };
           if (seq !== runSeqRef.current) return null;
-          setState((prev) => ({ ...prev, gaps }));
-          req = built;
-          lastRequestRef.current = built;
+          setState((prev) => ({ ...prev, gaps: built.gaps, question: built.question }));
+          req = built.request;
+          if (turns.length > 0) {
+            req = {
+              ...req,
+              // The user's choice to hide names and addresses holds for the whole conversation
+              scrubNetworkAndPii: req.scrubNetworkAndPii ?? previous?.scrubNetworkAndPii,
+              attachments: [...req.attachments.filter((a) => a.kind !== 'conversation'), { kind: 'conversation', turns }],
+            };
+          }
+          lastRequestRef.current = req;
         }
         const manifest = await getApi().prepareAiPrompt(req);
         if (seq !== runSeqRef.current) return null;
@@ -227,7 +268,7 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
           manifest,
           manifestConsumed: false,
         }));
-        if (autoSendIfAllow && manifest.egressPolicy === 'allow') {
+        if (autoSend && manifest.egressPolicy === 'allow') {
           await sendManifest(manifest);
         }
         return manifest;
@@ -269,7 +310,7 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
           generation: activeGenRef.current,
           disabledAttachmentIds: Array.from(disabled),
         },
-        false,
+        { mode: 'same', autoSend: false },
       );
     },
     [prepare],
@@ -285,7 +326,7 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
           generation: activeGenRef.current,
           scrubNetworkAndPii: enabled,
         },
-        false,
+        { mode: 'same', autoSend: false },
       );
     },
     [prepare],
@@ -294,8 +335,29 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
   const regenerate = useCallback(async () => {
     const prevReq = lastRequestRef.current;
     if (!prevReq) return;
-    await prepare({ ...prevReq, generation: activeGenRef.current });
+    await prepare({ ...prevReq, generation: activeGenRef.current }, { mode: 'same' });
   }, [prepare]);
+
+  /** Asks another question about the same evidence. */
+  const followUp = useCallback(
+    async (question: string) => {
+      const base = lastRequestRef.current;
+      if (!base) return;
+      await prepare(
+        { ...base, generation: activeGenRef.current, taskKind: 'askQuestion', userPrompt: question },
+        { mode: 'followUp' },
+      );
+    },
+    [prepare],
+  );
+
+  /** Drops the question that is being prepared, and keeps the conversation. */
+  const cancelQuestion = useCallback(async () => {
+    runSeqRef.current += 1;
+    lastRequestRef.current = null;
+    setState((prev) => ({ ...INITIAL_STATE, turns: prev.turns }));
+    await stopStream();
+  }, [stopStream]);
 
   const clear = useCallback(async () => {
     runSeqRef.current += 1;
@@ -315,6 +377,8 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
     toggleAttachment,
     toggleScrubPii,
     regenerate,
+    followUp,
+    cancelQuestion,
     clear,
   };
 }

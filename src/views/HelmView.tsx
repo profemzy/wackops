@@ -6,6 +6,7 @@ import { HealthBadge } from '@/components/StatusBadge';
 import { RequestStateBanner } from '@/components/RequestStateBanner';
 import { AiContextManifest } from '@/components/ai/AiContextManifest';
 import { AiAnalysisCard } from '@/components/ai/AiAnalysisCard';
+import { AiConversation } from '@/components/ai/AiConversation';
 import { useAiSession } from '@/components/ai/useAiSession';
 import type {
   AiAvailability,
@@ -503,6 +504,8 @@ export function HelmView({
             </div>
           )}
 
+          {aiReady && <AiConversation turns={aiSession.state.turns} onStartOver={() => void aiSession.clear()} />}
+
           {aiReady &&
             aiSession.state.manifest &&
             !aiSession.state.manifestConsumed &&
@@ -516,7 +519,7 @@ export function HelmView({
                 onSend={() =>
                   aiSession.state.manifest && void aiSession.sendManifest(aiSession.state.manifest)
                 }
-                onCancel={() => void aiSession.clear()}
+                onCancel={() => void aiSession.cancelQuestion()}
               />
             )}
 
@@ -527,6 +530,7 @@ export function HelmView({
               aiSession.state.errorDetail) && (
               <AiAnalysisCard
                 title={`Helm Upgrade Risk (${selected.name})`}
+                question={aiSession.state.turns.length > 0 ? aiSession.state.question : null}
                 modelLabel={aiSession.state.manifest?.model}
                 endpointHost={aiSession.state.manifest?.endpointHost}
                 streaming={aiSession.state.streaming}
@@ -544,6 +548,7 @@ export function HelmView({
                 onStop={() => void aiSession.stopStream()}
                 onRegenerate={() => void aiSession.regenerate()}
                 onClear={() => void aiSession.clear()}
+                onAsk={(question) => void aiSession.followUp(question)}
                 onOpenSettings={onOpenAiSettings}
               />
             )}

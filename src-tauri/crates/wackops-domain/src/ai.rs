@@ -406,6 +406,17 @@ pub enum AiAttachmentSpec {
         to_revision: i32,
         diff: HelmRevisionDiff,
     },
+    /// Earlier questions and answers that the request follows up on, oldest first.
+    Conversation {
+        turns: Vec<AiConversationTurn>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiConversationTurn {
+    pub question: String,
+    pub answer: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -551,6 +562,9 @@ pub struct AiAnalysisStructuredResult {
     pub citations: Vec<AiCitation>,
     #[serde(default)]
     pub drafts: Vec<AiDraftRemediation>,
+    /// Questions that the AI suggests to ask next.
+    #[serde(default)]
+    pub follow_ups: Vec<String>,
     pub raw_markdown: String,
     pub structured_mode_used: String,
 }

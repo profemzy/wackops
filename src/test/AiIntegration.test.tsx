@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { act, fireEvent, render, renderHook, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from '@testing-library/react';
 import tauriConf from '../../src-tauri/tauri.conf.json';
 import defaultCaps from '../../src-tauri/capabilities/default.json';
 import { App } from '@/App';
@@ -999,6 +999,38 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
     expect(prepareSpy.mock.calls[0]![0].userPrompt).toContain(
       'Some incidents may be missing or out of date. Could not read: Jobs.',
     );
+
+    // A suggested question is about the same incidents, and the user sees it without the note
+    const sent: PrepareAiPromptRequest[] = [];
+    base.prepareAiPrompt = async (req) => {
+      sent.push(req);
+      return { ...req, manifestId: 'm', egressPolicy: 'allow', endpointHost: 'h', attachments: [] } as never;
+    };
+    base.sendAiPrompt = async (_id, onEvent) => {
+      const result = { summary: '', citations: [], drafts: [], followUps: ['Which is worst?'], rawMarkdown: 'One.' };
+      const payload = { type: 'completed', result, usage: null, durationMs: 1, end: 'finished' };
+      onEvent({ streamId: 's', contextId: sent[0]!.contextId, generation: 1, payload } as never);
+      return 's';
+    };
+    cleanup();
+    render(
+      <IncidentLensView
+        context={(await base.listContexts())[0]!}
+        generation={1}
+        scope={{ kind: 'allNamespaces' }}
+        aiAvailability="ready"
+        onSelectResource={() => {}}
+      />,
+    );
+    fireEvent.click(await screen.findByRole('button', { name: /Synthesize Incidents/i }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Which is worst?' }));
+    await waitFor(() => expect(sent).toHaveLength(2));
+    expect(sent[1]!.taskKind).toBe('askQuestion');
+    expect(sent[1]!.userPrompt).toMatch(/^Which is worst\? .*Could not read: Jobs\./);
+    const [incidents, conversation] = sent[1]!.attachments;
+    expect(incidents).toEqual(sent[0]!.attachments[0]);
+    expect(conversation).toMatchObject({ kind: 'conversation', turns: [{ answer: 'One.' }] });
+    expect(JSON.stringify(conversation)).not.toContain('Could not read');
   });
 
   it('regenerating under the ask policy shows the new prompt for review instead of sending it', async () => {
@@ -1266,6 +1298,7 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
               rootCauseHypotheses: [],
               recommendedChecks: [],
               citations: [],
+              followUps: [],
               drafts: [
                 {
                   kind: 'applyYamlPatch',

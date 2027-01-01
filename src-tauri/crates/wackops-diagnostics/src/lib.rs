@@ -218,7 +218,7 @@ fn is_already_redacted(val: &str) -> bool {
 
 static PLACEHOLDER_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"\[(?:REDACTED[A-Z_]*|(?:IP|HOST|EMAIL)_[0-9]+)\]|<(?:MASKED|BINARY_DATA_OMITTED)\b",
+        r"\[(?:REDACTED[A-Z_]*|(?:IP|HOST|EMAIL)_[0-9]+(?: of answer [0-9]+)?)\]|<(?:MASKED|BINARY_DATA_OMITTED)\b",
     )
     .unwrap()
 });

@@ -28,6 +28,7 @@ const ATTACHMENT: Record<string, string> = {
   rbac: 'RBAC denial',
   topology: 'Dependencies',
   helmDiff: 'Helm changes',
+  conversation: 'Earlier answers',
 };
 
 function aiDetailRows(host: string, ai: AiRequestDetails): [string, string][] {

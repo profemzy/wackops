@@ -5265,6 +5265,29 @@ mod tests {
                 .contains("the last 2 of the 2 lines loaded in the app")
         );
 
+        // A follow-up carries the conversation as the interface sends it, without secrets
+        let conversation = serde_json::from_value(serde_json::json!({
+            "kind": "conversation",
+            "turns": [{ "question": "Why?", "answer": "It uses password=hunter2secret" }]
+        }));
+        let follow_up = engine
+            .prepare_ai_prompt(PrepareAiPromptRequest {
+                context_id: ctx_a.clone(),
+                generation: gen1,
+                task_kind: AiTaskKind::AskQuestion,
+                profile_id: Some(prof.id.clone()),
+                user_prompt: "And now?".into(),
+                attachments: vec![conversation.unwrap()],
+                disabled_attachment_ids: Vec::new(),
+                scrub_network_and_pii: None,
+            })
+            .await
+            .unwrap();
+        let sent = &follow_up.attachments[0];
+        assert!(sent.included && sent.kind == "conversation");
+        assert!(sent.redacted_preview.starts_with("Question 1: Why?"));
+        assert!(!sent.redacted_preview.contains("hunter2secret"));
+
         // 4. Context switch purges staged manifests immediately
         let _ = engine.select_context(ctx_b.clone()).await;
         let send_after_switch = engine

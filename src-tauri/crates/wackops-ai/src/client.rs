@@ -925,6 +925,7 @@ pub fn build_chat_payload(
                                 "summary": { "type": "string" },
                                 "rootCauseHypotheses": { "type": "array", "items": { "type": "string" } },
                                 "recommendedChecks": { "type": "array", "items": { "type": "string" } },
+                                "followUpQuestions": { "type": "array", "items": { "type": "string" } },
                                 "markdown": { "type": "string" }
                             },
                             "required": ["summary", "markdown"]

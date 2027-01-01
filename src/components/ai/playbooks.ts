@@ -51,6 +51,11 @@ function isDone({ summary: { containers } }: ResourceDetail): boolean {
   return main.length > 0 && main.every((c) => c.state === 'Terminated' && c.reason === 'Completed');
 }
 
+/** A container that did not end well although the work is done. */
+function failedSidecar({ summary: { containers } }: ResourceDetail): ContainerSummary | undefined {
+  return containers.find((c) => c.state === 'Terminated' && c.reason !== 'Completed');
+}
+
 function crashedContainer(detail: ResourceDetail): ContainerSummary | undefined {
   const { containers, statusLabel } = detail.summary;
   if (statusLabel === 'Terminating' || isDone(detail)) return undefined;
@@ -71,6 +76,8 @@ export function podLogs(detail: ResourceDetail): LogSource | undefined {
     // A container that has ended and not started again still is the run that failed
     return { container: crashed.name, previous: crashed.state !== 'Terminated' && Boolean(crashed.lastTermination) };
   }
+  const sidecar = isDone(detail) ? failedSidecar(detail) : undefined;
+  if (sidecar) return { container: sidecar.name, previous: false };
   const running = containers.filter((c) => c.state === 'Running');
   const source =
     running.find((c) => !c.isInit && !c.ready) ??
@@ -113,7 +120,7 @@ function podPlaybook(detail: ResourceDetail): AiPlaybook | null {
   }
 
   if (isDone(detail)) {
-    const failed = containers.find((c) => c.state === 'Terminated' && c.reason !== 'Completed');
+    const failed = failedSidecar(detail);
     return (
       failed && {
         id: 'sidecar',
@@ -240,7 +247,9 @@ function suggestedPlaybook(detail: ResourceDetail): AiPlaybook | null {
   if (health !== 'danger' && health !== 'warning') return null;
 
   if (WORKLOADS.includes(kind)) {
-    const rolling = replicasUpdated !== replicasDesired || replicasReady === replicasDesired;
+    // A ReplicaSet only keeps a number of Pods
+    const rolling =
+      kind !== 'ReplicaSet' && (replicasUpdated !== replicasDesired || replicasReady === replicasDesired);
     const rollout = health === 'danger' ? 'Why is the rollout stuck?' : 'Why is the rollout not done?';
     const counts = [
       replicasReady !== null && replicasDesired !== null ? `${replicasReady} of ${replicasDesired} ready` : null,

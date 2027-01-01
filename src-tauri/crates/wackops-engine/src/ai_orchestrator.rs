@@ -8,8 +8,8 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use wackops_ai::client::{MAX_OUTPUT_TOKENS, NetworkGuardContext, output_token_limit};
 use wackops_ai::context::{
-    ContextAttachmentInput, StagedPromptBundle, build_staged_prompt, format_deduplicated_logs,
-    parse_and_verify_analysis,
+    ContextAttachmentInput, StagedPromptBundle, build_staged_prompt, conversation_text,
+    format_deduplicated_logs, parse_and_verify_analysis,
 };
 use wackops_ai::credentials::{
     ApiKeySecret, delete_secret_async, load_secret_async, store_secret_async,
@@ -950,6 +950,19 @@ impl WackOpsEngine {
                         log_seqs: Vec::new(),
                         event_reasons: Vec::new(),
                         resource_refs: refs,
+                    });
+                }
+                AiAttachmentSpec::Conversation { turns } => {
+                    att_inputs.push(ContextAttachmentInput {
+                        id: format!("conversation-{idx}"),
+                        label: "Earlier questions and answers".into(),
+                        kind: "conversation".into(),
+                        priority: 1,
+                        raw_text: conversation_text(&turns, settings.max_context_tokens),
+                        raw_json: None,
+                        log_seqs: Vec::new(),
+                        event_reasons: Vec::new(),
+                        resource_refs: Vec::new(),
                     });
                 }
             }

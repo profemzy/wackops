@@ -13,6 +13,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { AiMarkdown } from './AiMarkdown';
+import { withoutSuggestedQuestions } from './useAiSession';
 import { gitOpsOwnerName } from '@/types/ipc';
 import type {
   AiAnalysisStructuredResult,
@@ -28,6 +29,7 @@ import type {
 
 interface AiAnalysisCardProps {
   title: string;
+  question?: string | null;
   modelLabel?: string | null;
   endpointHost?: string | null;
   streaming: boolean;
@@ -43,6 +45,8 @@ interface AiAnalysisCardProps {
   onStop: () => void;
   onRegenerate: () => void;
   onClear: () => void;
+  /** Asks one of the questions that the AI suggests. */
+  onAsk?: (question: string) => void;
   onClickCitation?: (citation: AiCitation) => void;
   onOpenYamlDraft?: (yamlContent: string) => void;
   onPreviewDraftMutation?: (req: MutationRequest) => void;
@@ -79,6 +83,7 @@ const INCOMPLETE: Record<Exclude<AiAnswerEnd, 'finished'>, { reason: string; nex
 
 export function AiAnalysisCard({
   title,
+  question = null,
   modelLabel,
   endpointHost,
   streaming,
@@ -94,6 +99,7 @@ export function AiAnalysisCard({
   onStop,
   onRegenerate,
   onClear,
+  onAsk,
   onClickCitation,
   onOpenYamlDraft,
   onPreviewDraftMutation,
@@ -138,7 +144,7 @@ export function AiAnalysisCard({
     };
   }, [streaming, title, result, errorDetail, incomplete]);
 
-  const answer = result?.rawMarkdown || streamText;
+  const answer = result?.rawMarkdown || withoutSuggestedQuestions(streamText);
   const displayedMarkdown = answer.trim() ? answer : '';
   const attribution = [endpointHost, modelLabel].filter(Boolean).join('/') || 'AI Assistant';
 
@@ -385,6 +391,8 @@ export function AiAnalysisCard({
         </div>
       </div>
 
+      {question && <p className="ai-question">{question}</p>}
+
       {errorDetail && (
         <div className="state-banner danger" role="alert">
           <div style={{ display: 'flex', alignItems: 'flex-start', gap: 8 }}>
@@ -504,6 +512,17 @@ export function AiAnalysisCard({
             Proposed Draft Remediations (Untrusted - Human Preview Required)
           </span>
           {result.drafts.map((d, idx) => renderDraftCard(d, idx))}
+        </div>
+      )}
+
+      {onAsk && result && result.followUps.length > 0 && (
+        <div className="ai-next" role="group" aria-label="Ask next">
+          <span aria-hidden="true">Ask next</span>
+          {result.followUps.map((next) => (
+            <button key={next} type="button" className="btn" onClick={() => onAsk(next)}>
+              {next}
+            </button>
+          ))}
         </div>
       )}
 

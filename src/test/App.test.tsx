@@ -8,6 +8,7 @@ import type {
   IncidentFinding,
   LogLine,
   NamespaceScope,
+  PrepareAiPromptRequest,
   ResourceDetail,
   ResourceSummary,
   ScopedResponse,
@@ -587,6 +588,53 @@ describe('WackOps UI truthfulness and safety invariants', () => {
     expect(screen.getByText('C:\\data\\wackops.db')).toBeInTheDocument();
     expect(screen.getByText('file is not a database')).toBeInTheDocument();
     expect(screen.getByText(/Do not delete or move the database/)).toBeInTheDocument();
+  });
+
+  it('asks about the blast radius of a mapped resource together with its connections', async () => {
+    const api = buildMockApi({ offline: false });
+    const settings = await api.getAiSettings();
+    const profile = await api.saveAiProfile({ name: 'Local', model: 'm' } as Parameters<WackOpsApi['saveAiProfile']>[0]);
+    const emptyGraph = api.getDependencyGraph;
+    const node = { namespace: 'payments', health: 'danger' as const, statusLabel: 'Down', x: 0, y: 0 };
+    const prepareAiPrompt = vi.fn(async (_req: PrepareAiPromptRequest) => new Promise<never>(() => {}));
+    Object.assign(api, {
+      getAiSettings: async () => ({ ...settings, enabled: true }),
+      listAiProfiles: async () => [profile],
+      prepareAiPrompt,
+      getDependencyGraph: async (...args: Parameters<WackOpsApi['getDependencyGraph']>) => {
+        const answer = await emptyGraph(...args);
+        const nodes = [
+          { ...node, uid: 'svc', kind: 'Service', name: 'checkout' },
+          { ...node, uid: 'ing', kind: 'Ingress', name: 'shop' },
+        ];
+        const edges = [
+          {
+            id: 'e',
+            sourceUid: 'ing',
+            targetUid: 'svc',
+            sourceLabel: 'Ingress/shop',
+            targetLabel: 'Service/checkout',
+            sourceKind: 'Ingress',
+            targetKind: 'Service',
+            edgeKind: 'ingressBackend' as const,
+            provenanceField: 'spec.rules',
+            provenanceDetail: 'checkout:80',
+          },
+        ];
+        return { ...answer, data: { ...answer.data!, nodes, edges } };
+      },
+    });
+    setApiClientForTesting(api);
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: /^Dependency Map/ }));
+    fireEvent.click(await screen.findByRole('button', { name: /^Service checkout in payments/ }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Analyze Blast Radius' }));
+    await waitFor(() => expect(prepareAiPrompt).toHaveBeenCalledTimes(1));
+    const asked = prepareAiPrompt.mock.calls[0]![0];
+    expect(asked.taskKind).toBe('analyzeBlastRadius');
+    expect(asked.attachments).toContainEqual(
+      expect.objectContaining({ kind: 'topologyNeighborhood', upstream: [expect.objectContaining({ id: 'e' })] }),
+    );
   });
 
   it('shows Access denied on Helm 403 instead of a misleading 0 releases', async () => {

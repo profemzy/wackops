@@ -1024,7 +1024,14 @@ export type AiAttachmentSpec =
       fromRevision: number;
       toRevision: number;
       diff: HelmRevisionDiff;
-    };
+    }
+  | { kind: 'conversation'; turns: AiConversationTurn[] };
+
+/** A question of the user with the answer of the AI. */
+export interface AiConversationTurn {
+  question: string;
+  answer: string;
+}
 
 export interface PrepareAiPromptRequest {
   contextId: ContextId;
@@ -1139,6 +1146,8 @@ export interface AiAnalysisStructuredResult {
   recommendedChecks: string[];
   citations: AiCitation[];
   drafts: AiDraftRemediation[];
+  /** Questions that the AI suggests to ask next. */
+  followUps: string[];
   rawMarkdown: string;
   structuredModeUsed: string;
 }
