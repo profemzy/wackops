@@ -1953,6 +1953,44 @@ mod tests {
     }
 
     #[test]
+    fn queues_and_their_workloads_show_their_state() {
+        let active =
+            |status: &str| json!({ "conditions": [{ "type": "Active", "status": status }] });
+        for (kind, status, label, health) in [
+            (
+                "ClusterQueue",
+                active("True"),
+                "Active",
+                HealthStatus::Healthy,
+            ),
+            (
+                "LocalQueue",
+                active("True"),
+                "Active",
+                HealthStatus::Healthy,
+            ),
+            (
+                "LocalQueue",
+                active("False"),
+                "Not Active",
+                HealthStatus::Danger,
+            ),
+            ("Workload", json!({}), "Pending", HealthStatus::Warning),
+        ] {
+            let object = dyn_obj_without_types(json!({
+                "metadata": { "name": "research" }, "spec": {}, "status": status
+            }));
+            let (context, version) = (ContextId::new("live"), "kueue.x-k8s.io/v1beta2");
+            let row = project_dynamic_object(&context, version, kind, "", &object);
+            assert_eq!(
+                (row.status_label.as_str(), row.health),
+                (label, health),
+                "{kind}"
+            );
+        }
+    }
+
+    #[test]
     fn a_scaled_object_shows_what_it_does() {
         for (active, label, health) in [
             ("True", "Active", HealthStatus::Healthy),

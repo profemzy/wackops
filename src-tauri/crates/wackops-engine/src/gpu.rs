@@ -337,10 +337,6 @@ impl WackOpsEngine {
         scope: &NamespaceScope,
     ) -> (Vec<ResourceSummary>, Vec<UnreadSource>) {
         let lists = join_all(kinds.map(async |d| {
-            let scope = match d.namespaced {
-                true => scope,
-                false => &NamespaceScope::ClusterScoped,
-            };
             let list = self
                 .list_resources(
                     context_id,
