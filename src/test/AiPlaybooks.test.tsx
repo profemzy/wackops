@@ -772,6 +772,7 @@ describe('ready-made questions in the details panel', () => {
         ...chat(answer, completed('[IP_1] runs, unlike [IP_7].'), completed('Nothing hidden.')),
         prepareAiPrompt: async (req) => {
           asked.push(req);
+          if (asked.length === 2) throw new Error('offline');
           return { ...manifestOf(req, 'allow'), hiddenNames: asked.length === 1 ? first : second };
         },
       });
@@ -788,6 +789,10 @@ describe('ready-made questions in the details panel', () => {
       vi.unstubAllGlobals();
 
       ask('Is 10.0.0.7 up?');
+      // Also while there is no request yet that says what they stand for
+      await screen.findByText(/offline/);
+      expect(screen.getByText('Is 10.0.0.7 up?')).toHaveClass('ai-question');
+      ask('Retry');
       await screen.findByText('10.0.0.7 runs, unlike 10.0.0.77.');
       expect(screen.getByText('Is 10.0.0.7 up?')).toHaveClass('ai-question');
       // The first answer made [IP_7] up, so it does not get the value that came later
@@ -800,7 +805,8 @@ describe('ready-made questions in the details panel', () => {
       await screen.findByText('Nothing hidden.');
       expect(screen.queryByText(note)).not.toBeInTheDocument();
       expect(within(earlier()!).getByText('Is 10.0.0.7 up?')).toBeInTheDocument();
-      expect(turnsOf(asked[2])![1]).toEqual({
+      expect(within(earlier()!).getByText(shownFirst)).toBeInTheDocument();
+      expect(turnsOf(asked[3])![1]).toEqual({
         question: 'Is [IP_1] up?',
         answer: '[IP_1] runs, unlike [IP_7].',
         hiddenNames: second,

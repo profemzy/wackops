@@ -5329,6 +5329,7 @@ mod tests {
         let sent = &follow_up.attachments[0];
         assert!(sent.included && sent.kind == "conversation");
         assert!(sent.redacted_preview.starts_with("Question 1: Why?"));
+        assert!(sent.redacted_preview.contains("[IP_2] uses"));
         assert!(!sent.redacted_preview.contains("hunter2secret"));
 
         // 4. Context switch purges staged manifests immediately
