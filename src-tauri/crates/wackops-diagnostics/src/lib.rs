@@ -336,25 +336,37 @@ fn shannon_entropy(s: &str) -> f64 {
     entropy
 }
 
-/// `Pod/api-5d9f7c-x2kqp`, `shop/api-5d9f7c-x2kqp` or `Pod/shop/api-5d9f7c-x2kqp`. A word of a name
-/// is short, so a random text between the slashes does not pass. Base64 has no `-`, and its variant
-/// for URLs has no `/`.
+/// `Pod/api-5d9f7c-x2kqp`, `shop/api-5d9f7c-x2kqp`, `Pod/shop/api-5d9f7c-x2kqp`, or a Pod in events of
+/// the kubelet: `api-5d9f7c-x2kqp_shop`. A word of a name is short, so a random text between the
+/// slashes does not pass. Base64 has no `-`, and its variant for URLs has no `/`.
 fn is_resource_path(token: &str) -> bool {
     const LONGEST_WORD: usize = 20;
-    let is_kind = |part: &str| {
-        part.starts_with(|c: char| c.is_ascii_uppercase())
-            && part.bytes().all(|b| b.is_ascii_alphabetic())
-    };
+    const LONGEST_KIND: usize = 40;
+    let is_kind =
+        |part: &str| part.len() <= LONGEST_KIND && part.bytes().all(|b| b.is_ascii_alphabetic());
     let is_name = |part: &str| {
         part.split('-').all(|word| {
-            (1..=LONGEST_WORD).contains(&word.len())
+            word.len() <= LONGEST_WORD
                 && word
                     .bytes()
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
         })
     };
+    if !token.contains('-') {
+        return false;
+    }
+    if let Some((name, namespace)) = token.split_once('_') {
+        return is_name(name) && is_name(namespace);
+    }
     let (first, rest) = token.split_once('/').unwrap_or(("", token));
-    token.contains('-') && (is_kind(first) || is_name(first)) && rest.split('/').all(is_name)
+    (is_kind(first) || is_name(first)) && rest.split('/').all(is_name)
+}
+
+/// The address of a webhook can be a secret, even if it reads like names.
+fn is_in_url(text: &str, start: usize) -> bool {
+    let before = &text[..start];
+    let word = before.rfind(|c: char| c.is_whitespace() || "\"'<>`".contains(c));
+    before[word.map_or(0, |at| at + 1)..].contains("://")
 }
 
 fn is_high_entropy_secret_candidate(token: &str, full_text: &str, start: usize) -> bool {
@@ -383,7 +395,7 @@ fn is_high_entropy_secret_candidate(token: &str, full_text: &str, start: usize) 
     {
         return false;
     }
-    if is_resource_path(token) {
+    if is_resource_path(token) && !is_in_url(full_text, start) {
         return false;
     }
     // Skip pure uppercase identifiers with underscores (e.g. LONG_ENVIRONMENT_VARIABLE_CONSTANT_NAME)
@@ -1323,6 +1335,8 @@ mod tests {
             "ai-serving/chat-70b-predictor-5d9f7c-x2kqp",
             "LLMInferenceService/ai-serving/chat-70b-predictor-5d9f7c",
             "Deployment/shop/checkout-api-5d9f7c6b48",
+            "persistentvolumeclaim/data-checkout-api-postgres-0",
+            "checkout-api-5d9f7c6b48-x2kqp_shop",
         ] {
             assert_eq!(redact_text(&format!("[{name}]")), format!("[{name}]"));
         }
@@ -1333,6 +1347,14 @@ mod tests {
             "hooks/9f8a7c6e5d4b3a2f1e0d9c8b7a6f5e4d-x",
             "Pod/9f8a7c6e5d4b3a2f1e0d9c8b7a6f5e4d3c",
             "abc-def/Zk3LmN9pQr8StUv2WxYz5AbCdEf7GhIj",
+            "Zk3LmN9pQr8StUv2WxYz5AbCdEf7GhIj/my-app",
+            "ZkqLmNwpQrxStUvyWxYzvAbCdEfuGhIjZkqLmNwpQ/my-app",
+            "app/q7x2m9k4w1z8c5v3b6n0j-my-app-x2kqp",
+            "my-app_Zk3LmN9pQr8StUv2WxYz5AbCdEf7GhIj",
+            "Zk3LmN9pQr8StUv2WxYz5AbCdEf7GhIj_my-app",
+            "my-app-x2kqp_q7x2m9k4w1z8c5v3b6n0jz",
+            "https://x.io/v1/hooks/0b9f6a3e-7c41-4d28-9e5a-1f8b2c6d7e90",
+            "https://ghcr.io,https://x.io/trigger/0b9f6a3e-7c41-4d28-9e5a-1f8b2c6d7e90/call",
         ] {
             let sent = redact_text(&format!("value {secret} end"));
             assert!(!sent.contains(secret), "{secret}");
