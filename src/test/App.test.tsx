@@ -1342,7 +1342,7 @@ describe('WackOps UI truthfulness and safety invariants', () => {
           {
             id: 'event:Pod:shop:web-0:Unhealthy',
             category: 'past',
-            severity: 'warning',
+            severity: 'critical',
             title: 'Unhealthy: Pod web-0',
             summary: 'Readiness probe failed',
             target: {
@@ -1376,7 +1376,13 @@ describe('WackOps UI truthfulness and safety invariants', () => {
     fireEvent.click(screen.getByRole('button', { name: /Earlier warnings/ }));
     expect(screen.getByText('The Pod no longer exists.')).toBeInTheDocument();
     expect(screen.getByText('32m ago')).toBeInTheDocument();
+    expect(screen.getByText('Was critical')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Inspect Pod web-0' })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Active Incidents, 0' }));
+    expect(screen.queryByRole('button', { name: /Earlier warnings/ })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Earlier, 1' }));
+    expect(screen.getByText('The Pod no longer exists.')).toBeInTheDocument();
   });
 
   it('dismisses Keyboard shortcuts dialog on Escape, keeps Projects empty by default, and groups Incident Lens hygiene rules', async () => {

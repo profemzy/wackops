@@ -3586,11 +3586,11 @@ fn find_incidents(
         error: error.clone().unwrap_or_else(unreadable_error),
     })
     .collect();
-    let complete_kinds: Vec<&str> = [
-        ("Pod", pods.state),
-        ("Node", nodes.state),
-        ("Deployment", deployments.state),
-        ("Job", jobs.state),
+    let complete_kinds: Vec<(&str, &str)> = [
+        (("", "Pod"), pods.state),
+        (("", "Node"), nodes.state),
+        (("apps", "Deployment"), deployments.state),
+        (("batch", "Job"), jobs.state),
     ]
     .into_iter()
     .filter(|(_, state)| is_current(*state))
@@ -4810,8 +4810,8 @@ mod tests {
                         "apiVersion": "v1", "kind": "EventList", "metadata": {}, "items": [{
                             "metadata": {}, "type": "Warning", "reason": "BackOff",
                             "message": "Back-off restarting failed container",
-                            "lastTimestamp": Utc::now().to_rfc3339(),
-                            "involvedObject": { "kind": "Pod", "namespace": "default", "name": "deleted-0" }
+                            "lastTimestamp": (Utc::now() - chrono::Duration::minutes(2)).to_rfc3339(),
+                            "involvedObject": { "apiVersion": "v1", "kind": "Pod", "namespace": "default", "name": "deleted-0" }
                         }]
                     });
                     ("200 OK", events)

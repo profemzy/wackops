@@ -343,6 +343,7 @@ mod tests {
                 status_label: "Running".into(),
                 health: HealthStatus::Healthy,
                 created_at: None,
+                ready_since: None,
                 age_seconds: Some(10),
                 labels: BTreeMap::new(),
                 annotations: BTreeMap::new(),

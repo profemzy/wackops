@@ -86,8 +86,9 @@ export function IncidentLensView({
   const [error, setError] = useState<ErrorDetail | null>(null);
   const [search, setSearch] = useState('');
   const [nsFilter, setNsFilter] = useState('all');
-  const [categoryFilter, setCategoryFilter] = useState<'all' | 'incident' | 'hygiene'>('all');
-  const [pastShown, setPastShown] = useState(false);
+  const [categoryFilter, setCategoryFilter] = useState<'all' | 'incident' | 'past' | 'hygiene'>('all');
+  /** `null` until the user opens or closes the earlier warnings. */
+  const [pastShown, setPastShown] = useState<boolean | null>(null);
   const [collapsedRules, setCollapsedRules] = useState<Record<string, boolean>>({});
   const searchInputRef = useRef<HTMLInputElement>(null);
 
@@ -198,6 +199,8 @@ export function IncidentLensView({
   }, [hygiene]);
 
   const totalIncidents = findings.filter((f) => f.category === 'incident').length;
+  const totalPast = findings.filter((f) => f.category === 'past').length;
+  const pastOpen = pastShown ?? (categoryFilter === 'past' || search.trim() !== '');
   const totalHygiene = findings.filter((f) => f.category === 'hygiene').length;
 
   const gapNote = unread.length > 0 ? incidentGapNote(unread.map((u) => u.resource)) : null;
@@ -279,6 +282,7 @@ export function IncidentLensView({
             [
               ['all', 'All', filteredFindings.length],
               ['incident', 'Active Incidents', incidents.length],
+              ['past', 'Earlier', past.length],
               ['hygiene', 'Hygiene', hygiene.length],
             ] as const
           ).map(([key, label, count]) => (
@@ -485,17 +489,23 @@ export function IncidentLensView({
             </section>
           )}
 
-          {categoryFilter !== 'hygiene' && past.length > 0 && (
+          {categoryFilter === 'past' && past.length === 0 && (
+            <div className="empty-state" style={{ padding: 18 }}>
+              <h3>{totalPast > 0 ? 'No earlier warnings match the filter' : 'No earlier warnings'}</h3>
+            </div>
+          )}
+
+          {(categoryFilter === 'all' || categoryFilter === 'past') && past.length > 0 && (
             <section className="hygiene-group" style={{ flexShrink: 0 }} aria-label="Earlier warnings">
               <button
                 type="button"
                 className="hygiene-group-header"
-                aria-expanded={pastShown}
-                onClick={() => setPastShown((shownNow) => !shownNow)}
+                aria-expanded={pastOpen}
+                onClick={() => setPastShown(!pastOpen)}
               >
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                    {pastShown ? (
+                    {pastOpen ? (
                       <ChevronDown size={15} aria-hidden="true" />
                     ) : (
                       <ChevronRight size={15} aria-hidden="true" />
@@ -509,12 +519,13 @@ export function IncidentLensView({
                   </span>
                 </div>
               </button>
-              {pastShown &&
+              {pastOpen &&
                 past.map((f) => (
                   <div key={f.id} className="hygiene-item-row">
                     <div style={{ minWidth: 0, flex: 1, overflowWrap: 'anywhere' }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                         <strong>{f.title}</strong>
+                        {f.severity === 'critical' && <span className="status-pill stale">Was critical</span>}
                         {f.target.namespace && (
                           <span className="status-pill stale mono" style={{ fontSize: '0.71rem' }}>
                             {f.target.namespace}

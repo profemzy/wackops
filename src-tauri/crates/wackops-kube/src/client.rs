@@ -379,6 +379,7 @@ async fn list_events_for_object(
 
 fn event_to_summary(ev: Event) -> EventSummary {
     // Newer events have no first and last time. They count repeats in `series` instead.
+    let is_series = ev.series.is_some();
     let series = ev.series.unwrap_or_default();
     let event_time = ev.event_time.map(|t| t.0.to_string());
     EventSummary {
@@ -403,6 +404,9 @@ fn event_to_summary(ev: Event) -> EventSummary {
         involved_name: ev.involved_object.name.unwrap_or_default(),
         involved_namespace: ev.involved_object.namespace,
         source_component: ev.source.and_then(|s| s.component),
+        involved_api_version: ev.involved_object.api_version.filter(|v| !v.is_empty()),
+        involved_uid: ev.involved_object.uid.filter(|uid| !uid.is_empty()),
+        is_series,
     }
 }
 
@@ -1861,6 +1865,7 @@ mod tests {
             "firstTimestamp": null, "lastTimestamp": null, "eventTime": "2026-12-26T15:00:00.000000Z",
             "series": { "count": 9, "lastObservedTime": "2026-12-26T15:40:00.000000Z" }
         }));
+        assert!(repeated.is_series);
         assert_eq!(repeated.count, 9);
         assert!(
             repeated
@@ -1879,6 +1884,7 @@ mod tests {
             "metadata": {}, "involvedObject": object, "count": 2,
             "firstTimestamp": "2026-12-26T15:00:00Z", "lastTimestamp": "2026-12-26T15:10:00Z"
         }));
+        assert!(!classic.is_series);
         assert_eq!(classic.count, 2);
         assert!(
             classic
