@@ -27,7 +27,7 @@ use wackops_diagnostics::{AppPaths, DiagnosticsStore};
 use wackops_domain::{
     ActionExecutionResult, ActionPreview, ActivityEntry, ApiResourceDescriptor, ContextId,
     ContextInfo, DependencyGraph, DiagnosticsReport, DiffLineKind, ErrorDetail, EventSummary,
-    FindingCategory, Generation, GitPatch, HelmListResult, HelmReleaseSummary, HelmRevisionDiff,
+    FindingCategory, Generation, HelmListResult, HelmReleaseSummary, HelmRevisionDiff,
     HomeOverview, IncidentFinding, IncidentReport, LogBatch, LogLine, MutationKind,
     MutationRequest, NamespaceScope, PortForwardInfo, ProjectDefinition, RbacCheckRequest,
     RbacCheckResult, RbacVerdict, RequestState, ResourceDetail, ResourceRef, ResourceSummary,
@@ -41,8 +41,7 @@ use wackops_kube::client::{
     fetch_kubernetes_version, fetch_pod_logs_once, get_resource_detail, lint_k8s_security_risks,
     list_dynamic_resources, list_events, list_helm_release_revisions, list_helm_releases,
     list_namespaces, open_pod_log_stream, parse_single_yaml_document, preview_mutation,
-    read_git_patch, read_next_log_line, reveal_secret_key, standard_descriptors,
-    validate_manifest_target_identity,
+    read_next_log_line, reveal_secret_key, standard_descriptors, validate_manifest_target_identity,
 };
 use wackops_kube::gitops::build_git_patch;
 use wackops_kube::helm::diff_helm_revisions;
@@ -2466,6 +2465,12 @@ impl WackOpsEngine {
             } else {
                 None
             };
+            let detail = demo.detail_for(&req.target);
+            let git_patch = detail.as_ref().and_then(|detail| {
+                let live = parse_single_yaml_document(&detail.yaml).ok()?;
+                let now = Utc::now().to_rfc3339();
+                build_git_patch(&live, &detail.summary, &req, &summary, &now).ok()
+            });
             let preview = ActionPreview {
                 preview_id: Uuid::new_v4().to_string(),
                 context_id: req.context_id.clone(),
@@ -2483,9 +2488,8 @@ impl WackOpsEngine {
                 requires_typed_confirmation,
                 can_execute: blocked_reason.is_none(),
                 blocked_reason,
-                gitops_owner: demo
-                    .detail_for(&req.target)
-                    .and_then(|detail| detail.gitops_owner),
+                gitops_owner: detail.as_ref().and_then(|d| d.gitops_owner.clone()),
+                git_patch,
             };
             let namespaced = req.target.namespace.is_some();
             self.cache_preview(&req, &preview, namespaced).await;
@@ -2508,38 +2512,6 @@ impl WackOpsEngine {
         self.cache_preview(&resolved_req, &preview, namespaced)
             .await;
         Ok(preview)
-    }
-
-    /// The change as a patch for Git. Works in Read-Only mode, because it changes nothing.
-    pub async fn get_git_patch(&self, req: MutationRequest) -> Result<GitPatch, ErrorDetail> {
-        let title = format_mutation_summary(&MutationRequest {
-            ai_attribution: None,
-            ..req.clone()
-        });
-        let demo = self
-            .demo_clusters
-            .read()
-            .await
-            .get(&req.context_id)
-            .cloned();
-        if let Some(demo) = demo {
-            let detail = demo
-                .detail_for(&req.target)
-                .ok_or_else(|| KubeError::NotFound(req.target.name.clone()).to_error_detail())?;
-            return parse_single_yaml_document(&detail.yaml)
-                .and_then(|live| build_git_patch(&live, &detail.summary, &req, &title))
-                .map_err(|e| e.to_error_detail());
-        }
-        let (target, namespaced) = self.resolve_target_ref(&req.target).await;
-        let mut req = MutationRequest { target, ..req };
-        if !namespaced {
-            req.target.namespace = None;
-        }
-        let patch = async {
-            let client = self.get_or_build_client(&req.context_id).await?;
-            read_git_patch(&client, &req, namespaced, &title).await
-        };
-        patch.await.map_err(|e: KubeError| e.to_error_detail())
     }
 
     /// Removes and returns the preview that allows `req`, so each preview can run one change.
@@ -3795,7 +3767,7 @@ mod tests {
             preview_id: None,
             ai_attribution: None,
         };
-        let preview = engine.preview_action(request.clone()).await.unwrap();
+        let preview = engine.preview_action(request).await.unwrap();
         assert!(!preview.can_execute);
         let owner = preview.gitops_owner.unwrap();
         assert_eq!(
@@ -3803,7 +3775,7 @@ mod tests {
             ("Argo CD", Some("payments"))
         );
 
-        let patch = engine.get_git_patch(request).await.unwrap();
+        let patch = preview.git_patch.unwrap();
         let ops: serde_json::Value = serde_json::from_str(&patch.json_patch).unwrap();
         assert_eq!(
             ops,

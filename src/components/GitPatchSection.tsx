@@ -11,7 +11,7 @@ const TABS = [
 /** A change as text to copy to Git. */
 export function GitPatchSection({ patch }: { patch: GitPatch }) {
   const [tab, setTab] = useState<(typeof TABS)[number]['id']>('kustomize');
-  const [copied, setCopied] = useState<string | null>(null);
+  const [copied, setCopied] = useState<{ tab: string; done: boolean } | null>(null);
   const headingRef = useRef<HTMLHeadingElement>(null);
   const tabRefs = useRef<Record<string, HTMLButtonElement | null>>({});
 
@@ -23,11 +23,13 @@ export function GitPatchSection({ patch }: { patch: GitPatch }) {
   const copy = async () => {
     try {
       await navigator.clipboard.writeText(patch[tab]);
-      setCopied(tab);
+      setCopied({ tab, done: true });
     } catch {
-      setCopied(null);
+      setCopied({ tab, done: false });
     }
   };
+
+  const result = copied?.tab === tab ? copied : null;
 
   return (
     <section className="git-patch" aria-labelledby="git-patch-title">
@@ -78,8 +80,8 @@ export function GitPatchSection({ patch }: { patch: GitPatch }) {
           ))}
         </div>
         <button type="button" className="btn" onClick={() => void copy()}>
-          {copied === tab ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
-          {copied === tab ? 'Copied' : 'Copy'}
+          {result?.done ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
+          <span aria-live="polite">{result ? (result.done ? 'Copied' : 'Copy failed') : 'Copy'}</span>
         </button>
       </div>
       <pre

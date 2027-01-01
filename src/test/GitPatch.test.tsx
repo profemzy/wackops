@@ -39,11 +39,12 @@ function preview(changes: Partial<ActionPreview> = {}): ActionPreview {
     blockedReason: 'Read-Only mode is active.',
     canExecute: false,
     gitopsOwner: owner,
+    gitPatch: patch,
     ...changes,
   };
 }
 
-function dialog(shown: ActionPreview, onGetGitPatch: () => Promise<GitPatch>) {
+function dialog(shown: ActionPreview) {
   return (
     <MutationPreviewDialog
       preview={shown}
@@ -53,12 +54,11 @@ function dialog(shown: ActionPreview, onGetGitPatch: () => Promise<GitPatch>) {
       onCancel={() => {}}
       onConfirm={async () => {}}
       onRefresh={() => {}}
-      onGetGitPatch={onGetGitPatch}
     />
   );
 }
 
-const button = () => screen.queryByRole('button', { name: 'Get patch for Git' });
+const button = () => screen.queryByRole('button', { name: 'Show patch for Git' });
 
 describe('patch for Git', () => {
   beforeAll(() => {
@@ -68,9 +68,9 @@ describe('patch for Git', () => {
   });
 
   it('can be copied in Read-Only mode', async () => {
-    const writeText = vi.fn(async () => {});
+    const writeText = vi.fn(async (_: string) => {});
     Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
-    render(dialog(preview(), async () => patch));
+    render(dialog(preview()));
     expect(screen.getByText('Managed by Argo CD: shop.')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Apply change' })).toBeDisabled();
 
@@ -85,37 +85,28 @@ describe('patch for Git', () => {
     expect(writeText).toHaveBeenCalledWith('## Scale it');
   });
 
-  it('belongs only to the preview it was made for', async () => {
-    let finish = (_: GitPatch) => {};
-    const view = render(dialog(preview(), () => new Promise((resolve) => (finish = resolve))));
+  it('says if it could not be copied', async () => {
+    const writeText = async () => Promise.reject(new Error('denied'));
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    render(dialog(preview()));
     fireEvent.click(button()!);
-    view.rerender(dialog(preview({ previewId: 'p2' }), async () => patch));
-    finish(patch);
-    await Promise.resolve();
+    fireEvent.click(screen.getByRole('button', { name: 'Copy' }));
+    expect(await screen.findByRole('button', { name: 'Copy failed' })).toBeInTheDocument();
+  });
+
+  it('closes when the preview is refreshed', () => {
+    const view = render(dialog(preview()));
+    fireEvent.click(button()!);
+    expect(screen.getByRole('tabpanel')).toBeInTheDocument();
+    view.rerender(dialog(preview({ previewId: 'p2' })));
     expect(screen.queryByRole('tabpanel')).not.toBeInTheDocument();
     expect(button()).toBeEnabled();
   });
 
-  it('shows why there is none', async () => {
-    render(dialog(preview(), async () => Promise.reject({ message: 'Cluster unreachable' })));
-    fireEvent.click(button()!);
-    expect(await screen.findByRole('alert', { name: '' })).toBeInTheDocument();
-    expect(screen.getByText('Cluster unreachable')).toBeInTheDocument();
-    expect(button()).toBeEnabled();
-  });
-
-  it.each<[string, Partial<ActionPreview>]>([
-    ['a deletion', { mutationKind: 'delete' }],
-    ['a change that changes nothing', { isNoop: true }],
-    ['a Secret', { target: { ...preview().target, kind: 'Secret' } }],
-    ['an object that another one creates', { gitopsOwner: { ...owner, createdFrom: 'InferenceService ai/chat' } }],
-  ])('is not offered for %s', (_, changes) => {
-    render(dialog(preview(changes), async () => patch));
+  it('is not offered without one, and names the object to change instead', () => {
+    const createdFrom = 'InferenceService ai/chat';
+    render(dialog(preview({ gitPatch: null, gitopsOwner: { ...owner, createdFrom } })));
     expect(button()).not.toBeInTheDocument();
-  });
-
-  it('names the object to change instead of one that another object creates', () => {
-    render(dialog(preview({ gitopsOwner: { ...owner, createdFrom: 'InferenceService ai/chat' } }), async () => patch));
     expect(screen.getByText(/created from InferenceService ai\/chat, so change that one/)).toBeInTheDocument();
   });
 });

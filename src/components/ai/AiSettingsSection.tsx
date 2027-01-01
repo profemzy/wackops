@@ -15,7 +15,6 @@ import {
 } from 'lucide-react';
 import { getApi } from '@/api/client';
 import { PSEUDONYMIZED, STILL_VISIBLE } from './AiContextManifest';
-import { errorText } from '@/errorText';
 import type {
   AiAuthMode,
   AiConnectionTestResult,
@@ -198,6 +197,12 @@ function profileToInput(p: AiProviderProfile): AiProviderProfileInput {
     temperature: p.temperature,
     isDefault: p.isDefault,
   };
+}
+
+function errorText(err: unknown): string {
+  return typeof err === 'object' && err && 'message' in err
+    ? String((err as { message: unknown }).message)
+    : String(err);
 }
 
 export function AiSettingsSection({

@@ -317,6 +317,8 @@ export interface ActionPreview {
   blockedReason: string | null;
   canExecute: boolean;
   gitopsOwner?: GitOpsOwner | null;
+  /** This change for Git, if a patch can make it there. */
+  gitPatch?: GitPatch | null;
 }
 
 export interface ActionExecutionResult {

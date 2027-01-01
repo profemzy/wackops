@@ -18,7 +18,6 @@ import type {
   DiagnosticsReport,
   EventSummary,
   Generation,
-  GitPatch,
   GpuLive,
   GpuOverview,
   HelmListResult,
@@ -131,7 +130,6 @@ export interface WackOpsApi {
   ): Promise<WriteModeState>;
   getWriteMode(contextId: ContextId): Promise<WriteModeState>;
   previewMutation(request: MutationRequest): Promise<ActionPreview>;
-  getGitPatch(request: MutationRequest): Promise<GitPatch>;
   executeMutation(
     request: MutationRequest,
     confirmationText: string | null,
@@ -268,7 +266,6 @@ const tauriApi: WackOpsApi = {
     invoke<WriteModeState>('set_write_mode', { contextId, enabled, reason }),
   getWriteMode: (contextId) => invoke<WriteModeState>('get_write_mode', { contextId }),
   previewMutation: (request) => invoke<ActionPreview>('preview_mutation', { request }),
-  getGitPatch: (request) => invoke<GitPatch>('get_git_patch', { request }),
   executeMutation: (request, confirmationText) =>
     invoke<ActionExecutionResult>('execute_mutation', { request, confirmationText }),
   fetchPodLogs: (contextId, namespace, podName, container, previous, timestamps, tailLines) =>

@@ -21,9 +21,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 use wackops_domain::{
     ActionExecutionResult, ActionPreview, ApiResourceDescriptor, ContextId, DiffLineKind,
-    EventSummary, GitPatch, HelmListResult, MutationKind, MutationRequest, NamespaceScope,
-    PrinterColumnSpec, RbacCheckRequest, RbacVerdict, ResourceDetail, ResourceRef, ResourceSummary,
-    SemanticDiffLine,
+    EventSummary, HelmListResult, MutationKind, MutationRequest, NamespaceScope, PrinterColumnSpec,
+    RbacCheckRequest, RbacVerdict, ResourceDetail, ResourceRef, ResourceSummary, SemanticDiffLine,
 };
 
 pub async fn fetch_kubernetes_version(client: &Client) -> Result<String, KubeError> {
@@ -619,21 +618,6 @@ fn summarize(target: &ResourceRef, object: &DynamicObject) -> ResourceSummary {
     )
 }
 
-/// Reads the object of `req` and turns the change into a patch for Git. Changes nothing.
-pub async fn read_git_patch(
-    client: &Client,
-    req: &MutationRequest,
-    namespaced: bool,
-    title: &str,
-) -> Result<GitPatch, KubeError> {
-    let object = target_api(client, &req.target, namespaced)
-        .get(&req.target.name)
-        .await
-        .map_err(KubeError::from_kube)?;
-    let live = serde_json::to_value(&object).map_err(|e| KubeError::Internal(e.to_string()))?;
-    build_git_patch(&live, &summarize(&req.target, &object), req, title)
-}
-
 pub async fn preview_mutation(
     client: &Client,
     req: &MutationRequest,
@@ -668,8 +652,8 @@ pub async fn preview_mutation(
     // Carries the identity this preview read. Scale and ConfigMap writes fail if the version has
     // changed, and a delete fails if the object was recreated under the same name.
     let mut target = req.target.clone();
-    let mut gitops_owner = None;
-    let owner_of = |object: &DynamicObject| summarize(&req.target, object).gitops_owner();
+    let mut live = None;
+    let now = Utc::now().to_rfc3339();
     let summary;
 
     let dry_run_result: Result<String, KubeError> = match req.mutation_kind {
@@ -679,7 +663,7 @@ pub async fn preview_mutation(
                 .get(&req.target.name)
                 .await
                 .map_err(KubeError::from_kube)?;
-            gitops_owner = owner_of(&current_obj);
+            live = Some(current_obj.clone());
             target.resource_version = current_obj.metadata.resource_version.clone();
             let current = current_obj
                 .data
@@ -730,7 +714,11 @@ pub async fn preview_mutation(
             }
         }
         MutationKind::Restart => {
-            let now = Utc::now().to_rfc3339();
+            live = Some(
+                api.get(&req.target.name)
+                    .await
+                    .map_err(KubeError::from_kube)?,
+            );
             summary = format!("Rollout restart {} '{}'", req.target.kind, req.target.name);
             diff_lines.push(SemanticDiffLine {
                 kind: DiffLineKind::Modified,
@@ -761,10 +749,7 @@ pub async fn preview_mutation(
                 &Patch::Merge(&patch),
             )
             .await
-            .map(|object| {
-                gitops_owner = owner_of(&object);
-                "Server-side dry-run passed.".to_string()
-            })
+            .map(|_| "Server-side dry-run passed.".to_string())
             .map_err(KubeError::from_kube)
         }
         MutationKind::SuspendCronJob | MutationKind::ResumeCronJob => {
@@ -773,7 +758,7 @@ pub async fn preview_mutation(
                 .get(&req.target.name)
                 .await
                 .map_err(KubeError::from_kube)?;
-            gitops_owner = owner_of(&current_obj);
+            live = Some(current_obj.clone());
             target.resource_version = current_obj.metadata.resource_version.clone();
             let current = current_obj
                 .data
@@ -835,7 +820,7 @@ pub async fn preview_mutation(
                 .get(&req.target.name)
                 .await
                 .map_err(KubeError::from_kube)?;
-            gitops_owner = owner_of(&current_obj);
+            live = Some(current_obj.clone());
             target.uid = current_obj.metadata.uid.unwrap_or_default();
             target.resource_version = current_obj.metadata.resource_version;
             let both_known = !req.target.uid.is_empty() && !target.uid.is_empty();
@@ -857,7 +842,7 @@ pub async fn preview_mutation(
                 .get(&req.target.name)
                 .await
                 .map_err(KubeError::from_kube)?;
-            gitops_owner = owner_of(&current_obj);
+            live = Some(current_obj.clone());
             target.resource_version = current_obj.metadata.resource_version.clone();
             let mut old_data = BTreeMap::new();
             if let Some(m) = current_obj.data.get("data").and_then(Value::as_object) {
@@ -929,7 +914,7 @@ pub async fn preview_mutation(
                     .get(&req.target.name)
                     .await
                     .map_err(KubeError::from_kube)?;
-                gitops_owner = owner_of(&current_obj);
+                live = Some(current_obj.clone());
                 let current_val = serde_json::to_value(&current_obj).unwrap_or(Value::Null);
                 diff_lines = diff_json_values("", &current_val, &parsed);
                 is_noop = diff_lines.is_empty();
@@ -993,6 +978,13 @@ pub async fn preview_mutation(
         None
     };
 
+    let (gitops_owner, git_patch) = live.map_or((None, None), |object| {
+        let object_summary = summarize(&req.target, &object);
+        let live = serde_json::to_value(&object).unwrap_or_default();
+        let patch = build_git_patch(&live, &object_summary, req, &summary, &now);
+        (object_summary.gitops_owner(), patch.ok())
+    });
+
     Ok(ActionPreview {
         preview_id: Uuid::new_v4().to_string(),
         context_id: req.context_id.clone(),
@@ -1011,6 +1003,7 @@ pub async fn preview_mutation(
         can_execute: blocked_reason.is_none(),
         blocked_reason,
         gitops_owner,
+        git_patch,
     })
 }
 

@@ -13,11 +13,11 @@ use wackops_domain::{
     AiContextEgressPolicy, AiContextPolicyEntry, AiModelsResult, AiProviderProfile,
     AiProviderProfileInput, AiSettings, AiStreamEnvelope, ApiResourceDescriptor, ContextId,
     ContextInfo, DependencyGraph, DiagnosticsReport, ErrorDetail, EventSummary, Generation,
-    GitPatch, GpuLive, GpuOverview, HelmListResult, HelmReleaseSummary, HelmRevisionDiff,
-    HomeOverview, IncidentReport, LogBatch, LogLine, MutationRequest, NamespaceScope,
-    PortForwardInfo, PrepareAiPromptRequest, PreparedPromptManifest, ProjectDefinition,
-    RbacCheckRequest, RbacCheckResult, ResourceDetail, ResourceRef, ResourceSummary,
-    ScopedResponse, SearchResultItem, StorageProblem, UserPreferences, WriteModeState,
+    GpuLive, GpuOverview, HelmListResult, HelmReleaseSummary, HelmRevisionDiff, HomeOverview,
+    IncidentReport, LogBatch, LogLine, MutationRequest, NamespaceScope, PortForwardInfo,
+    PrepareAiPromptRequest, PreparedPromptManifest, ProjectDefinition, RbacCheckRequest,
+    RbacCheckResult, ResourceDetail, ResourceRef, ResourceSummary, ScopedResponse,
+    SearchResultItem, StorageProblem, UserPreferences, WriteModeState,
 };
 use wackops_engine::WackOpsEngine;
 
@@ -315,14 +315,6 @@ async fn preview_mutation(
     request: MutationRequest,
 ) -> Result<ActionPreview, ErrorDetail> {
     state.engine.preview_action(request).await
-}
-
-#[tauri::command]
-async fn get_git_patch(
-    state: State<'_, AppState>,
-    request: MutationRequest,
-) -> Result<GitPatch, ErrorDetail> {
-    state.engine.get_git_patch(request).await
 }
 
 #[tauri::command]
@@ -717,7 +709,6 @@ pub fn run() {
             set_write_mode,
             get_write_mode,
             preview_mutation,
-            get_git_patch,
             execute_mutation,
             fetch_pod_logs,
             start_log_stream,

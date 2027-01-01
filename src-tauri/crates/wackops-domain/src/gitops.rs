@@ -60,22 +60,28 @@ impl GitOpsOwner {
             label(&key("name")).map(|name| (name, label(&key("namespace"))))
         };
 
-        let (tool, app, app_namespace, uses_helm) =
-            if argo_app.is_some() || ARGO_OPTIONS.iter().any(|key| annotation(key).is_some()) {
-                ("Argo CD", argo_app.map(String::from), None, chart)
-            } else if let Some((name, namespace)) = flux("kustomize") {
-                ("Flux", Some(name.clone()), namespace.cloned(), false)
-            } else if let Some((name, namespace)) = flux("helm") {
-                ("Flux", Some(name.clone()), namespace.cloned(), true)
-            } else if let Some(id) = annotation("objectset.rio.cattle.io/id") {
-                let bundle = label("fleet.cattle.io/bundle-name").unwrap_or(id);
-                ("Fleet / Rancher", Some(bundle.clone()), None, chart)
-            } else if helm_label || release.is_some() {
-                let namespace = annotation("meta.helm.sh/release-namespace");
-                ("Helm", release.cloned(), namespace.cloned(), true)
-            } else {
-                return None;
+        let (tool, app, app_namespace, uses_helm) = if let Some(app) = argo_app {
+            // `<namespace>_<name>` if the application is not in the namespace of Argo CD
+            let (namespace, name) = match app.split_once('_') {
+                Some((namespace, name)) => (Some(namespace.to_string()), name),
+                None => (None, app),
             };
+            ("Argo CD", Some(name.to_string()), namespace, chart)
+        } else if let Some((name, namespace)) = flux("kustomize") {
+            ("Flux", Some(name.clone()), namespace.cloned(), false)
+        } else if let Some((name, namespace)) = flux("helm") {
+            ("Flux", Some(name.clone()), namespace.cloned(), true)
+        } else if let Some(id) = annotation("objectset.rio.cattle.io/id") {
+            let bundle = label("fleet.cattle.io/bundle-name").unwrap_or(id);
+            ("Fleet / Rancher", Some(bundle.clone()), None, chart)
+        } else if helm_label || release.is_some() {
+            let namespace = annotation("meta.helm.sh/release-namespace");
+            ("Helm", release.cloned(), namespace.cloned(), true)
+        } else if ARGO_OPTIONS.iter().any(|key| annotation(key).is_some()) {
+            ("Argo CD", None, None, chart)
+        } else {
+            return None;
+        };
         Some(Self {
             tool: tool.into(),
             app,
@@ -87,9 +93,14 @@ impl GitOpsOwner {
 }
 
 /// The object that `object` is created from, if it is not in Git itself. Controllers such as KServe
-/// copy the tracking ID of Argo CD to the objects that they create.
+/// and Knative copy the tracking ID of Argo CD to the objects that they create.
 pub fn created_from(object: &ResourceSummary) -> Option<String> {
     let own = &object.resource_ref;
+    let own_group = own
+        .api_version
+        .split_once('/')
+        .map_or("", |(group, _)| group);
+    let own_namespace = own.namespace.as_deref().unwrap_or_default();
     let named = |kind: &str, namespace: &str, name: &str| match namespace {
         "" => format!("{kind} {name}"),
         namespace => format!("{kind} {namespace}/{name}"),
@@ -97,17 +108,24 @@ pub fn created_from(object: &ResourceSummary) -> Option<String> {
     // `<application>:<group>/<kind>:<namespace>/<name>`
     let tracked = object.annotations.get(TRACKING_ID).and_then(|id| {
         let mut parts = id.splitn(3, ':').skip(1);
-        let (_, kind) = parts.next()?.split_once('/')?;
+        let (group, kind) = parts.next()?.split_once('/')?;
         let (namespace, name) = parts.next()?.split_once('/')?;
-        Some((kind, namespace, name))
+        Some((group, kind, namespace, name))
     });
-    if let Some((kind, namespace, name)) = tracked {
-        if kind == own.kind && name == own.name {
+    if let Some((group, kind, namespace, name)) = tracked {
+        let same_kind = group == own_group && kind == own.kind;
+        // For an object without a namespace, the ID can name the one that Argo CD deploys to
+        let same_namespace = own_namespace.is_empty() || namespace == own_namespace;
+        if same_kind && same_namespace && name == own.name {
             return None;
         }
-        return Some(named(kind, namespace, name));
+        // Knative has a Service too
+        let kind = match kind == own.kind && !same_kind {
+            true => format!("{kind} ({group})"),
+            false => kind.to_string(),
+        };
+        return Some(named(&kind, namespace, name));
     }
     let owner = object.owner_refs.first()?;
-    let namespace = own.namespace.as_deref().unwrap_or_default();
-    Some(named(&owner.kind, namespace, &owner.name))
+    Some(named(&owner.kind, own_namespace, &owner.name))
 }

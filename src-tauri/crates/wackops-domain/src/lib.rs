@@ -602,6 +602,9 @@ pub struct ActionPreview {
     pub can_execute: bool,
     #[serde(default)]
     pub gitops_owner: Option<GitOpsOwner>,
+    /// This change for Git, if a patch can make it there.
+    #[serde(default)]
+    pub git_patch: Option<GitPatch>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

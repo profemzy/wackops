@@ -1,18 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { AlertTriangle, BrainCircuit, CheckCircle2, GitBranch, Lock, ShieldBan, X } from 'lucide-react';
 import { GitPatchSection } from '@/components/GitPatchSection';
-import { errorText } from '@/errorText';
 import { gitOpsDriftWarning, gitOpsOwnerName } from '@/types/ipc';
-import type { ActionExecutionResult, ActionPreview, GitPatch, MutationKind } from '@/types/ipc';
-
-/** Git needs a whole file for these instead of a patch. */
-const WITHOUT_PATCH: MutationKind[] = ['createYaml', 'delete', 'rolloutUndo'];
-
-type PatchState = { previewId: string } & (
-  | { status: 'loading' }
-  | { status: 'failed'; error: string }
-  | { status: 'ready'; patch: GitPatch }
-);
+import type { ActionExecutionResult, ActionPreview } from '@/types/ipc';
 
 interface MutationPreviewDialogProps {
   preview: ActionPreview | null;
@@ -23,7 +13,6 @@ interface MutationPreviewDialogProps {
   onCancel: () => void;
   onConfirm: (confirmationText: string | null) => Promise<ActionExecutionResult | void>;
   onRefresh: () => void;
-  onGetGitPatch: () => Promise<GitPatch>;
   onExplainRbacDenial?: (reason: string) => void;
 }
 
@@ -36,13 +25,12 @@ export function MutationPreviewDialog({
   onCancel,
   onConfirm,
   onRefresh,
-  onGetGitPatch,
   onExplainRbacDenial,
 }: MutationPreviewDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const cancelRef = useRef<HTMLButtonElement>(null);
   const [typed, setTyped] = useState({ previewId: '', text: '' });
-  const [patchState, setPatchState] = useState<PatchState | null>(null);
+  const [patchShownFor, setPatchShownFor] = useState<string | null>(null);
 
   useEffect(() => {
     const el = dialogRef.current;
@@ -65,23 +53,8 @@ export function MutationPreviewDialog({
   const typedOk = !preview.requiresTypedConfirmation || confirmInput === preview.target.name;
   const busy = executing || refreshing;
   const owner = preview.gitopsOwner ?? null;
-  const { previewId } = preview;
-  const gitPatch = patchState?.previewId === previewId ? patchState : null;
-  const offersPatch =
-    !preview.isNoop &&
-    !owner?.createdFrom &&
-    preview.target.kind !== 'Secret' &&
-    !WITHOUT_PATCH.includes(preview.mutationKind);
-  const loadPatch = async () => {
-    setPatchState({ previewId, status: 'loading' });
-    let next: PatchState;
-    try {
-      next = { previewId, status: 'ready', patch: await onGetGitPatch() };
-    } catch (err) {
-      next = { previewId, status: 'failed', error: errorText(err) };
-    }
-    setPatchState((now) => (now?.previewId === previewId ? next : now));
-  };
+  const gitPatch = preview.gitPatch ?? null;
+  const patchShown = patchShownFor === preview.previewId;
   const applyEnabled = preview.canExecute && typedOk && !busy && !error;
   const refreshButton = (
     <button type="button" className="btn" style={{ flexShrink: 0 }} disabled={busy} onClick={onRefresh}>
@@ -251,14 +224,7 @@ export function MutationPreviewDialog({
             </div>
           </div>
 
-          {gitPatch?.status === 'ready' && <GitPatchSection patch={gitPatch.patch} />}
-          {gitPatch?.status === 'failed' && (
-            <div className="state-banner danger" role="alert">
-              <span>
-                <strong>No patch for Git:</strong> {gitPatch.error}
-              </span>
-            </div>
-          )}
+          {gitPatch && patchShown && <GitPatchSection patch={gitPatch} />}
 
           {preview.requiresTypedConfirmation && preview.canExecute && !error && (
             <div>
@@ -283,15 +249,15 @@ export function MutationPreviewDialog({
           <button ref={cancelRef} type="button" className="btn" disabled={busy} onClick={onCancel}>
             Cancel
           </button>
-          {offersPatch && gitPatch?.status !== 'ready' && (
+          {gitPatch && !patchShown && (
             <button
               type="button"
               className={owner ? 'btn btn-primary' : 'btn'}
-              disabled={busy || gitPatch?.status === 'loading'}
-              onClick={() => void loadPatch()}
+              disabled={busy}
+              onClick={() => setPatchShownFor(preview.previewId)}
             >
               <GitBranch size={14} aria-hidden="true" />
-              {gitPatch?.status === 'loading' ? 'Reading...' : 'Get patch for Git'}
+              Show patch for Git
             </button>
           )}
           <button
