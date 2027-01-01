@@ -189,8 +189,11 @@ fn default_first_byte_timeout_secs() -> u64 {
     30
 }
 
+/// Reasoning models spend part of this before they start to answer.
+pub const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 4096;
+
 fn default_max_output_tokens() -> u32 {
-    1536
+    DEFAULT_MAX_OUTPUT_TOKENS
 }
 
 fn default_temperature() -> f32 {

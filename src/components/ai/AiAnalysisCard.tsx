@@ -105,6 +105,8 @@ export function AiAnalysisCard({
       }
       if (errorDetail) {
         setLiveStatus(`AI analysis failed: ${errorDetail.message}`);
+      } else if (truncated) {
+        setLiveStatus(`AI analysis for ${title} is incomplete: the model ran out of tokens.`);
       } else if (result) {
         setLiveStatus(`AI analysis complete for ${title}.`);
       } else {
@@ -118,7 +120,7 @@ export function AiAnalysisCard({
         stillGeneratingTimerRef.current = null;
       }
     };
-  }, [streaming, title, result, errorDetail]);
+  }, [streaming, title, result, errorDetail, truncated]);
 
   const displayedMarkdown = result?.rawMarkdown || streamText;
   const attribution = [endpointHost, modelLabel].filter(Boolean).join('/') || 'AI Assistant';
@@ -392,8 +394,10 @@ export function AiAnalysisCard({
                     : errorDetail.code === 'AI_RATE_LIMITED' || errorDetail.code === 'AI_QUOTA_EXHAUSTED'
                       ? 'AI Rate Limit / Quota Exceeded'
                       : errorDetail.code === 'AI_CONTEXT_TOO_LARGE'
-                        ? 'Context Window Exceeded'
-                        : 'AI Request Failed'}
+                        ? 'Token Limit Exceeded'
+                        : errorDetail.code === 'AI_NO_ANSWER'
+                          ? 'No Answer From the Model'
+                          : 'AI Request Failed'}
               </strong>{' '}
               {errorDetail.message}
               {errorDetail.nextStep ? ` ${errorDetail.nextStep}` : ''}
@@ -405,6 +409,28 @@ export function AiAnalysisCard({
                 Retry
               </button>
             )}
+            {onOpenSettings && (
+              <button type="button" className="btn btn-quiet" onClick={onOpenSettings}>
+                AI Settings
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {!streaming && truncated && (
+        <div className="state-banner warning">
+          <div style={{ display: 'flex', alignItems: 'flex-start', gap: 8 }}>
+            <AlertTriangle size={15} aria-hidden="true" style={{ flexShrink: 0, marginTop: 2 }} />
+            <div>
+              <strong>This answer is incomplete.</strong> The model ran out of tokens. Raise Max Output Tokens
+              in AI Settings or attach less context, then try again.
+            </div>
+          </div>
+          <div className="toolbar-row" style={{ flexShrink: 0 }}>
+            <button type="button" className="btn" onClick={onRegenerate}>
+              Retry
+            </button>
             {onOpenSettings && (
               <button type="button" className="btn btn-quiet" onClick={onOpenSettings}>
                 AI Settings
@@ -487,7 +513,7 @@ export function AiAnalysisCard({
         </div>
       )}
 
-      {!streaming && (durationMs !== null || usage?.totalTokens || truncated) && (
+      {!streaming && (durationMs !== null || usage?.totalTokens) && (
         <div
           className="tabular"
           style={{
@@ -501,14 +527,15 @@ export function AiAnalysisCard({
             paddingTop: 6,
           }}
         >
-          {durationMs !== null && <span>Completed in {(durationMs / 1000).toFixed(1)}s</span>}
+          {durationMs !== null && (
+            <span>
+              {truncated ? 'Stopped after' : 'Completed in'} {(durationMs / 1000).toFixed(1)}s
+            </span>
+          )}
           {usage?.totalTokens && (
             <span>
               Tokens: {usage.promptTokens ?? '?'} in / {usage.completionTokens ?? '?'} out ({usage.totalTokens} total)
             </span>
-          )}
-          {truncated && (
-            <span className="status-pill warning">Output truncated at max_output_tokens</span>
           )}
         </div>
       )}

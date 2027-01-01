@@ -145,6 +145,11 @@ function classifyUrlPreview(rawUrl: string, allowInsecureLanHttp: boolean): {
   }
 }
 
+/** Same default and range as the Rust side. */
+const DEFAULT_MAX_OUTPUT_TOKENS = 4096;
+const clampOutputTokens = (tokens: number) =>
+  tokens ? Math.max(128, Math.min(16384, Math.round(tokens))) : DEFAULT_MAX_OUTPUT_TOKENS;
+
 function emptyDraft(preset: AiProviderPreset = 'ollama'): AiProviderProfileInput {
   const d = PRESET_DEFAULTS[preset];
   return {
@@ -159,7 +164,7 @@ function emptyDraft(preset: AiProviderPreset = 'ollama'): AiProviderProfileInput
     caCertPath: null,
     allowInsecureLanHttp: false,
     firstByteTimeoutSecs: d.timeoutSecs,
-    maxOutputTokens: 1536,
+    maxOutputTokens: DEFAULT_MAX_OUTPUT_TOKENS,
     temperature: 0.15,
     isDefault: true,
   };
@@ -678,6 +683,22 @@ export function AiSettingsSection({
                       ...draft,
                       firstByteTimeoutSecs: Math.max(5, Math.min(180, Number(e.target.value) || 30)),
                     })
+                  }
+                />
+              </label>
+
+              <label className="form-field">
+                <span className="form-label">Max Output Tokens (includes reasoning)</span>
+                <input
+                  type="number"
+                  className="input tabular"
+                  min={128}
+                  max={16384}
+                  step={128}
+                  value={draft.maxOutputTokens || ''}
+                  onChange={(e) => setDraft({ ...draft, maxOutputTokens: Number(e.target.value) })}
+                  onBlur={() =>
+                    setDraft({ ...draft, maxOutputTokens: clampOutputTokens(draft.maxOutputTokens) })
                   }
                 />
               </label>

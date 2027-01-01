@@ -3,6 +3,7 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import tauriConf from '../../src-tauri/tauri.conf.json';
 import defaultCaps from '../../src-tauri/capabilities/default.json';
 import { App } from '@/App';
+import { AiAnalysisCard } from '@/components/ai/AiAnalysisCard';
 import { AiMarkdown } from '@/components/ai/AiMarkdown';
 import { AiSettingsSection } from '@/components/ai/AiSettingsSection';
 import { useAiSession } from '@/components/ai/useAiSession';
@@ -517,6 +518,60 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
       />,
     );
     expect(screen.queryByRole('button', { name: /Enable AI Assistant now/i })).toBeNull();
+  });
+
+  it('saves the output token limit, keeping it within what the app accepts', async () => {
+    const saveSpy = vi.fn(async () => sampleProfile());
+    setApiClientForTesting(buildMinimalMockApi({ saveAiProfile: saveSpy }));
+    render(
+      <AiSettingsSection
+        contexts={[]}
+        settings={defaultAiSettings(true)}
+        profiles={[sampleProfile()]}
+        contextPolicies={[]}
+        onRefreshAiState={async () => {}}
+      />,
+    );
+    const limit = screen.getByLabelText(/Max Output Tokens/i);
+    expect(limit).toHaveValue(1536);
+    fireEvent.change(limit, { target: { value: '8' } });
+    expect(limit).toHaveValue(8);
+    fireEvent.change(limit, { target: { value: '99999' } });
+    fireEvent.blur(limit);
+    expect(limit).toHaveValue(16384);
+    fireEvent.click(screen.getByRole('button', { name: /Update profile/i }));
+    await waitFor(() => expect(saveSpy).toHaveBeenCalledWith(expect.objectContaining({ maxOutputTokens: 16384 })));
+  });
+
+  it('never presents an answer cut off at the output limit as complete', () => {
+    const openSettings = vi.fn();
+    const card = (streaming: boolean) => (
+      <AiAnalysisCard
+        title="Pod/api-0"
+        streaming={streaming}
+        streamText="The pod is heal"
+        streamReasoning=""
+        result={null}
+        errorState={null}
+        errorDetail={null}
+        usage={null}
+        durationMs={streaming ? null : 7900}
+        truncated={!streaming}
+        isStaleGeneration={false}
+        onStop={() => {}}
+        onRegenerate={() => {}}
+        onClear={() => {}}
+        onOpenSettings={openSettings}
+      />
+    );
+    const { rerender } = render(card(true));
+    rerender(card(false));
+
+    expect(screen.getByText('This answer is incomplete.')).toBeInTheDocument();
+    expect(screen.getByText(/analysis for Pod\/api-0 is incomplete/i)).toBeInTheDocument();
+    expect(screen.queryByText(/complete for|Completed in/i)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'AI Settings' }));
+    expect(openSettings).toHaveBeenCalled();
   });
 
   it('clears write-only API key input immediately after storing and never renders raw secret', async () => {
