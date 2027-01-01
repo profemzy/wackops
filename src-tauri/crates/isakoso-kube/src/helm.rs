@@ -136,6 +136,26 @@ pub fn decode_helm_release_bytes(
     })
 }
 
+/// Parses each `---` document on its own, so a malformed one cannot affect the others.
+/// The multi-document iterator in `serde_yaml_ng` repeats a syntax error forever.
+fn manifest_documents(
+    manifest: &str,
+) -> impl Iterator<Item = Result<Value, serde_yaml_ng::Error>> + use<> {
+    let mut docs = vec![String::new()];
+    for line in manifest.split_inclusive('\n') {
+        let starts_document = line
+            .strip_prefix("---")
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t', '\r', '\n']));
+        if starts_document {
+            docs.push(String::new());
+        }
+        if let Some(doc) = docs.last_mut() {
+            doc.push_str(line);
+        }
+    }
+    docs.into_iter().map(|doc| serde_yaml_ng::from_str(&doc))
+}
+
 /// Structurally parses multi-document Helm manifests via `serde_yaml_ng`.
 /// Drops any `Secret` or `SecretList` document (regardless of quoting, spacing, or inline comments),
 /// drops `Secret` items nested inside `kind: List`, and runs the strengthened JSON/YAML redactor
@@ -149,8 +169,8 @@ pub fn redact_helm_manifest(manifest: &str) -> String {
     let mut out_docs: Vec<String> = Vec::new();
     let mut parsed_any = false;
 
-    for doc_de in serde_yaml_ng::Deserializer::from_str(manifest) {
-        match Value::deserialize(doc_de) {
+    for doc in manifest_documents(manifest) {
+        match doc {
             Ok(Value::Null) => continue,
             Ok(mut val) => {
                 parsed_any = true;
@@ -228,34 +248,32 @@ fn parse_manifest_resources(manifest: &str) -> (BTreeMap<ManifestResourceKey, Va
         .filter(|l| l.contains("[Secret manifest redacted") || l.contains("Secret item(s) redacted"))
         .count();
 
-    for doc_de in serde_yaml_ng::Deserializer::from_str(manifest) {
-        if let Ok(val) = Value::deserialize(doc_de) {
-            if val.is_null() {
-                continue;
-            }
-            let kind = val
-                .get("kind")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            if kind.is_empty()
-                || kind.eq_ignore_ascii_case("Secret")
-                || kind.eq_ignore_ascii_case("SecretList")
-            {
-                continue;
-            }
-            let name = val
-                .pointer("/metadata/name")
-                .and_then(Value::as_str)
-                .unwrap_or("unnamed")
-                .to_string();
-            let namespace = val
-                .pointer("/metadata/namespace")
-                .and_then(Value::as_str)
-                .map(String::from);
-            map.insert((kind, namespace, name), val);
+    for val in manifest_documents(manifest).flatten() {
+        if val.is_null() {
+            continue;
         }
+        let kind = val
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if kind.is_empty()
+            || kind.eq_ignore_ascii_case("Secret")
+            || kind.eq_ignore_ascii_case("SecretList")
+        {
+            continue;
+        }
+        let name = val
+            .pointer("/metadata/name")
+            .and_then(Value::as_str)
+            .unwrap_or("unnamed")
+            .to_string();
+        let namespace = val
+            .pointer("/metadata/namespace")
+            .and_then(Value::as_str)
+            .map(String::from);
+        map.insert((kind, namespace, name), val);
     }
 
     (map, redacted_secret_markers)
@@ -451,6 +469,34 @@ items:
         assert!(redacted.contains("MODE: active"));
         assert!(redacted.contains("[Secret manifest redacted"));
         assert!(redacted.contains("Secret item(s) redacted from List"));
+    }
+
+    #[test]
+    fn one_malformed_document_does_not_hang_or_hide_the_rest() {
+        let config_map = |name: &str, mode: &str| {
+            format!("kind: ConfigMap\nmetadata:\n  name: {name}\ndata:\n  mode: {mode}\n")
+        };
+        let manifest = |mode: &str| {
+            format!(
+                "---\n# Source: chart/empty.yaml\n---\n{}---\nkind: Secret\ndata: [hunter2\n--- # broken above\n{}",
+                config_map("first", "slow"),
+                config_map("last", mode),
+            )
+        };
+
+        let shown = redact_helm_manifest(&manifest("slow"));
+        assert!(shown.contains("name: first") && shown.contains("name: last"));
+        assert_eq!(shown.matches("[Unparseable Helm manifest").count(), 1);
+        assert!(!shown.contains("hunter2"));
+
+        // A no-break space does not end a document, so this is still inside the Secret
+        let quoted = "kind: Secret\ndata: \"first\n---\u{a0}dsn: hunter2\"\n";
+        assert!(!redact_helm_manifest(quoted).contains("hunter2"));
+
+        let (old, _) = parse_manifest_resources(&manifest("slow"));
+        let (new, _) = parse_manifest_resources(&manifest("fast"));
+        assert_eq!(old.len(), 2);
+        assert_ne!(old, new);
     }
 
     #[test]
