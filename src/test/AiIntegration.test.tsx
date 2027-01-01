@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
 import tauriConf from '../../src-tauri/tauri.conf.json';
@@ -610,6 +611,248 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
     });
     expect(input.value).toBe('');
     expect(container.textContent).not.toContain('sk-super-secret-live-token-9876');
+  });
+
+  it('asks for a new API key when the profile moves to another server', async () => {
+    const calls: string[] = [];
+    setApiClientForTesting(
+      buildMinimalMockApi({
+        saveAiProfile: async () => {
+          calls.push('profile');
+          return { ...sampleProfile(), baseUrl: 'https://other.example/v1' };
+        },
+        setAiProfileSecret: async (_id, key) => {
+          calls.push(key);
+          return { ...sampleProfile(), hasApiKey: true };
+        },
+      }),
+    );
+    render(
+      <AiSettingsSection
+        contexts={[]}
+        settings={defaultAiSettings(true)}
+        profiles={[{ ...sampleProfile(), hasApiKey: true, keyLast4: '1234' }]}
+        contextPolicies={[]}
+        onRefreshAiState={async () => {}}
+      />,
+    );
+    const url = screen.getByLabelText(/Base URL/i);
+    fireEvent.change(url, { target: { value: 'http://127.0.0.1:11434/openai/v1' } });
+    expect(screen.queryByText(/saved API key will be removed/i)).not.toBeInTheDocument();
+
+    fireEvent.change(url, { target: { value: 'https://other.example/v1' } });
+    expect(screen.getByText(/saved API key will be removed/i)).toBeInTheDocument();
+    // Storing now would give the new key to the old server.
+    expect(screen.queryByRole('button', { name: 'Store key' })).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('API key'), { target: { value: 'sk-other' } });
+    fireEvent.click(screen.getByRole('button', { name: /Update profile/i }));
+    await waitFor(() => expect(calls).toEqual(['profile', 'sk-other']));
+  });
+
+  it('warns about the saved key even when the new server needs none, and refreshes after a failed key save', async () => {
+    const refreshSpy = vi.fn(async () => {});
+    setApiClientForTesting(
+      buildMinimalMockApi({
+        saveAiProfile: async () => ({ ...sampleProfile(), baseUrl: 'https://other.example/v1' }),
+        setAiProfileSecret: async () => {
+          throw { code: 'AI_CREDENTIAL_ERROR', message: 'Credential Manager is locked' };
+        },
+      }),
+    );
+    render(
+      <AiSettingsSection
+        contexts={[]}
+        settings={defaultAiSettings(true)}
+        profiles={[{ ...sampleProfile(), hasApiKey: true }]}
+        contextPolicies={[]}
+        onRefreshAiState={refreshSpy}
+      />,
+    );
+    fireEvent.change(screen.getByLabelText(/Base URL/i), { target: { value: 'https://other.example/v1' } });
+    fireEvent.change(screen.getByLabelText('API key'), { target: { value: 'sk-other' } });
+    fireEvent.click(screen.getByRole('button', { name: /Update profile/i }));
+    expect(await screen.findByText(/Credential Manager is locked/)).toBeInTheDocument();
+    expect(refreshSpy).toHaveBeenCalled();
+
+    fireEvent.change(screen.getByLabelText(/Authentication Mode/i), { target: { value: 'none' } });
+    expect(screen.getByText(/saved API key will be removed/i)).toBeInTheDocument();
+  });
+
+  it('keeps a new profile and its typed key selected, also when storing the key fails', async () => {
+    const first = { ...sampleProfile(), id: 'first', name: 'First' };
+    const second = { ...sampleProfile(), id: 'second', name: 'Second', isDefault: false };
+    // As over real IPC, so that the form renders between the steps
+    const reply = () => new Promise((resolve) => setTimeout(resolve, 5));
+    const storeKey = vi.fn(async (id: string, _key: string) => {
+      await reply();
+      if (storeKey.mock.calls.length === 1) throw { message: 'Credential Manager is locked' };
+      return { ...second, id, hasApiKey: true };
+    });
+    setApiClientForTesting(
+      buildMinimalMockApi({ saveAiProfile: async () => second, setAiProfileSecret: storeKey }),
+    );
+    function Settings() {
+      const [profiles, setProfiles] = useState([first]);
+      return (
+        <AiSettingsSection
+          contexts={[]}
+          settings={defaultAiSettings(true)}
+          profiles={profiles}
+          contextPolicies={[]}
+          onRefreshAiState={async () => {
+            await reply();
+            setProfiles([first, second]);
+          }}
+        />
+      );
+    }
+    render(<Settings />);
+    fireEvent.click(screen.getByRole('button', { name: /Add profile/i }));
+    fireEvent.change(screen.getByLabelText(/Authentication Mode/i), { target: { value: 'bearer' } });
+    fireEvent.change(screen.getByLabelText('API key'), { target: { value: 'sk-second' } });
+    fireEvent.click(screen.getByRole('button', { name: /Save profile/i }));
+
+    expect(await screen.findByText(/Credential Manager is locked/)).toBeInTheDocument();
+    const retry = await screen.findByRole('button', { name: /Store key/i });
+    expect(screen.getByLabelText(/Profile Name/i)).toHaveValue('Second');
+    fireEvent.click(retry);
+    await waitFor(() => expect(storeKey).toHaveBeenCalledTimes(2));
+    expect(storeKey.mock.calls).toEqual([
+      ['second', 'sk-second'],
+      ['second', 'sk-second'],
+    ]);
+  });
+
+  it('never moves a typed key to another profile when the selected one disappears', async () => {
+    const first = { ...sampleProfile(), id: 'first', name: 'First' };
+    const second = { ...sampleProfile(), id: 'second', name: 'Second', isDefault: false };
+    setApiClientForTesting(buildMinimalMockApi());
+    const settings = (profiles: AiProviderProfile[]) => (
+      <AiSettingsSection
+        contexts={[]}
+        settings={defaultAiSettings(true)}
+        profiles={profiles}
+        contextPolicies={[]}
+        onRefreshAiState={async () => {}}
+      />
+    );
+    const { rerender } = render(settings([first, second]));
+    fireEvent.change(screen.getByLabelText('API key'), { target: { value: 'sk-first' } });
+    rerender(settings([second]));
+    expect(screen.getByLabelText(/Profile Name/i)).toHaveValue('Second');
+    expect(screen.getByLabelText('API key')).toHaveValue('');
+  });
+
+  it('drops a typed key when its profile is deleted or its server changes', async () => {
+    const first = { ...sampleProfile(), id: 'first', name: 'First', hasApiKey: true };
+    const second = { ...sampleProfile(), id: 'second', name: 'Second', isDefault: false };
+    const storeKey = vi.fn(async () => first);
+    setApiClientForTesting(
+      buildMinimalMockApi({
+        saveAiProfile: async (input) => ({ ...first, ...input }) as AiProviderProfile,
+        setAiProfileSecret: storeKey,
+        deleteAiProfile: async () => {},
+      }),
+    );
+    function Settings() {
+      const [profiles, setProfiles] = useState([first, second]);
+      return (
+        <AiSettingsSection
+          contexts={[]}
+          settings={defaultAiSettings(true)}
+          profiles={profiles}
+          contextPolicies={[]}
+          onRefreshAiState={async () => setProfiles([first])}
+        />
+      );
+    }
+    render(<Settings />);
+    fireEvent.click(screen.getByRole('button', { name: 'Second' }));
+    fireEvent.change(screen.getByLabelText('API key'), { target: { value: 'sk-second' } });
+    fireEvent.click(screen.getByRole('button', { name: /Delete profile/i }));
+    await waitFor(() => expect(screen.getByLabelText(/Profile Name/i)).toHaveValue('First'));
+    fireEvent.click(screen.getByRole('button', { name: /Update profile/i }));
+    await waitFor(() => expect(screen.getByRole('button', { name: /Update profile/i })).toBeEnabled());
+
+    fireEvent.click(screen.getByRole('button', { name: /Add profile/i }));
+    fireEvent.change(screen.getByLabelText(/Provider Preset/i), { target: { value: 'openAi' } });
+    fireEvent.change(screen.getByLabelText('API key'), { target: { value: 'sk-openai' } });
+    fireEvent.change(screen.getByLabelText(/Provider Preset/i), { target: { value: 'ollama' } });
+    fireEvent.change(screen.getByLabelText(/Authentication Mode/i), { target: { value: 'bearer' } });
+    expect(screen.getByLabelText('API key')).toHaveValue('');
+    fireEvent.click(screen.getByRole('button', { name: /Save profile/i }));
+    await screen.findByRole('button', { name: /Update profile/i });
+    expect(storeKey).not.toHaveBeenCalled();
+  });
+
+  it('locks the profile form while a save is running', async () => {
+    let finishSave = () => {};
+    const first = { ...sampleProfile(), id: 'first', name: 'First' };
+    const second = { ...sampleProfile(), id: 'second', name: 'Second', isDefault: false };
+    setApiClientForTesting(
+      buildMinimalMockApi({
+        saveAiProfile: () => new Promise((resolve) => (finishSave = () => resolve(first))),
+      }),
+    );
+    render(
+      <AiSettingsSection
+        contexts={[]}
+        settings={defaultAiSettings(true)}
+        profiles={[first, second]}
+        contextPolicies={[]}
+        onRefreshAiState={async () => {}}
+      />,
+    );
+    const controls = () => [
+      screen.getByRole('button', { name: 'Second' }),
+      screen.getByRole('button', { name: /Add profile/i }),
+      screen.getByRole('button', { name: /Delete profile/i }),
+      screen.getByLabelText(/Base URL/i),
+      screen.getByLabelText('API key'),
+    ];
+    fireEvent.click(screen.getByRole('button', { name: /Update profile/i }));
+    for (const control of controls()) expect(control).toBeDisabled();
+    await act(async () => finishSave());
+    for (const control of controls()) expect(control).toBeEnabled();
+  });
+
+  it('regenerating under the ask policy shows the new prompt for review instead of sending it', async () => {
+    const sendSpy = vi.fn(async () => 'stream-1');
+    const prepareSpy = vi.fn(
+      async () =>
+        ({ manifestId: 'man', contextId: 'ctx-a', generation: 5, egressPolicy: 'ask' }) as PreparedPromptManifest,
+    );
+    setApiClientForTesting(buildMinimalMockApi({ prepareAiPrompt: prepareSpy, sendAiPrompt: sendSpy }));
+    const { result } = renderHook(() => useAiSession('ctx-a', 5));
+    await act(async () => {
+      await result.current.prepare({
+        contextId: 'ctx-a',
+        generation: 5,
+        taskKind: 'diagnoseIncident',
+        userPrompt: 'Explain',
+        attachments: [],
+      });
+    });
+    await act(async () => {
+      await result.current.sendManifest(result.current.state.manifest!);
+    });
+    expect(sendSpy).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      await result.current.regenerate();
+    });
+    expect(prepareSpy).toHaveBeenCalledTimes(2);
+    expect(sendSpy).toHaveBeenCalledTimes(1);
+    expect(result.current.state.manifestConsumed).toBe(false);
+
+    prepareSpy.mockImplementation(
+      async () =>
+        ({ manifestId: 'man', contextId: 'ctx-a', generation: 5, egressPolicy: 'allow' }) as PreparedPromptManifest,
+    );
+    await act(async () => {
+      await result.current.regenerate();
+    });
+    expect(sendSpy).toHaveBeenCalledTimes(2);
   });
 
   it('drops stale (contextId, generation) SSE chunks and cancels active streams on context switch', async () => {

@@ -150,6 +150,14 @@ const DEFAULT_MAX_OUTPUT_TOKENS = 4096;
 const clampOutputTokens = (tokens: number) =>
   tokens ? Math.max(128, Math.min(16384, Math.round(tokens))) : DEFAULT_MAX_OUTPUT_TOKENS;
 
+function originOf(url: string): string | null {
+  try {
+    return new URL(url.trim()).origin;
+  } catch {
+    return null;
+  }
+}
+
 function emptyDraft(preset: AiProviderPreset = 'ollama'): AiProviderProfileInput {
   const d = PRESET_DEFAULTS[preset];
   return {
@@ -204,10 +212,21 @@ export function AiSettingsSection({
   const [draft, setDraft] = useState<AiProviderProfileInput>(() =>
     profiles[0] ? profileToInput(profiles[0]) : emptyDraft('ollama'),
   );
-  const [apiKeyInput, setApiKeyInput] = useState('');
+  // A typed key counts only for the profile and server it was typed for.
+  const [typedKey, setTypedKey] = useState<{
+    value: string;
+    profileId: string;
+    origin: string | null;
+  } | null>(null);
+  const draftOrigin = originOf(draft.baseUrl);
+  const apiKeyInput =
+    typedKey?.profileId === selectedId && typedKey.origin === draftOrigin && draft.authMode.mode !== 'none'
+      ? typedKey.value
+      : '';
   const [replacingKey, setReplacingKey] = useState(false);
   const [savingProfile, setSavingProfile] = useState(false);
   const [savingKey, setSavingKey] = useState(false);
+  const [deletingProfile, setDeletingProfile] = useState(false);
   const [togglingEnabled, setTogglingEnabled] = useState(false);
   const [testing, setTesting] = useState(false);
   const [fetchingModels, setFetchingModels] = useState(false);
@@ -249,6 +268,8 @@ export function AiSettingsSection({
     }
     const found = profiles.find((p) => p.id === selectedId);
     if (!found) {
+      setTypedKey(null);
+      setReplacingKey(false);
       if (profiles[0]) {
         setSelectedId(profiles[0].id);
         setDraft(profileToInput(profiles[0]));
@@ -263,6 +284,9 @@ export function AiSettingsSection({
     () => (selectedId === '__new__' ? null : profiles.find((p) => p.id === selectedId) ?? null),
     [profiles, selectedId],
   );
+  const serverChanged =
+    selectedProfile !== null && draftOrigin !== originOf(selectedProfile.baseUrl);
+  const keyWillBeRemoved = serverChanged && selectedProfile.hasApiKey;
 
   const policyMap = useMemo(() => {
     const m = new Map<string, AiContextPolicyEntry>();
@@ -306,18 +330,15 @@ export function AiSettingsSection({
   const handleSaveProfile = async () => {
     setFormError(null);
     setSavingProfile(true);
+    let saved: AiProviderProfile | null = null;
     try {
-      const saved = await getApi().saveAiProfile(draft);
+      saved = await getApi().saveAiProfile(draft);
       // If user typed a fresh API key alongside saving the profile, store it strictly in CredMan and wipe input immediately
       if (apiKeyInput.trim()) {
         await getApi().setAiProfileSecret(saved.id, apiKeyInput.trim());
-        setApiKeyInput('');
+        setTypedKey(null);
         setReplacingKey(false);
       }
-      await onRefreshAiState();
-      setCreatingNew(false);
-      setSelectedId(saved.id);
-      setDraft(profileToInput(saved));
       onToast?.('healthy', `Saved AI profile "${saved.name}"`);
     } catch (err) {
       const msg =
@@ -326,6 +347,16 @@ export function AiSettingsSection({
           : String(err);
       setFormError(msg);
     } finally {
+      // Also after a failure, because part of the change may have been saved.
+      await onRefreshAiState().catch((err) => setFormError(String(err)));
+      // Only after the refresh: until then a new profile is not in the list and cannot be selected.
+      if (saved) {
+        const { id } = saved;
+        setCreatingNew(false);
+        setSelectedId(id);
+        setTypedKey((prev) => prev && { ...prev, profileId: id });
+        setDraft(profileToInput(saved));
+      }
       setSavingProfile(false);
     }
   };
@@ -336,7 +367,7 @@ export function AiSettingsSection({
     setSavingKey(true);
     try {
       await getApi().setAiProfileSecret(selectedProfile.id, apiKeyInput.trim());
-      setApiKeyInput('');
+      setTypedKey(null);
       setReplacingKey(false);
       await onRefreshAiState();
       onToast?.('healthy', 'API key stored in Windows Credential Manager');
@@ -357,7 +388,7 @@ export function AiSettingsSection({
     setSavingKey(true);
     try {
       await getApi().clearAiProfileSecret(selectedProfile.id);
-      setApiKeyInput('');
+      setTypedKey(null);
       setReplacingKey(false);
       await onRefreshAiState();
       onToast?.('info', 'API key removed from Windows Credential Manager');
@@ -371,8 +402,11 @@ export function AiSettingsSection({
   const handleDeleteProfile = async () => {
     if (!selectedProfile) return;
     setFormError(null);
+    setDeletingProfile(true);
     try {
       await getApi().deleteAiProfile(selectedProfile.id);
+      setTypedKey(null);
+      setReplacingKey(false);
       setSelectedId('__new__');
       setDraft(emptyDraft('ollama'));
       setTestResult(null);
@@ -381,6 +415,8 @@ export function AiSettingsSection({
       onToast?.('info', `Deleted AI profile "${selectedProfile.name}"`);
     } catch (err) {
       setFormError(String(err));
+    } finally {
+      setDeletingProfile(false);
     }
   };
 
@@ -462,461 +498,475 @@ export function AiSettingsSection({
 
       {showSetup && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 14, paddingTop: 4 }}>
-          {/* Profile selector bar */}
-          <div className="toolbar-row" style={{ justifyContent: 'space-between' }}>
-            <div className="toolbar-row">
-              {profiles.map((p) => (
+          <fieldset
+            disabled={savingProfile || savingKey || deletingProfile}
+            style={{ display: 'contents' }}
+          >
+            {/* Profile selector bar */}
+            <div className="toolbar-row" style={{ justifyContent: 'space-between' }}>
+              <div className="toolbar-row">
+                {profiles.map((p) => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    className={selectedId === p.id ? 'btn btn-ai' : 'btn'}
+                    onClick={() => {
+                      setCreatingNew(false);
+                      setSelectedId(p.id);
+                      setDraft(profileToInput(p));
+                      setTypedKey(null);
+                      setReplacingKey(false);
+                      setTestResult(null);
+                      setModels([]);
+                      setFormError(null);
+                    }}
+                  >
+                    {p.endpointClass === 'publicCloud' ? (
+                      <Globe size={13} aria-hidden="true" />
+                    ) : (
+                      <HardDrive size={13} aria-hidden="true" />
+                    )}
+                    <span>{p.name}</span>
+                    {p.isDefault && <span className="status-pill stale">Default</span>}
+                  </button>
+                ))}
                 <button
-                  key={p.id}
                   type="button"
-                  className={selectedId === p.id ? 'btn btn-ai' : 'btn'}
+                  className={selectedId === '__new__' ? 'btn btn-ai' : 'btn btn-quiet'}
                   onClick={() => {
-                    setCreatingNew(false);
-                    setSelectedId(p.id);
-                    setDraft(profileToInput(p));
-                    setApiKeyInput('');
+                    setCreatingNew(true);
+                    setSelectedId('__new__');
+                    setDraft(emptyDraft('ollama'));
+                    setTypedKey(null);
                     setReplacingKey(false);
                     setTestResult(null);
                     setModels([]);
                     setFormError(null);
                   }}
                 >
-                  {p.endpointClass === 'publicCloud' ? (
-                    <Globe size={13} aria-hidden="true" />
-                  ) : (
-                    <HardDrive size={13} aria-hidden="true" />
-                  )}
-                  <span>{p.name}</span>
-                  {p.isDefault && <span className="status-pill stale">Default</span>}
+                  <Plus size={13} aria-hidden="true" />
+                  Add profile
                 </button>
-              ))}
-              <button
-                type="button"
-                className={selectedId === '__new__' ? 'btn btn-ai' : 'btn btn-quiet'}
-                onClick={() => {
-                  setCreatingNew(true);
-                  setSelectedId('__new__');
-                  setDraft(emptyDraft('ollama'));
-                  setApiKeyInput('');
-                  setReplacingKey(false);
-                  setTestResult(null);
-                  setModels([]);
-                  setFormError(null);
-                }}
-              >
-                <Plus size={13} aria-hidden="true" />
-                Add profile
-              </button>
-            </div>
+              </div>
 
-            {selectedProfile && (
-              <button
-                type="button"
-                className="btn btn-quiet"
-                style={{ color: 'var(--isakoso-danger-text)' }}
-                onClick={() => void handleDeleteProfile()}
-              >
-                <Trash2 size={13} aria-hidden="true" />
-                Delete profile
-              </button>
-            )}
-          </div>
-
-          {formError && (
-            <div className="state-banner danger" role="alert">
-              <span>{formError}</span>
-            </div>
-          )}
-
-          {/* Profile Editor Form */}
-          <div
-            className="card"
-            style={{ background: 'var(--isakoso-bg-sunken)', padding: 12, display: 'flex', flexDirection: 'column', gap: 10 }}
-          >
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: 10 }}>
-              <label className="form-field">
-                <span className="form-label">Provider Preset</span>
-                <select
-                  className="select"
-                  value={draft.preset}
-                  onChange={(e) => {
-                    const nextPreset = e.target.value as AiProviderPreset;
-                    const d = PRESET_DEFAULTS[nextPreset];
-                    setDraft((prev) => ({
-                      ...prev,
-                      preset: nextPreset,
-                      name: prev.id ? prev.name : d.name,
-                      baseUrl: d.baseUrl,
-                      model: d.model,
-                      authMode: d.authMode,
-                      proxyMode: d.proxyMode,
-                      firstByteTimeoutSecs: d.timeoutSecs,
-                    }));
-                  }}
+              {selectedProfile && (
+                <button
+                  type="button"
+                  className="btn btn-quiet"
+                  style={{ color: 'var(--isakoso-danger-text)' }}
+                  onClick={() => void handleDeleteProfile()}
                 >
-                  <option value="ollama">Ollama (Local)</option>
-                  <option value="liteLlm">LiteLLM Proxy</option>
-                  <option value="vllm">vLLM / llama.cpp</option>
-                  <option value="openAi">OpenAI (Cloud)</option>
-                  <option value="openRouter">OpenRouter (Cloud)</option>
-                  <option value="custom">Custom OpenAI-Compatible</option>
-                </select>
-              </label>
+                  <Trash2 size={13} aria-hidden="true" />
+                  Delete profile
+                </button>
+              )}
+            </div>
 
-              <label className="form-field">
-                <span className="form-label">Profile Name</span>
-                <input
-                  type="text"
-                  className="input"
-                  value={draft.name}
-                  onChange={(e) => setDraft({ ...draft, name: e.target.value })}
-                  placeholder="e.g. Local Ollama"
-                />
-              </label>
+            {formError && (
+              <div className="state-banner danger" role="alert">
+                <span>{formError}</span>
+              </div>
+            )}
 
-              <label className="form-field" style={{ gridColumn: '1 / -1' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-                  <span className="form-label">OpenAI-Compatible Base URL</span>
-                  <span className={`status-pill ${urlClass.tone}`}>{urlClass.label}</span>
-                </div>
-                <input
-                  type="url"
-                  className="input mono"
-                  value={draft.baseUrl}
-                  onChange={(e) => setDraft({ ...draft, baseUrl: e.target.value })}
-                  placeholder="http://127.0.0.1:11434/v1 or https://api.openai.com/v1"
-                />
-              </label>
-
-              <label className="form-field">
-                <span className="form-label">Model ID (manual override always supported)</span>
-                <div style={{ display: 'flex', gap: 6, minWidth: 0 }}>
-                  <input
-                    type="text"
-                    className="input mono"
-                    style={{ flex: 1, minWidth: 0 }}
-                    value={draft.model}
-                    onChange={(e) => setDraft({ ...draft, model: e.target.value })}
-                    placeholder="e.g. qwen2.5:14b or gpt-4.1-mini"
-                  />
-                  {selectedProfile && (
-                    <button
-                      type="button"
-                      className="btn"
-                      style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
-                      disabled={fetchingModels}
-                      onClick={() => void handleFetchModels()}
-                    >
-                      <RefreshCw size={13} aria-hidden="true" />
-                      {fetchingModels ? 'Listing...' : 'Fetch Models'}
-                    </button>
-                  )}
-                </div>
-                {models.length > 0 && (
+            {/* Profile Editor Form */}
+            <div
+              className="card"
+              style={{ background: 'var(--isakoso-bg-sunken)', padding: 12, display: 'flex', flexDirection: 'column', gap: 10 }}
+            >
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: 10 }}>
+                <label className="form-field">
+                  <span className="form-label">Provider Preset</span>
                   <select
-                    className="select mono"
-                    aria-label="Choose discovered model"
-                    value={models.some((m) => m.id === draft.model) ? draft.model : ''}
+                    className="select"
+                    value={draft.preset}
                     onChange={(e) => {
-                      if (e.target.value) setDraft({ ...draft, model: e.target.value });
+                      const nextPreset = e.target.value as AiProviderPreset;
+                      const d = PRESET_DEFAULTS[nextPreset];
+                      setDraft((prev) => ({
+                        ...prev,
+                        preset: nextPreset,
+                        name: prev.id ? prev.name : d.name,
+                        baseUrl: d.baseUrl,
+                        model: d.model,
+                        authMode: d.authMode,
+                        proxyMode: d.proxyMode,
+                        firstByteTimeoutSecs: d.timeoutSecs,
+                      }));
                     }}
                   >
-                    <option value="">Select discovered model ({models.length})...</option>
-                    {models.map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.id}
-                      </option>
-                    ))}
+                    <option value="ollama">Ollama (Local)</option>
+                    <option value="liteLlm">LiteLLM Proxy</option>
+                    <option value="vllm">vLLM / llama.cpp</option>
+                    <option value="openAi">OpenAI (Cloud)</option>
+                    <option value="openRouter">OpenRouter (Cloud)</option>
+                    <option value="custom">Custom OpenAI-Compatible</option>
                   </select>
-                )}
-                {modelsNote && (
-                  <span style={{ fontSize: '0.73rem', color: 'var(--isakoso-ink-muted)' }}>{modelsNote}</span>
-                )}
-              </label>
+                </label>
 
-              <label className="form-field">
-                <span className="form-label">Authentication Mode</span>
-                <select
-                  className="select"
-                  value={draft.authMode.mode}
-                  onChange={(e) => {
-                    const mode = e.target.value as AiAuthMode['mode'];
-                    if (mode === 'none') setDraft({ ...draft, authMode: { mode: 'none' } });
-                    else if (mode === 'bearer') setDraft({ ...draft, authMode: { mode: 'bearer' } });
-                    else setDraft({ ...draft, authMode: { mode: 'apiKeyHeader', headerName: 'X-Api-Key' } });
-                  }}
-                >
-                  <option value="none">None (Local Ollama / vLLM)</option>
-                  <option value="bearer">Authorization: Bearer</option>
-                  <option value="apiKeyHeader">Custom API Key Header</option>
-                </select>
-              </label>
-
-              {draft.authMode.mode === 'apiKeyHeader' && (
                 <label className="form-field">
-                  <span className="form-label">Header Name</span>
+                  <span className="form-label">Profile Name</span>
                   <input
                     type="text"
-                    className="input mono"
-                    value={draft.authMode.headerName}
-                    onChange={(e) =>
-                      setDraft({
-                        ...draft,
-                        authMode: { mode: 'apiKeyHeader', headerName: e.target.value },
-                      })
-                    }
-                    placeholder="X-Api-Key"
+                    className="input"
+                    value={draft.name}
+                    onChange={(e) => setDraft({ ...draft, name: e.target.value })}
+                    placeholder="e.g. Local Ollama"
                   />
                 </label>
-              )}
 
-              <label className="form-field">
-                <span className="form-label">First-Byte Timeout (seconds)</span>
-                <input
-                  type="number"
-                  className="input tabular"
-                  min={5}
-                  max={180}
-                  value={draft.firstByteTimeoutSecs}
-                  onChange={(e) =>
-                    setDraft({
-                      ...draft,
-                      firstByteTimeoutSecs: Math.max(5, Math.min(180, Number(e.target.value) || 30)),
-                    })
-                  }
-                />
-              </label>
-
-              <label className="form-field">
-                <span className="form-label">Max Output Tokens (includes reasoning)</span>
-                <input
-                  type="number"
-                  className="input tabular"
-                  min={128}
-                  max={16384}
-                  step={128}
-                  value={draft.maxOutputTokens || ''}
-                  onChange={(e) => setDraft({ ...draft, maxOutputTokens: Number(e.target.value) })}
-                  onBlur={() =>
-                    setDraft({ ...draft, maxOutputTokens: clampOutputTokens(draft.maxOutputTokens) })
-                  }
-                />
-              </label>
-
-              <label className="form-field">
-                <span className="form-label">Structured Output Mode</span>
-                <select
-                  className="select"
-                  value={draft.structuredOutputMode}
-                  onChange={(e) =>
-                    setDraft({
-                      ...draft,
-                      structuredOutputMode: e.target.value as AiStructuredOutputMode,
-                    })
-                  }
-                >
-                  <option value="auto">Auto (Markdown + Safe Draft Extraction)</option>
-                  <option value="jsonSchema">JSON Schema (with fallback)</option>
-                  <option value="jsonObject">JSON Object (with fallback)</option>
-                  <option value="promptOnly">Prompt-Only Markdown</option>
-                </select>
-              </label>
-
-              <label className="form-field">
-                <span className="form-label">Custom CA Bundle PEM Path (optional)</span>
-                <input
-                  type="text"
-                  className="input mono"
-                  value={draft.caCertPath ?? ''}
-                  onChange={(e) => setDraft({ ...draft, caCertPath: e.target.value || null })}
-                  placeholder="Optional corporate root CA .pem path"
-                />
-              </label>
-            </div>
-
-            <div className="toolbar-row">
-              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: '0.8rem' }}>
-                <input
-                  type="checkbox"
-                  checked={draft.isDefault}
-                  onChange={(e) => setDraft({ ...draft, isDefault: e.target.checked })}
-                />
-                Default AI profile
-              </label>
-              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: '0.8rem' }}>
-                <input
-                  type="checkbox"
-                  checked={draft.allowInsecureLanHttp}
-                  onChange={(e) => setDraft({ ...draft, allowInsecureLanHttp: e.target.checked })}
-                />
-                Allow plaintext HTTP on private LAN / Tailscale (never permitted for Public Cloud)
-              </label>
-            </div>
-
-            {/* Write-only Windows Credential Manager API Key control */}
-            {draft.authMode.mode !== 'none' && (
-              <div
-                style={{
-                  padding: 10,
-                  borderRadius: 6,
-                  border: '1px solid var(--isakoso-border-subtle)',
-                  background: 'var(--isakoso-bg-surface)',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: 6,
-                }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: '0.8rem', fontWeight: 600 }}>
-                    <KeyRound size={14} aria-hidden="true" />
-                    API Key (Windows Credential Manager - write-only, never stored in SQLite)
-                  </span>
-                  {selectedProfile?.hasApiKey && (
-                    <span className="status-pill healthy mono">
-                      Configured{selectedProfile.keyLast4 ? ` (••••${selectedProfile.keyLast4})` : ''}
-                    </span>
-                  )}
-                </div>
-
-                {selectedProfile?.hasApiKey && !replacingKey ? (
-                  <div className="toolbar-row">
-                    <button
-                      type="button"
-                      className="btn"
-                      onClick={() => setReplacingKey(true)}
-                    >
-                      Replace API key
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-quiet"
-                      disabled={savingKey}
-                      onClick={() => void handleClearApiKey()}
-                    >
-                      Clear API key
-                    </button>
+                <label className="form-field" style={{ gridColumn: '1 / -1' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                    <span className="form-label">OpenAI-Compatible Base URL</span>
+                    <span className={`status-pill ${urlClass.tone}`}>{urlClass.label}</span>
                   </div>
-                ) : (
-                  <div className="toolbar-row">
+                  <input
+                    type="url"
+                    className="input mono"
+                    value={draft.baseUrl}
+                    onChange={(e) => setDraft({ ...draft, baseUrl: e.target.value })}
+                    placeholder="http://127.0.0.1:11434/v1 or https://api.openai.com/v1"
+                  />
+                </label>
+
+                <label className="form-field">
+                  <span className="form-label">Model ID (manual override always supported)</span>
+                  <div style={{ display: 'flex', gap: 6, minWidth: 0 }}>
                     <input
-                      type="password"
+                      type="text"
                       className="input mono"
-                      style={{ flex: 1, minWidth: 220 }}
-                      autoComplete="off"
-                      aria-label="API key"
-                      value={apiKeyInput}
-                      onChange={(e) => setApiKeyInput(e.target.value)}
-                      placeholder="Paste API key (cleared from memory immediately after save)"
+                      style={{ flex: 1, minWidth: 0 }}
+                      value={draft.model}
+                      onChange={(e) => setDraft({ ...draft, model: e.target.value })}
+                      placeholder="e.g. qwen2.5:14b or gpt-4.1-mini"
                     />
                     {selectedProfile && (
                       <button
                         type="button"
                         className="btn"
-                        disabled={savingKey || !apiKeyInput.trim()}
-                        onClick={() => void handleSaveApiKeyOnly()}
+                        style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
+                        disabled={fetchingModels}
+                        onClick={() => void handleFetchModels()}
                       >
-                        {savingKey ? 'Storing...' : 'Store key'}
+                        <RefreshCw size={13} aria-hidden="true" />
+                        {fetchingModels ? 'Listing...' : 'Fetch Models'}
                       </button>
                     )}
-                    {replacingKey && (
+                  </div>
+                  {models.length > 0 && (
+                    <select
+                      className="select mono"
+                      aria-label="Choose discovered model"
+                      value={models.some((m) => m.id === draft.model) ? draft.model : ''}
+                      onChange={(e) => {
+                        if (e.target.value) setDraft({ ...draft, model: e.target.value });
+                      }}
+                    >
+                      <option value="">Select discovered model ({models.length})...</option>
+                      {models.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.id}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                  {modelsNote && (
+                    <span style={{ fontSize: '0.73rem', color: 'var(--isakoso-ink-muted)' }}>{modelsNote}</span>
+                  )}
+                </label>
+
+                <label className="form-field">
+                  <span className="form-label">Authentication Mode</span>
+                  <select
+                    className="select"
+                    value={draft.authMode.mode}
+                    onChange={(e) => {
+                      const mode = e.target.value as AiAuthMode['mode'];
+                      if (mode === 'none') setDraft({ ...draft, authMode: { mode: 'none' } });
+                      else if (mode === 'bearer') setDraft({ ...draft, authMode: { mode: 'bearer' } });
+                      else setDraft({ ...draft, authMode: { mode: 'apiKeyHeader', headerName: 'X-Api-Key' } });
+                    }}
+                  >
+                    <option value="none">None (Local Ollama / vLLM)</option>
+                    <option value="bearer">Authorization: Bearer</option>
+                    <option value="apiKeyHeader">Custom API Key Header</option>
+                  </select>
+                </label>
+
+                {draft.authMode.mode === 'apiKeyHeader' && (
+                  <label className="form-field">
+                    <span className="form-label">Header Name</span>
+                    <input
+                      type="text"
+                      className="input mono"
+                      value={draft.authMode.headerName}
+                      onChange={(e) =>
+                        setDraft({
+                          ...draft,
+                          authMode: { mode: 'apiKeyHeader', headerName: e.target.value },
+                        })
+                      }
+                      placeholder="X-Api-Key"
+                    />
+                  </label>
+                )}
+
+                <label className="form-field">
+                  <span className="form-label">First-Byte Timeout (seconds)</span>
+                  <input
+                    type="number"
+                    className="input tabular"
+                    min={5}
+                    max={180}
+                    value={draft.firstByteTimeoutSecs}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        firstByteTimeoutSecs: Math.max(5, Math.min(180, Number(e.target.value) || 30)),
+                      })
+                    }
+                  />
+                </label>
+
+                <label className="form-field">
+                  <span className="form-label">Max Output Tokens (includes reasoning)</span>
+                  <input
+                    type="number"
+                    className="input tabular"
+                    min={128}
+                    max={16384}
+                    step={128}
+                    value={draft.maxOutputTokens || ''}
+                    onChange={(e) => setDraft({ ...draft, maxOutputTokens: Number(e.target.value) })}
+                    onBlur={() =>
+                      setDraft({ ...draft, maxOutputTokens: clampOutputTokens(draft.maxOutputTokens) })
+                    }
+                  />
+                </label>
+
+                <label className="form-field">
+                  <span className="form-label">Structured Output Mode</span>
+                  <select
+                    className="select"
+                    value={draft.structuredOutputMode}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        structuredOutputMode: e.target.value as AiStructuredOutputMode,
+                      })
+                    }
+                  >
+                    <option value="auto">Auto (Markdown + Safe Draft Extraction)</option>
+                    <option value="jsonSchema">JSON Schema (with fallback)</option>
+                    <option value="jsonObject">JSON Object (with fallback)</option>
+                    <option value="promptOnly">Prompt-Only Markdown</option>
+                  </select>
+                </label>
+
+                <label className="form-field">
+                  <span className="form-label">Custom CA Bundle PEM Path (optional)</span>
+                  <input
+                    type="text"
+                    className="input mono"
+                    value={draft.caCertPath ?? ''}
+                    onChange={(e) => setDraft({ ...draft, caCertPath: e.target.value || null })}
+                    placeholder="Optional corporate root CA .pem path"
+                  />
+                </label>
+              </div>
+
+              <div className="toolbar-row">
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: '0.8rem' }}>
+                  <input
+                    type="checkbox"
+                    checked={draft.isDefault}
+                    onChange={(e) => setDraft({ ...draft, isDefault: e.target.checked })}
+                  />
+                  Default AI profile
+                </label>
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: '0.8rem' }}>
+                  <input
+                    type="checkbox"
+                    checked={draft.allowInsecureLanHttp}
+                    onChange={(e) => setDraft({ ...draft, allowInsecureLanHttp: e.target.checked })}
+                  />
+                  Allow plaintext HTTP on private LAN / Tailscale (never permitted for Public Cloud)
+                </label>
+              </div>
+
+              {/* Write-only Windows Credential Manager API Key control */}
+              {keyWillBeRemoved && (
+                <p style={{ margin: 0, fontSize: '0.78rem', color: 'var(--isakoso-warning-text)' }}>
+                  The saved API key will be removed when you update this profile, because it belongs to{' '}
+                  {originOf(selectedProfile.baseUrl)}. Enter a key for the new server if it needs one.
+                </p>
+              )}
+
+              {draft.authMode.mode !== 'none' && (
+                <div
+                  style={{
+                    padding: 10,
+                    borderRadius: 6,
+                    border: '1px solid var(--isakoso-border-subtle)',
+                    background: 'var(--isakoso-bg-surface)',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 6,
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: '0.8rem', fontWeight: 600 }}>
+                      <KeyRound size={14} aria-hidden="true" />
+                      API Key (Windows Credential Manager - write-only, never stored in SQLite)
+                    </span>
+                    {selectedProfile?.hasApiKey && (
+                      <span className="status-pill healthy mono">
+                        Configured{selectedProfile.keyLast4 ? ` (••••${selectedProfile.keyLast4})` : ''}
+                      </span>
+                    )}
+                  </div>
+
+                  {selectedProfile?.hasApiKey && !replacingKey && !keyWillBeRemoved ? (
+                    <div className="toolbar-row">
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() => setReplacingKey(true)}
+                      >
+                        Replace API key
+                      </button>
                       <button
                         type="button"
                         className="btn btn-quiet"
-                        onClick={() => {
-                          setApiKeyInput('');
-                          setReplacingKey(false);
-                        }}
+                        disabled={savingKey}
+                        onClick={() => void handleClearApiKey()}
                       >
-                        Cancel
+                        Clear API key
                       </button>
-                    )}
-                  </div>
-                )}
-              </div>
-            )}
+                    </div>
+                  ) : (
+                    <div className="toolbar-row">
+                      <input
+                        type="password"
+                        className="input mono"
+                        style={{ flex: 1, minWidth: 220 }}
+                        autoComplete="off"
+                        aria-label="API key"
+                        value={apiKeyInput}
+                        onChange={(e) =>
+                          setTypedKey({ value: e.target.value, profileId: selectedId, origin: draftOrigin })
+                        }
+                        placeholder="Paste API key (cleared from memory immediately after save)"
+                      />
+                      {selectedProfile && !serverChanged && (
+                        <button
+                          type="button"
+                          className="btn"
+                          disabled={savingKey || !apiKeyInput.trim()}
+                          onClick={() => void handleSaveApiKeyOnly()}
+                        >
+                          {savingKey ? 'Storing...' : 'Store key'}
+                        </button>
+                      )}
+                      {replacingKey && !keyWillBeRemoved && (
+                        <button
+                          type="button"
+                          className="btn btn-quiet"
+                          onClick={() => {
+                            setTypedKey(null);
+                            setReplacingKey(false);
+                          }}
+                        >
+                          Cancel
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
 
-            <div className="toolbar-row" style={{ justifyContent: 'space-between' }}>
-              <div className="toolbar-row">
-                <button
-                  type="button"
-                  className="btn btn-action"
-                  disabled={savingProfile}
-                  onClick={() => void handleSaveProfile()}
+              <div className="toolbar-row" style={{ justifyContent: 'space-between' }}>
+                <div className="toolbar-row">
+                  <button
+                    type="button"
+                    className="btn btn-action"
+                    disabled={savingProfile}
+                    onClick={() => void handleSaveProfile()}
+                  >
+                    <Save size={14} aria-hidden="true" />
+                    {savingProfile ? 'Saving...' : selectedProfile ? 'Update profile' : 'Save profile'}
+                  </button>
+                  {selectedProfile && (
+                    <button
+                      type="button"
+                      className="btn btn-ai"
+                      disabled={testing}
+                      onClick={() => void handleTestConnection()}
+                    >
+                      <BrainCircuit size={14} aria-hidden="true" />
+                      {testing ? 'Testing...' : 'Test Connection'}
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {profiles.length > 0 && !settings.enabled && (
+                <div
+                  className="state-banner info"
+                  role="status"
+                  style={{
+                    fontSize: '0.8rem',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 10,
+                    flexWrap: 'wrap',
+                  }}
                 >
-                  <Save size={14} aria-hidden="true" />
-                  {savingProfile ? 'Saving...' : selectedProfile ? 'Update profile' : 'Save profile'}
-                </button>
-                {selectedProfile && (
+                  <span style={{ flex: '1 1 260px', minWidth: 0 }}>
+                    <strong>
+                      {selectedProfile
+                        ? 'AI profile saved, but AI Assistant is still disabled.'
+                        : 'AI Assistant is currently disabled.'}
+                    </strong>{' '}
+                    Enable it to show AI triage tabs and Explain actions across the app.
+                  </span>
                   <button
                     type="button"
                     className="btn btn-ai"
-                    disabled={testing}
-                    onClick={() => void handleTestConnection()}
+                    style={{ flexShrink: 0 }}
+                    disabled={togglingEnabled}
+                    onClick={() => void handleToggleEnabled(true)}
                   >
                     <BrainCircuit size={14} aria-hidden="true" />
-                    {testing ? 'Testing...' : 'Test Connection'}
+                    {togglingEnabled ? 'Enabling...' : 'Enable AI Assistant now'}
                   </button>
-                )}
-              </div>
-            </div>
+                </div>
+              )}
 
-            {profiles.length > 0 && !settings.enabled && (
-              <div
-                className="state-banner info"
-                role="status"
-                style={{
-                  fontSize: '0.8rem',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: 10,
-                  flexWrap: 'wrap',
-                }}
-              >
-                <span style={{ flex: '1 1 260px', minWidth: 0 }}>
-                  <strong>
-                    {selectedProfile
-                      ? 'AI profile saved, but AI Assistant is still disabled.'
-                      : 'AI Assistant is currently disabled.'}
-                  </strong>{' '}
-                  Enable it to show AI triage tabs and Explain actions across the app.
-                </span>
-                <button
-                  type="button"
-                  className="btn btn-ai"
-                  style={{ flexShrink: 0 }}
-                  disabled={togglingEnabled}
-                  onClick={() => void handleToggleEnabled(true)}
+              {testResult && (
+                <div
+                  className={`state-banner ${testResult.state === 'live' ? 'info' : 'danger'}`}
+                  role="status"
+                  style={{ fontSize: '0.8rem' }}
                 >
-                  <BrainCircuit size={14} aria-hidden="true" />
-                  {togglingEnabled ? 'Enabling...' : 'Enable AI Assistant now'}
-                </button>
-              </div>
-            )}
-
-            {testResult && (
-              <div
-                className={`state-banner ${testResult.state === 'live' ? 'info' : 'danger'}`}
-                role="status"
-                style={{ fontSize: '0.8rem' }}
-              >
-                <div style={{ display: 'flex', alignItems: 'flex-start', gap: 8 }}>
-                  {testResult.state === 'live' ? (
-                    <CheckCircle2 size={15} aria-hidden="true" style={{ marginTop: 2 }} />
-                  ) : testResult.state === 'offline' ? (
-                    <WifiOff size={15} aria-hidden="true" style={{ marginTop: 2 }} />
-                  ) : (
-                    <AlertTriangle size={15} aria-hidden="true" style={{ marginTop: 2 }} />
-                  )}
-                  <div>
-                    <strong>{testResult.state === 'live' ? 'Connection verified' : `Test failed (${testResult.state})`}</strong>
-                    {' · '}
-                    <span className="tabular">{testResult.latencyMs}ms</span> - {testResult.message}
+                  <div style={{ display: 'flex', alignItems: 'flex-start', gap: 8 }}>
+                    {testResult.state === 'live' ? (
+                      <CheckCircle2 size={15} aria-hidden="true" style={{ marginTop: 2 }} />
+                    ) : testResult.state === 'offline' ? (
+                      <WifiOff size={15} aria-hidden="true" style={{ marginTop: 2 }} />
+                    ) : (
+                      <AlertTriangle size={15} aria-hidden="true" style={{ marginTop: 2 }} />
+                    )}
+                    <div>
+                      <strong>{testResult.state === 'live' ? 'Connection verified' : `Test failed (${testResult.state})`}</strong>
+                      {' · '}
+                      <span className="tabular">{testResult.latencyMs}ms</span> - {testResult.message}
+                    </div>
                   </div>
                 </div>
-              </div>
-            )}
-          </div>
+              )}
+            </div>
+          </fieldset>
 
           {/* Per-Context Egress Policy Matrix */}
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>

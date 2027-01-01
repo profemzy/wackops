@@ -4537,6 +4537,7 @@ mod tests {
                 temperature: 0.15,
                 is_default: true,
             })
+            .await
             .unwrap();
         let mut settings = engine.get_ai_settings();
         settings.enabled = true;
@@ -4601,9 +4602,88 @@ mod tests {
         assert_eq!(blocked.code, "AI_CONTEXT_BLOCKED");
     }
 
+    fn ai_profile(url: &str) -> isakoso_domain::AiProviderProfileInput {
+        serde_json::from_value(serde_json::json!({
+            "id": "p", "name": "Local", "preset": "ollama", "baseUrl": url, "model": "m",
+            "authMode": { "mode": "bearer" }, "proxyMode": { "mode": "direct" }, "isDefault": true
+        }))
+        .unwrap()
+    }
+
+    async fn prepare_prompt(
+        engine: &IsakosoEngine,
+        ctx: &ContextId,
+        generation: Generation,
+    ) -> isakoso_domain::PreparedPromptManifest {
+        let mut settings = engine.get_ai_settings();
+        settings.enabled = true;
+        engine.save_ai_settings(settings).unwrap();
+        engine
+            .prepare_ai_prompt(isakoso_domain::PrepareAiPromptRequest {
+                context_id: ctx.clone(),
+                generation,
+                task_kind: isakoso_domain::AiTaskKind::DiagnoseIncident,
+                profile_id: None,
+                user_prompt: "Is it healthy?".into(),
+                attachments: Vec::new(),
+                disabled_attachment_ids: Vec::new(),
+                scrub_network_and_pii: None,
+            })
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn saved_ai_key_never_follows_a_profile_to_another_server() {
+        let engine = IsakosoEngine::new_for_test();
+        let stored = async || {
+            let secrets = Arc::clone(&engine.ai_secrets);
+            isakoso_ai::credentials::load_secret_async(secrets, "p".into())
+                .await
+                .unwrap()
+                .is_some()
+        };
+        let first = ai_profile("http://127.0.0.1:11434/v1");
+        engine.save_ai_profile(first).await.unwrap();
+        let key = "sk-first-server-1234".to_string();
+        engine.set_ai_profile_secret("p", key).await.unwrap();
+
+        let same_server = ai_profile("http://127.0.0.1:11434/openai/v1");
+        let saved = engine.save_ai_profile(same_server).await.unwrap();
+        assert!(saved.has_api_key && stored().await);
+
+        // As if saving the key had worked but recording it had not
+        let storage = &engine.storage;
+        storage
+            .update_ai_profile_key_metadata("p", false, None, None)
+            .unwrap();
+        let other_server = ai_profile("http://127.0.0.1:8000/v1");
+        let saved = engine.save_ai_profile(other_server).await.unwrap();
+        assert!(!stored().await, "the key is still stored");
+        assert!(!saved.has_api_key && saved.key_last4.is_none());
+    }
+
+    #[tokio::test]
+    async fn reviewed_ai_prompt_only_goes_to_the_endpoint_it_was_reviewed_for() {
+        let engine = IsakosoEngine::new_for_test();
+        engine.enable_demo_mode().await;
+        let ctx = ContextId::new(DEMO_CTX_PRIMARY);
+        let (generation, _, _) = engine.select_context(ctx.clone()).await;
+        let reviewed = ai_profile("http://127.0.0.1:11434/v1");
+        engine.save_ai_profile(reviewed).await.unwrap();
+        let manifest = prepare_prompt(&engine, &ctx, generation).await;
+
+        assert_eq!(manifest.endpoint_host, "127.0.0.1:11434");
+
+        let moved = ai_profile("http://127.0.0.1:8000/v1");
+        engine.save_ai_profile(moved).await.unwrap();
+        let sent = engine.send_ai_prompt(&manifest.manifest_id, |_| {}).await;
+        assert_eq!(sent.unwrap_err().code, "AI_ENDPOINT_CHANGED");
+    }
+
     #[tokio::test]
     async fn ai_answer_cut_off_at_the_output_limit_is_recorded_as_partial() {
-        use isakoso_domain::{AiStreamPayload, AiTaskKind};
+        use isakoso_domain::AiStreamPayload;
         use tokio::io::AsyncWriteExt;
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4627,28 +4707,8 @@ mod tests {
         engine.enable_demo_mode().await;
         let ctx = ContextId::new(DEMO_CTX_PRIMARY);
         let (generation, _, _) = engine.select_context(ctx.clone()).await;
-        let profile = serde_json::json!({
-            "name": "Local", "preset": "ollama", "baseUrl": url, "model": "m",
-            "authMode": { "mode": "none" }, "proxyMode": { "mode": "direct" }, "isDefault": true
-        });
-        let profile = serde_json::from_value(profile).unwrap();
-        engine.save_ai_profile(profile).unwrap();
-        let mut settings = engine.get_ai_settings();
-        settings.enabled = true;
-        engine.save_ai_settings(settings).unwrap();
-        let manifest = engine
-            .prepare_ai_prompt(isakoso_domain::PrepareAiPromptRequest {
-                context_id: ctx.clone(),
-                generation,
-                task_kind: AiTaskKind::DiagnoseIncident,
-                profile_id: None,
-                user_prompt: "Is it healthy?".into(),
-                attachments: Vec::new(),
-                disabled_attachment_ids: Vec::new(),
-                scrub_network_and_pii: None,
-            })
-            .await
-            .unwrap();
+        engine.save_ai_profile(ai_profile(&url)).await.unwrap();
+        let manifest = prepare_prompt(&engine, &ctx, generation).await;
 
         let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
         let emit = move |event: isakoso_domain::AiStreamEnvelope| {
