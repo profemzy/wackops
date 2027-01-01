@@ -14,6 +14,7 @@ import { resetApiClient, setApiClientForTesting, type IsakosoApi } from '@/api/c
 import { IncidentLensView } from '@/views/IncidentLensView';
 import type {
   ActionPreview,
+  AiConnectionTestResult,
   AiProviderProfile,
   AiSettings,
   AiStreamEnvelope,
@@ -712,6 +713,48 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
 
     fireEvent.change(screen.getByLabelText(/Authentication Mode/i), { target: { value: 'none' } });
     expect(screen.getByText(/saved API key will be removed/i)).toBeInTheDocument();
+  });
+
+  it('shows a connection result only for the profile as it was tested', async () => {
+    const tested = { ...sampleProfile(), updatedAt: '2026-01-01T00:00:00Z' };
+    const moved = { ...tested, baseUrl: 'http://127.0.0.1:8000/v1', updatedAt: '2026-01-02T00:00:00Z' };
+    setApiClientForTesting(
+      buildMinimalMockApi({
+        saveAiProfile: async () => moved,
+        testAiConnection: async () => ({ state: 'live', latencyMs: 5, message: 'ok' }) as AiConnectionTestResult,
+        deleteAiProfile: async () => {
+          throw { code: 'AI_CREDENTIAL_ERROR', message: 'Credential Manager is locked' };
+        },
+      }),
+    );
+    function Settings() {
+      const [profiles, setProfiles] = useState([tested]);
+      return (
+        <AiSettingsSection
+          contexts={[]}
+          settings={defaultAiSettings(true)}
+          profiles={profiles}
+          contextPolicies={[]}
+          onRefreshAiState={async () => setProfiles([moved])}
+        />
+      );
+    }
+    render(<Settings />);
+    const test = screen.getByRole('button', { name: 'Test Connection' });
+    fireEvent.click(test);
+    expect(await screen.findByText('Connection verified')).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText(/Base URL/i), { target: { value: moved.baseUrl } });
+    expect(screen.queryByText('Connection verified')).not.toBeInTheDocument();
+    expect(test).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: /Update profile/i }));
+    await waitFor(() => expect(test).toBeEnabled());
+    expect(screen.queryByText('Connection verified')).not.toBeInTheDocument();
+    fireEvent.click(test);
+    expect(await screen.findByText('Connection verified')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Delete profile/i }));
+    expect(await screen.findByText('Credential Manager is locked')).toBeInTheDocument();
   });
 
   it('keeps a new profile and its typed key selected, also when storing the key fails', async () => {
