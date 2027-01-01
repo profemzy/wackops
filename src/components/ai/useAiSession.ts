@@ -72,6 +72,9 @@ interface BuiltRequest {
   asked?: AskedQuestion;
 }
 
+/** Reads what a question needs. `generation` is the current one, also when the user retries later. */
+type BuildRequest = (generation: Generation) => Promise<BuiltRequest>;
+
 const ASK_NEXT = /^((#+ *|\*\*)ask next( questions)?( *\([^)]*\))?[:* ]*|ask next( questions)?:)$/i;
 
 /** The suggested questions become buttons when the answer is complete, so they are not shown before. */
@@ -102,6 +105,8 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
   const [state, setState] = useState<AiSessionState>(INITIAL_STATE);
   const streamIdRef = useRef<string | null>(null);
   const lastRequestRef = useRef<PrepareAiPromptRequest | null>(null);
+  /** A question that is not built yet, so that it can be tried again if that fails. */
+  const unbuiltRef = useRef<{ build: BuildRequest; mode: PrepareMode } | null>(null);
   const activeContextRef = useRef<ContextId | null>(contextId);
   const activeGenRef = useRef<Generation>(generation);
   const runSeqRef = useRef(0);
@@ -127,6 +132,7 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
   const clear = useCallback(async () => {
     runSeqRef.current += 1;
     lastRequestRef.current = null;
+    unbuiltRef.current = null;
     answeredRef.current = null;
     scrubRef.current = undefined;
     setState(INITIAL_STATE);
@@ -250,7 +256,7 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
 
   const prepare = useCallback(
     async (
-      request: PrepareAiPromptRequest | (() => Promise<BuiltRequest>),
+      request: PrepareAiPromptRequest | BuildRequest,
       { mode = 'new', autoSend = true }: { mode?: PrepareMode; autoSend?: boolean } = {},
     ) => {
       const seq = ++runSeqRef.current;
@@ -262,6 +268,7 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
       const turns = mode === 'same' ? before.turns : kept;
       if (mode === 'new') scrubRef.current = undefined;
       lastRequestRef.current = mode === 'same' && typeof request !== 'function' ? request : null;
+      unbuiltRef.current = typeof request === 'function' ? { build: request, mode } : null;
       await stopStream();
       if (seq !== runSeqRef.current) return null;
       setState((prev) => ({
@@ -286,7 +293,9 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
           req = request;
         } else {
           const built: BuiltRequest =
-            typeof request === 'function' ? await request() : { request, gaps: [], question: request.userPrompt };
+            typeof request === 'function'
+              ? await request(activeGenRef.current)
+              : { request, gaps: [], question: request.userPrompt };
           if (seq !== runSeqRef.current) return null;
           const { gaps, question, asked = null } = built;
           setState((prev) => ({ ...prev, gaps, question, asked }));
@@ -372,8 +381,11 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
     [prepare],
   );
 
+  /** Asks the same question with the same evidence. If that could not be read, it is read again. */
   const regenerate = useCallback(async () => {
     const prevReq = lastRequestRef.current;
+    const unbuilt = unbuiltRef.current;
+    if (!prevReq && unbuilt) await prepare(unbuilt.build, { mode: unbuilt.mode });
     if (!prevReq) return;
     await prepare({ ...prevReq, generation: activeGenRef.current }, { mode: 'same' });
   }, [prepare]);

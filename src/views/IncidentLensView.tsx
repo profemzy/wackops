@@ -168,6 +168,9 @@ export function IncidentLensView({
     });
     return loading;
   };
+  // A retry must read with the current connection, not with that of the first try
+  const loadRef = useRef(load);
+  loadRef.current = load;
 
   useEffect(() => {
     void load();
@@ -230,12 +233,12 @@ export function IncidentLensView({
   const askAboutCluster = (question: string, followsUp = false) => {
     if (!context) return;
     void aiSession.prepare(
-      () =>
+      (current) =>
         buildClusterCheck({
           contextId: context.id,
-          generation: effectiveAiGen,
+          generation: current,
           scope,
-          readReport: () => loadingRef.current ?? load(),
+          readReport: () => loadingRef.current ?? loadRef.current(),
           question,
           taskKind: followsUp ? 'askQuestion' : 'checkCluster',
         }),
@@ -452,13 +455,14 @@ export function IncidentLensView({
               const targets = findings
                 .map((f) => f.target)
                 .filter((t) => same(t.kind, kind) && same(t.name, name) && (!namespace || same(t.namespace, namespace)));
-              if (new Set(targets.map((t) => t.uid)).size === 1) {
+              if (new Set(targets.map((t) => t.namespace)).size === 1) {
                 onSelectResource(targets[0]!);
               } else if (targets.length > 1) {
                 // The answer does not say which one it means, so show them all
                 setNsFilter('all');
                 setCategoryFilter('all');
                 setSearch(name);
+                searchInputRef.current?.focus();
               }
             }}
             onPreviewDraftMutation={

@@ -242,7 +242,11 @@ interface ClusterCheck {
 /** A question about everything in scope, with the findings, the counts and the logs of the worst crash, all read now. */
 export async function buildClusterCheck({ contextId, generation, scope, readReport, question, taskKind }: ClusterCheck) {
   const [report, overview] = await Promise.all([readReport(), readOverview(contextId, generation, scope)]);
-  if (!report) throw new Error('The findings could not be read, so nothing was sent to the AI.');
+  if (!report) {
+    const message = 'The findings could not be read, so nothing was sent to the AI.';
+    const nextStep = 'Check the connection to the cluster and retry.';
+    throw Object.assign(new Error(message), { code: 'FINDINGS_UNREAD', retryable: true, nextStep });
+  }
   const findings = report.findings.filter((f) => f.category !== 'hygiene');
   const crash = await readWorstCrash(findings, generation);
   const gaps = [...overview.gaps, ...crash.gaps];

@@ -1070,13 +1070,18 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
         guidance: '',
         target: pod(name, namespace),
       }) as unknown as IncidentFinding;
+    // An event about a deleted object has its own uid
+    const again = finding('db', 'prod');
+    again.id = 'again';
+    again.title = 'Event';
+    again.target.uid = 'event-uid';
     const { getIncidents } = base;
     const loads: (() => void)[] = [];
     base.getIncidents = async (...args) => {
       await new Promise<void>((resolve) => loads.push(resolve));
       const scope = args[2];
       const findings =
-        scope.kind === 'single' ? [finding('only', scope.namespace)] : [finding('db', 'staging'), finding('db', 'prod')];
+        scope.kind === 'single' ? [finding('only', scope.namespace)] : [finding('db', 'staging'), finding('db', 'prod'), again];
       return { ...(await getIncidents(...args)), data: { findings, unread: [] } };
     };
     base.getResourceDetail = async () => {
@@ -1100,17 +1105,22 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
       const citations = [cite('Which db', null), cite('The prod db', 'prod')];
       const result = { summary: '', citations, drafts: [], followUps: [], rawMarkdown: 'Down.' };
       const payload = { type: 'completed', result, usage: null, durationMs: 1, end: 'finished' };
-      onEvent({ streamId: 's', contextId: context.id, generation: 1, payload } as never);
+      onEvent({ streamId: 's', contextId: context.id, generation: sent.at(-1)!.generation, payload } as never);
       return 's';
     };
     setApiClientForTesting(base);
     const context = (await base.listContexts())[0]!;
     const onSelectResource = vi.fn();
     const onCheckHandled = vi.fn();
-    const lens = (scope: NamespaceScope, checkRequested = false, aiAvailability: 'ready' | 'disabled' = 'ready') => (
+    const lens = (
+      scope: NamespaceScope,
+      checkRequested = false,
+      aiAvailability: 'ready' | 'disabled' = 'ready',
+      generation = 1,
+    ) => (
       <IncidentLensView
         context={context}
-        generation={1}
+        generation={generation}
         scope={scope}
         aiAvailability={aiAvailability}
         checkRequested={checkRequested}
@@ -1120,7 +1130,8 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
     );
     const finish = () => act(async () => loads.splice(0).forEach((done) => done()));
     const all = { kind: 'allNamespaces' } as const;
-    const { rerender } = render(lens(all, true));
+    const checked = render(lens(all, true));
+    const { rerender } = checked;
     expect(onCheckHandled).toHaveBeenCalledTimes(1);
     await act(async () => {});
     // The view and the check-up share one read
@@ -1147,7 +1158,7 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
     await screen.findByText('Down.');
     expect(sent[0]!.attachments).toContainEqual({
       kind: 'incidents',
-      findings: [finding('db', 'staging'), finding('db', 'prod')],
+      findings: [finding('db', 'staging'), finding('db', 'prod'), again],
     });
     expect(screen.getByRole('list', { name: 'Missing from this question' })).toHaveTextContent(
       'Pod db could not be read, so its logs may be missing. pod is gone',
@@ -1156,7 +1167,9 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
     // A name that exists twice is not guessed
     fireEvent.click(screen.getByRole('button', { name: 'Which db' }));
     expect(onSelectResource).not.toHaveBeenCalled();
-    expect(screen.getByLabelText(/filter/i, { selector: 'input' })).toHaveValue('db');
+    const filter = screen.getByLabelText(/filter/i, { selector: 'input' });
+    expect(filter).toHaveValue('db');
+    expect(filter).toHaveFocus();
     fireEvent.click(screen.getByRole('button', { name: 'The prod db' }));
     expect(onSelectResource).toHaveBeenCalledWith(pod('db', 'prod'));
 
@@ -1187,16 +1200,33 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Check Cluster' }));
     await waitFor(() => expect(loads).toHaveLength(1));
     await finish();
-    await screen.findByText(/The findings could not be read, so nothing was sent to the AI/);
+    const failure = await screen.findByText(/The findings could not be read, so nothing was sent to the AI/);
+    expect(failure).toHaveTextContent('Check the connection to the cluster and retry.');
+    expect(failure).not.toHaveTextContent('Error:');
     expect(screen.getByText('Crash in prod')).toBeInTheDocument();
     expect(sent).toHaveLength(2);
+
+    // A retry reads again, with the connection of now
+    const generations: number[] = [];
+    base.getIncidents = async (...args) => {
+      generations.push(args[1]);
+      return live(...args);
+    };
+    checked.rerender(lens(all, false, 'ready', 2));
+    await finish();
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    await waitFor(() => expect(loads).toHaveLength(1));
+    await finish();
+    await screen.findByText('Down.');
+    expect(generations).toEqual([2, 2]);
+    expect(sent[2]).toMatchObject({ generation: 2, taskKind: 'checkCluster', attachments: [{}, { kind: 'incidents' }, {}] });
     base.getIncidents = live;
 
     cleanup();
     render(lens(all, true, 'disabled'));
     await finish();
     await screen.findByText('Crash in prod');
-    expect(sent).toHaveLength(2);
+    expect(sent).toHaveLength(3);
   });
 
   it('keeps a Helm conversation to the release and the revisions that are shown', async () => {
