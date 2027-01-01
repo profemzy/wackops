@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { resetApiClient, setApiClientForTesting, type WackOpsApi } from '@/api/client';
 import { GpuDetailsCard } from '@/components/inspector/GpuDetailsCard';
 import type { GpuDetails, GpuPodDetails, GpuReading, ResourceDetail, ResourceRef } from '@/types/ipc';
@@ -32,6 +32,11 @@ function show(target: ResourceRef, details: GpuDetails | null, gpus?: GpuReading
   return { onSelect, getGpuLive, getGpuDetails, readAgain: () => rerender(card(detailOf(target))) };
 }
 
+async function loadedCard() {
+  await waitFor(() => expect(screen.queryByText('Reading GPU details...')).not.toBeInTheDocument());
+  return screen.getByRole('region', { name: 'GPU' });
+}
+
 afterEach(resetApiClient);
 
 describe('GPU card in the details', () => {
@@ -40,7 +45,7 @@ describe('GPU card in the details', () => {
     const node = gpuNode({ pods: [holder], driverVersion: '580.95.05' });
     const { onSelect, getGpuLive } = show(node.target, { ...nothing, node }, [reading()]);
 
-    const card = await screen.findByRole('region', { name: 'GPU' });
+    const card = await loadedCard();
     expect(card).toHaveTextContent('NVIDIA A1004 GPUs24 GiB memory eachDriver 580.95.05');
     expect(card).toHaveTextContent('2 freeAvailable to Pods');
     expect(await screen.findByRole('list', { name: 'Live GPU data of gpu-1' })).toHaveTextContent('Load97%');
@@ -57,7 +62,7 @@ describe('GPU card in the details', () => {
     const gpus = [reading(), reading({ id: 'GPU-b', name: 'GPU 1', pods: ['ai/other'] })];
     const { onSelect } = show(ref('Pod', 'chat-0'), { ...nothing, node: gpuNode(), pod }, gpus);
 
-    const card = await screen.findByRole('region', { name: 'GPU' });
+    const card = await loadedCard();
     expect(card).toHaveTextContent('1 GPU · NVIDIA A10024 GiB memory each');
     expect(card).not.toHaveTextContent('4 GPUs');
     expect(card).toHaveTextContent('AI servervLLMAI servicechatRuntime classnvidia');
@@ -79,17 +84,25 @@ describe('GPU card in the details', () => {
     const slot = { resource: 'nvidia.com/gpu', unit: 'share' as const, capacity: 4, allocatable: 4, requested: null };
     const node = gpuNode({ sharing: 'mps', slots: [slot] });
     show(ref('Pod', 'chat-0'), { ...nothing, node, pod: podDetails() }, [reading()]);
-    const card = await screen.findByRole('region', { name: 'GPU' });
+    const card = await loadedCard();
     expect(card).toHaveTextContent('1 share · NVIDIA A10024 GiB memory per whole GPU');
-    expect(await screen.findByText(/for the whole GPU, which other Pods can use too/)).toBeInTheDocument();
+    expect(await screen.findByText(/Other Pods can use this too/)).toBeInTheDocument();
+  });
+
+  it('says that a partition is shared if its name says so', async () => {
+    const resource = 'nvidia.com/mig-1g.10gb.shared';
+    const slot = { resource, unit: 'partition' as const, capacity: 4, allocatable: 4, requested: null };
+    const pod = podDetails({ pod: gpuPod('chat-0', { requests: { [resource]: 1 } }) });
+    show(ref('Pod', 'chat-0'), { ...nothing, node: gpuNode({ sharing: 'mig', slots: [slot] }), pod }, [reading()]);
+    expect(await screen.findByText(/Other Pods can use this too/)).toBeInTheDocument();
   });
 
   it('names the partition of a Pod, and warns if its node no longer offers it', async () => {
     const requests = { 'nvidia.com/mig-1g.10gb': 1 };
-    const slot = { resource: 'nvidia.com/mig-1g.10gb', unit: 'partition' as const, capacity: 0, allocatable: 0, requested: null };
+    const slot = { resource: 'nvidia.com/mig-1g.10gb', unit: 'partition' as const, capacity: 7, allocatable: 0, requested: null };
     const pod = podDetails({ pod: gpuPod('chat-0', { requests }) });
     show(ref('Pod', 'chat-0'), { ...nothing, node: gpuNode({ sharing: 'mig', slots: [slot] }), pod });
-    const card = await screen.findByRole('region', { name: 'GPU' });
+    const card = await loadedCard();
     expect(card).toHaveTextContent('1 partition (1g.10gb) · NVIDIA A10024 GiB memory per whole GPU');
     expect(card).toHaveTextContent('does not offer this to new Pods any more');
   });
@@ -144,7 +157,7 @@ describe('GPU card in the details', () => {
       unscheduledReason: '0/4 nodes are available',
     });
     const { getGpuLive } = show(waiting.target, { ...nothing, pod: podDetails({ pod: waiting, server: null }) });
-    const card = await screen.findByRole('region', { name: 'GPU' });
+    const card = await loadedCard();
     expect(card).toHaveTextContent('2 × nvidia.com/mig-1g.10gb');
     expect(card).toHaveTextContent('Waiting for a node. 0/4 nodes are available');
     expect(getGpuLive).not.toHaveBeenCalled();

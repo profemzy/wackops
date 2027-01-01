@@ -9,6 +9,7 @@ import {
   describeHeld,
   describeHeldHardware,
   describeNode,
+  isSharedSlot,
   listRequests,
 } from '@/components/gpuText';
 import { useGpuLive } from '@/components/useGpuLive';
@@ -92,7 +93,7 @@ function Live({ node, pod, generation }: { node: GpuNode; pod?: GpuPod; generati
         node={node.target.name}
         live={live}
         pod={pod && `${pod.target.namespace}/${pod.target.name}`}
-        isShared={pod && node.slots.some((s) => s.unit === 'share' && s.resource in pod.requests)}
+        isShared={pod && node.slots.some((s) => isSharedSlot(s) && s.resource in pod.requests)}
       />
       <div className="gpu-details-live">
         <LiveSwitch live={live} onTurn={(on) => void turn(on)} />
@@ -155,7 +156,7 @@ function PodGpus({
             : listRequests(pod.requests)}
         </Title>
       )}
-      {node?.slots.some((s) => s.resource in pod.requests && s.capacity === 0) && (
+      {node?.slots.some((s) => s.resource in pod.requests && s.allocatable === 0) && (
         <p className="gpu-node-note warning">
           <TriangleAlert size={13} aria-hidden="true" />
           Its node does not offer this to new Pods any more. The Pod keeps it, but may not get it back after a restart.

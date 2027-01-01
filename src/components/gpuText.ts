@@ -75,6 +75,11 @@ export function partitionName(slot: GpuSlots): string | null {
   return slot.unit === 'partition' && name !== 'gpu' ? name.replace(/^mig-/, '') : null;
 }
 
+/** The NVIDIA device plugin can rename what several Pods share, also partitions. */
+export function isSharedSlot(slot: GpuSlots): boolean {
+  return slot.unit === 'share' || slot.resource.endsWith('.shared');
+}
+
 /** What a Pod holds on this node, such as "1 partition (1g.10gb)". */
 export function describeHeld(requests: Record<string, number>, node: GpuNode): string {
   return Object.entries(requests)

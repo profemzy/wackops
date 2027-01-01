@@ -120,7 +120,7 @@ export function LiveGpus({
         ))}
       </ul>
       {isShared && (
-        <p className="gpu-node-note">These numbers are for the whole GPU, which other Pods can use too.</p>
+        <p className="gpu-node-note">Other Pods can use this too, and the numbers include them.</p>
       )}
       <p className="gpu-node-note">Live data from the Pod {readings.exporter}.</p>
     </>
