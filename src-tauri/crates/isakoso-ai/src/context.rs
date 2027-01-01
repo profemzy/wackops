@@ -442,7 +442,7 @@ fn build_system_prompt(task_kind: AiTaskKind, nonce: &str) -> String {
             "Correlate container states, Warning events, and logs. If they show a problem, identify the most probable root cause(s), ordered by likelihood, and propose safe, minimal draft checks or patches. If they show no problem, say so and do not suggest one."
         }
         AiTaskKind::AnalyzeLogs => {
-            "Explain what the deduplicated pod log lines show, citing exact [Log L<seq>] tags. If they contain errors, isolate the primary error chain and distinguish noise from root cause. If they contain none, say so, summarize normal activity, and do not suggest an error chain."
+            "Explain what the deduplicated pod log lines show, citing exact [Log L<seq>] tags. If they contain errors, isolate the primary error chain and distinguish noise from root cause. If they contain none, say so, summarize normal activity, and do not suggest an error chain. Never conclude from the logs alone that the container is healthy: a killed container often logs nothing, so also report how its previous run ended if that is given."
         }
         AiTaskKind::ExplainResource => {
             "Explain the Kubernetes resource or CRD spec, status, and operational risks clearly, citing exact [YAML <path>] fields."
@@ -1005,6 +1005,10 @@ mod tests {
         assert!(
             build_system_prompt(AiTaskKind::AnalyzeLogs, "n")
                 .contains("If they contain none, say so")
+        );
+        assert!(
+            build_system_prompt(AiTaskKind::AnalyzeLogs, "n")
+                .contains("Never conclude from the logs alone that the container is healthy")
         );
         assert!(
             build_system_prompt(AiTaskKind::DiagnoseIncident, "n")
