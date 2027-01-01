@@ -525,8 +525,21 @@ export interface HomeOverview {
   /** Resources that the incident check needs but could not read. */
   incidentsUnread: string[];
   topHygieneRules?: HygieneRuleSummary[];
+  /** `null` if WackOps found no GPUs and no AI services. */
+  gpus: GpuSummary | null;
+}
+
+/** What Home shows about GPUs and AI services. */
+export interface GpuSummary {
   /** `null` if the nodes could not be read. */
-  gpus: GpuTotals | null;
+  totals: GpuTotals | null;
+  gpuNodes: number;
+  /** What Pods get on these nodes, each kind once. */
+  units: GpuUnit[];
+  /** GPU Pods in scope that have no node. `null` if the Pods could not be read. */
+  waiting: { pods: number; gpus: number } | null;
+  /** AI services in scope. `null` if not every kind of them could be read. */
+  services: { total: number; ready: number } | null;
 }
 
 export interface GpuTotals {

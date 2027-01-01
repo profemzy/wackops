@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { getApi } from '@/api/client';
 import { BrandMark } from '@/components/BrandMark';
+import { GpuSummaryStrip } from '@/components/GpuSummaryStrip';
 import { HealthBadge } from '@/components/StatusBadge';
 import { RequestStateBanner } from '@/components/RequestStateBanner';
 import type {
@@ -502,6 +503,10 @@ export function HomeView({
           </div>
         </button>
       </div>
+
+      {scopedOverview?.gpus && !isOffline && (
+        <GpuSummaryStrip summary={scopedOverview.gpus} scope={scope} onOpen={() => onNavigate('gpu')} />
+      )}
 
       {/* Tier 2: Actionable Triage Split */}
       <div className="home-lower-grid">

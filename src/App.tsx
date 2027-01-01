@@ -370,7 +370,7 @@ export function App() {
           }
         : null,
       incidentCount: allowsNumericCount(overview.podsState) ? overview.incidentCount : null,
-      gpus: overview.gpus,
+      gpus: overview.gpus?.totals ?? null,
     });
   }, []);
 

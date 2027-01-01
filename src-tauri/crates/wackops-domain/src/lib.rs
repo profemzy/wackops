@@ -902,8 +902,8 @@ pub struct HomeOverview {
     pub top_hygiene_rules: Vec<HygieneRuleSummary>,
     pub incident_count: Option<usize>,
     pub hygiene_count: Option<usize>,
-    /// `None` if the nodes could not be read.
-    pub gpus: Option<GpuTotals>,
+    /// `None` if WackOps found no GPUs and no AI services.
+    pub gpus: Option<GpuSummary>,
 }
 
 /// The app could not open its database, so this session keeps everything in memory only.

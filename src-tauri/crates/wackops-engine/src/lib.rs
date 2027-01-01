@@ -36,7 +36,7 @@ use wackops_domain::{
     UserPreferences, WriteModeState,
 };
 use wackops_graph::{
-    PodsRead, add_gpu_incidents, analyze_incidents, build_dependency_graph, gpu_totals,
+    PodsRead, add_gpu_incidents, analyze_incidents, build_dependency_graph, gpu_summary,
 };
 use wackops_kube::KubeError;
 use wackops_kube::client::{
@@ -3125,21 +3125,22 @@ impl WackOpsEngine {
             .or(deps_res.last_success_at)
             .or(last_contact);
 
-        let gpus = nodes_res
-            .data
-            .as_deref()
-            .filter(|_| nodes_res.state.allows_numeric_count())
-            .map(|nodes| {
-                let pods = match (&pods_res.data, scope) {
-                    (Some(pods), NamespaceScope::AllNamespaces)
-                        if pods_res.state.allows_numeric_count() =>
-                    {
-                        PodsRead::AllNamespaces(pods)
-                    }
-                    _ => PodsRead::Unread,
-                };
-                gpu_totals(nodes, pods)
-            });
+        let gpus = {
+            let (services, unread_services) = &ai_services;
+            let nodes = nodes_res.data.as_deref();
+            let pods = match (&pods_res.data, scope) {
+                (Some(_), _) if !pods_res.state.allows_numeric_count() => PodsRead::Unread,
+                (Some(pods), NamespaceScope::AllNamespaces) => PodsRead::AllNamespaces(pods),
+                (Some(pods), NamespaceScope::Single { .. }) => PodsRead::Partial(pods),
+                _ => PodsRead::Unread,
+            };
+            gpu_summary(
+                nodes.filter(|_| nodes_res.state.allows_numeric_count()),
+                pods,
+                services,
+                unread_services.is_empty(),
+            )
+        };
 
         let (findings, unread) = find_incidents(
             &mut pods_res,

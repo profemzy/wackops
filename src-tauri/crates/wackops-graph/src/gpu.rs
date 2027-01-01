@@ -2,11 +2,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use wackops_domain::{
-    AI_SERVICE_KINDS, ContextId, FindingCategory, FindingEvidence, FindingSeverity, GpuCounts,
-    GpuFacts, GpuLive, GpuNode, GpuNodeReadings, GpuOverview, GpuPlatformPod, GpuPod, GpuSharing,
-    GpuSlots, GpuTotals, GpuUnit, GpuWorkload, HealthStatus, IncidentFinding,
-    LONGEST_PLAUSIBLE_LOAD_SECONDS, PodGpuFacts, ResourceRef, ResourceSummary, StartStep,
-    StartStepState, WorkloadPods,
+    AI_SERVICE_KINDS, AiServiceCount, ContextId, FindingCategory, FindingEvidence, FindingSeverity,
+    GpuCounts, GpuFacts, GpuLive, GpuNode, GpuNodeReadings, GpuOverview, GpuPlatformPod, GpuPod,
+    GpuSharing, GpuSlots, GpuSummary, GpuTotals, GpuUnit, GpuWorkload, HealthStatus,
+    IncidentFinding, LONGEST_PLAUSIBLE_LOAD_SECONDS, PodGpuFacts, ResourceRef, ResourceSummary,
+    StartStep, StartStepState, WaitingGpuPods, WorkloadPods,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -170,7 +170,7 @@ fn unit(node: &ResourceSummary, resource: &str) -> GpuUnit {
     }
 }
 
-pub fn gpu_totals(nodes: &[ResourceSummary], pods: PodsRead<'_>) -> GpuTotals {
+fn gpu_totals(nodes: &[ResourceSummary], pods: PodsRead<'_>) -> GpuTotals {
     let nodes: Vec<_> = nodes
         .iter()
         .filter(|n| is_gpu_node(n, pods))
@@ -271,6 +271,40 @@ pub fn build_gpu_overview(
         services_complete: true,
         unread: Vec::new(),
     }
+}
+
+/// The same numbers as in the overview. `None` if there are no GPUs and no AI services.
+pub fn gpu_summary(
+    nodes: Option<&[ResourceSummary]>,
+    pods: PodsRead<'_>,
+    services: &[ResourceSummary],
+    services_complete: bool,
+) -> Option<GpuSummary> {
+    let overview = build_gpu_overview(nodes, pods, services, |_| false);
+    if overview.nodes.is_empty() && overview.waiting.is_empty() && services.is_empty() {
+        return None;
+    }
+    let mut units = Vec::new();
+    for slot in overview.nodes.iter().flat_map(|n| &n.slots) {
+        if !units.contains(&slot.unit) {
+            units.push(slot.unit);
+        }
+    }
+    let ready = overview.workloads.iter();
+    let ready = ready.filter(|w| w.health == HealthStatus::Healthy).count();
+    Some(GpuSummary {
+        totals: overview.totals,
+        gpu_nodes: overview.nodes.len(),
+        units,
+        waiting: pods.items().map(|_| WaitingGpuPods {
+            pods: overview.waiting.len(),
+            gpus: overview.waiting.iter().map(|p| p.gpus).sum(),
+        }),
+        services: services_complete.then_some(AiServiceCount {
+            total: overview.workloads.len(),
+            ready,
+        }),
+    })
 }
 
 fn describe_node(node: &ResourceSummary, pods: PodsRead<'_>, held: Vec<GpuPod>) -> GpuNode {

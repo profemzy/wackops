@@ -2,7 +2,7 @@ mod blast;
 mod gpu;
 mod gpu_incidents;
 pub use blast::{Change, Template, blast_radius};
-pub use gpu::{PodsRead, build_gpu_overview, gpu_repair_findings, gpu_totals};
+pub use gpu::{PodsRead, build_gpu_overview, gpu_repair_findings, gpu_summary};
 pub use gpu_incidents::add_gpu_incidents;
 
 use std::collections::{BTreeMap, HashMap, HashSet};

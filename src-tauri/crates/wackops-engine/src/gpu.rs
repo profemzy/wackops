@@ -189,8 +189,9 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use wackops_domain::{
-        FindingCategory, FindingSeverity, GpuLive, GpuNode, GpuSharing, GpuTotals, GpuUnit,
-        GpuWorkload, HealthStatus, IncidentFinding, StartStep, StartStepKind, StartStepState,
+        AiServiceCount, FindingCategory, FindingSeverity, GpuLive, GpuNode, GpuSharing, GpuSummary,
+        GpuTotals, GpuUnit, GpuWorkload, HealthStatus, IncidentFinding, StartStep, StartStepKind,
+        StartStepState, WaitingGpuPods,
     };
 
     /// An API server with these objects. Any other path is not found, except that `denied` ones
@@ -609,7 +610,14 @@ mod tests {
                 &NamespaceScope::AllNamespaces,
             )
             .await;
-        assert_eq!(home.gpus, Some(totals));
+        let expected = GpuSummary {
+            totals: Some(totals),
+            gpu_nodes: overview.nodes.len(),
+            units: vec![GpuUnit::Gpu],
+            waiting: Some(WaitingGpuPods { pods: 0, gpus: 0 }),
+            services: Some(AiServiceCount { total: 1, ready: 1 }),
+        };
+        assert_eq!(home.gpus, Some(expected));
     }
 
     #[tokio::test]
@@ -1824,5 +1832,56 @@ mod tests {
         let found = cluster.incidents().await;
         let order: Vec<_> = found.iter().map(|f| f.severity).collect();
         assert_eq!(order, [FindingSeverity::Critical, FindingSeverity::Warning]);
+    }
+
+    #[tokio::test]
+    async fn home_sums_up_gpus_and_ai_services() {
+        let all = NamespaceScope::AllNamespaces;
+        let payments = NamespaceScope::Single {
+            namespace: "payments".into(),
+        };
+        let summary = async |cluster: Cluster, scope: &NamespaceScope| {
+            let c = cluster.connect().await;
+            let home = c
+                .engine
+                .build_home_overview(&c.context, c.generation, scope);
+            home.await.gpus
+        };
+        let busy = || {
+            let chat = predictor("chat", "gpu-1");
+            let other = waiting("payments", "render", "2", "Unschedulable");
+            let mut cluster = gpu_cluster(vec![
+                chat,
+                waiting("ai", "big", "4", "Unschedulable"),
+                other,
+            ]);
+            cluster.services = Some(vec![service("broken", not_ready("No route."))]);
+            cluster
+        };
+        let found = summary(busy(), &all).await.unwrap();
+        assert_eq!(found.totals.unwrap().requested, Some(1));
+        assert_eq!(found.waiting, Some(WaitingGpuPods { pods: 2, gpus: 6 }));
+        let one_broken = Some(AiServiceCount { total: 1, ready: 0 });
+        assert_eq!(found.services, one_broken);
+
+        // The GPUs can be held from other namespaces
+        let found = summary(busy(), &payments).await.unwrap();
+        assert_eq!(found.totals.unwrap().requested, None);
+        assert_eq!(found.waiting, Some(WaitingGpuPods { pods: 1, gpus: 2 }));
+
+        let mut denied = busy();
+        denied.denied = vec![
+            "/api/v1/nodes",
+            "/apis/serving.kserve.io/v1beta1/inferenceservices",
+        ];
+        let found = summary(denied, &all).await.unwrap();
+        assert_eq!((found.totals, found.services), (None, None));
+
+        let cpu_only = Cluster {
+            nodes: vec![node("cpu-1", json!({ "cpu": "4" }), json!({}))],
+            pods: vec![pod("shop", "web-0", "cpu-1", json!({}))],
+            ..Default::default()
+        };
+        assert_eq!(summary(cpu_only, &all).await, None);
     }
 }
