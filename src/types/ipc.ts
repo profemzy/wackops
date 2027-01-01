@@ -621,8 +621,8 @@ export interface StartStep {
 /** What a Pod that waits for a GPU competes for. */
 export interface GpuClusterUse {
   totals: GpuTotals | null;
-  /** Pods without a node that ask for GPUs. */
-  waiting: number;
+  /** Pods without a node that ask for GPUs. `null` if not all Pods could be read. */
+  waiting: number | null;
 }
 
 export interface WorkloadPods {

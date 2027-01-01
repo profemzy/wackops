@@ -158,7 +158,10 @@ async function readGpu(target: ResourceRef, generation: Generation): Promise<Evi
       'The GPU nodes',
       getApi().getGpuOverview(contextId, generation, { kind: 'allNamespaces' }),
     );
-    const cluster = all.data && { totals: all.data.totals, waiting: all.data.waiting.length };
+    const cluster = all.data && {
+      totals: all.data.totals,
+      waiting: all.data.podsComplete ? all.data.waiting.length : null,
+    };
     return {
       attachment: { kind: 'gpu', pod, nodes: all.data?.nodes ?? [], cluster, live: null },
       gaps: [...all.gaps, ...unreadGaps(all.data?.unread)],

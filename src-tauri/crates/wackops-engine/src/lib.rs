@@ -5315,7 +5315,8 @@ mod tests {
         let details = engine.get_gpu_details(&node, gen1).await.data.unwrap();
         let live = engine.get_gpu_live(&ctx_a, gen1, Some(&node.name)).await;
         let gpu = serde_json::from_value(serde_json::json!({
-            "kind": "gpu", "pod": null, "nodes": [details.node], "live": live.data
+            "kind": "gpu", "pod": null, "nodes": [details.node], "live": live.data,
+            "cluster": { "totals": { "allocatable": 4, "requested": 3, "largestFree": 1, "freeShares": 0 }, "waiting": 3 }
         }));
         let about_gpu = engine
             .prepare_ai_prompt(PrepareAiPromptRequest {
@@ -5331,11 +5332,21 @@ mod tests {
             .await
             .unwrap();
         let sent = &about_gpu.attachments[0].redacted_preview;
-        assert!(sent.starts_with("Node k8s-gpu-01: Ready, "), "{sent}");
+        assert!(sent.contains("\nNode k8s-gpu-01: Ready, "), "{sent}");
+        assert!(sent.contains("ask for GPUs: 3, with this one"), "{sent}");
         assert!(
             sent.contains("live GPU data is turned off") && sent.contains("Held by [Pod/"),
             "{sent}"
         );
+        // So that an answer can cite them
+        let prompts = engine.staged_manifests.read().await;
+        let known = &prompts[&about_gpu.manifest_id].bundle.citation_index;
+        let holder = (
+            "pod".to_string(),
+            "chat-70b-predictor-5d9f7c-x2kqp".to_string(),
+        );
+        assert!(known.resource_keys_lower.contains(&holder));
+        drop(prompts);
 
         // A follow-up carries the conversation as the interface sends it, without secrets
         let conversation = serde_json::from_value(serde_json::json!({

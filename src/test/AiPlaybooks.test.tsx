@@ -1120,8 +1120,9 @@ describe('ready-made questions in the details panel', () => {
     );
     const getGpuLive = vi.fn(async () => answer('ctx-1', 1, live));
     const unread = [{ resource: 'Pods in other namespaces', error: forbidden }];
+    let podsComplete = true;
     const totals = { allocatable: 8, requested: 8, largestFree: 0, freeShares: 0 };
-    const getGpuOverview = vi.fn(async () => answer('ctx-1', 1, { nodes: [node, node], totals, waiting: [gpuPod('api-0')], unread } as unknown as GpuOverview));
+    const getGpuOverview = vi.fn(async () => answer('ctx-1', 1, { nodes: [node, node], totals, waiting: [gpuPod('api-0')], podsComplete, unread } as unknown as GpuOverview));
     const api = { getGpuDetails, getGpuLive, getGpuOverview } as unknown as WackOpsApi;
     setApiClientForTesting(api);
     const ask = async (detail: ResourceDetail) => {
@@ -1149,15 +1150,18 @@ describe('ready-made questions in the details panel', () => {
     details = { ...nobody, pod: gpuOf(1) };
     const waiting = await ask(gpuPodDetail);
     expect(waiting.gpu).toMatchObject({ nodes: [node, node], cluster: { totals, waiting: 1 }, live: null });
-    expect(waiting.prompt).toContain('Pods in other namespaces could not be read.');
     expect(getGpuOverview).toHaveBeenCalledWith('ctx-1', 1, { kind: 'allNamespaces' });
+    podsComplete = false;
+    expect((await ask(gpuPodDetail)).gpu).toMatchObject({ cluster: { totals, waiting: null } });
+    getGpuOverview.mockClear();
+    expect(waiting.prompt).toContain('Pods in other namespaces could not be read.');
 
     // An AI server without a GPU waits for nothing, and a node that could not be read is no reason to read all
     details = { ...nobody, pod: gpuOf(0) };
     expect((await ask(gpuPodDetail)).gpu).toMatchObject({ nodes: [], pod: details.pod });
     details = { ...nobody, pod: gpuOf(1), unread: [{ resource: 'Node gpu-1', error: forbidden }] };
     expect((await ask(gpuPodDetail)).gaps).toEqual([`Node gpu-1 could not be read. ${forbidden.message}`]);
-    expect(getGpuOverview).toHaveBeenCalledTimes(1);
+    expect(getGpuOverview).not.toHaveBeenCalled();
 
     // What fails is said, and the rest is sent
     details = { ...nobody, node, pod: null };

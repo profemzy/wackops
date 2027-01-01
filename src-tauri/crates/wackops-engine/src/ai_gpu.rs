@@ -71,7 +71,7 @@ impl<'a> GpuEvidence<'a> {
     fn describe_live(&self) -> Vec<String> {
         const NUMBERS: &str = "Memory in use, load, temperature and power";
         let Some(live) = self.live else {
-            return vec![format!("{NUMBERS}: unknown, not read for this question")];
+            return vec![format!("{NUMBERS}: unknown, not read or could not be read")];
         };
         if !live.enabled {
             return vec![format!(
@@ -87,16 +87,15 @@ impl<'a> GpuEvidence<'a> {
     }
 }
 
-/// How many such Pods fit on the node now.
-fn room_for(requests: &GpuCounts, node: &GpuNode) -> i64 {
-    let fits = requests.iter().filter(|(_, n)| **n > 0).map(|(name, n)| {
+/// Whether the node takes Pods, and how much of what they ask for is free.
+fn room_for(requests: &GpuCounts, node: &GpuNode) -> (bool, i64) {
+    let free_of = |name: &String| {
         let slots = node.slots.iter().find(|s| s.resource == *name);
-        slots.and_then(free).unwrap_or(0) / n
-    });
-    match node.accepts_pods {
-        true => fits.min().unwrap_or(0),
-        false => -1,
-    }
+        slots.and_then(free).unwrap_or(0)
+    };
+    let asked = requests.iter().filter(|(_, n)| **n > 0);
+    let free = asked.map(|(name, _)| free_of(name)).min();
+    (node.accepts_pods, free.unwrap_or(0))
 }
 
 fn free(slots: &GpuSlots) -> Option<i64> {
@@ -173,10 +172,16 @@ fn describe_cluster(cluster: &GpuClusterUse, nodes: &[GpuNode], lines: &mut Vec<
             totals.allocatable
         ));
     }
-    lines.push(format!(
-        "Pods without a node that ask for GPUs, with this one: {}",
-        cluster.waiting
-    ));
+    let waiting = cluster
+        .waiting
+        .map_or("unknown, because not all Pods could be read".into(), |n| {
+            format!("{n}, with this one")
+        });
+    lines.push(format!("Pods without a node that ask for GPUs: {waiting}"));
+    let closed = nodes.iter().filter(|n| !n.accepts_pods).count();
+    if closed > 0 {
+        lines.push(format!("GPU nodes that take no new Pods: {closed}"));
+    }
 }
 
 fn describe_node(node: &GpuNode, lines: &mut Vec<String>) {
@@ -499,7 +504,7 @@ mod tests {
                 "Node gpu-1: Ready\n  Unknown: GPU model, number of physical GPUs, memory of a GPU, driver version, how Pods share GPUs\n  Takes no new Pods\n",
                 "(whole GPUs): 1 offered to Pods, how many are held is unknown, because the Pods could not be read\n",
                 "  Held by [Pod/p-9] in ai: 1 x nvidia.com/gpu, Running\n  - (2 more, not listed)\nNode",
-                "\n  - (2 more, not listed)\nMemory in use, load, temperature and power: unknown, not read for this question",
+                "\n  - (2 more, not listed)\nMemory in use, load, temperature and power: unknown, not read or could not be read",
             ],
         );
         let silent = json!({ "code": "TIMEOUT", "message": "m", "httpStatus": null, "retryable": true, "nextStep": null, "correlationId": "c" });
@@ -559,6 +564,19 @@ mod tests {
     }
 
     #[test]
+    fn the_ai_reads_how_pods_share_gpus() {
+        for (sharing, expected) in [
+            ("exclusive", "none, each GPU belongs to one Pod"),
+            ("timeSlicing", "time-slicing, Pods take turns"),
+            ("mps", "MPS, Pods use a GPU at the same time"),
+            ("mig", "MIG, GPUs are split"),
+        ] {
+            let text = text_of(&[node(json!({ "sharing": sharing }))]);
+            assert_has(&text, &[&format!("  Sharing: {expected}")]);
+        }
+    }
+
+    #[test]
     fn the_ai_reads_the_memory_of_parts_only_where_it_is_known() {
         let memory = |resource: &str| {
             let text = text_of(&[node(json!({
@@ -613,8 +631,8 @@ mod tests {
         nodes.extend([named("cordoned", false, 0), named("roomy", true, 1)]);
         let totals =
             json!({ "allocatable": 56, "requested": 37, "largestFree": 3, "freeShares": 0 });
-        let cluster = |totals: Value| -> GpuClusterUse {
-            serde_json::from_value(json!({ "totals": totals, "waiting": 2 })).unwrap()
+        let cluster = |totals: Value, waiting: Option<usize>| -> GpuClusterUse {
+            serde_json::from_value(json!({ "totals": totals, "waiting": waiting })).unwrap()
         };
         let text = |nodes: &[GpuNode], cluster: &GpuClusterUse| {
             let evidence = GpuEvidence {
@@ -626,19 +644,19 @@ mod tests {
             assert!(evidence.refs().len() <= 1 + MAX_NODES);
             evidence.text()
         };
-        let all = text(&nodes, &cluster(totals.clone()));
+        let all = text(&nodes, &cluster(totals.clone(), Some(2)));
         assert_has(
             &all,
             &[
                 "  Has no node: 0/3 nodes Node fake: Ready, free\n",
-                "GPUs of the cluster, with shares and partitions: 56 offered to Pods, 37 held by Pods, at most 3 whole GPUs free on one node, 0 shares or partitions free\nPods without a node that ask for GPUs, with this one: 2\nNode roomy: ",
+                "GPUs of the cluster, with shares and partitions: 56 offered to Pods, 37 held by Pods, at most 3 whole GPUs free on one node, 0 shares or partitions free\nPods without a node that ask for GPUs: 2, with this one\nGPU nodes that take no new Pods: 1\nNode roomy: ",
                 "- (2 more, not listed)",
             ],
         );
         assert!(!all.contains("cordoned"));
         let none = text(
             &[],
-            &cluster(with(totals.clone(), json!({ "allocatable": 0 }))),
+            &cluster(with(totals.clone(), json!({ "allocatable": 0 })), Some(2)),
         );
         assert_has(
             &none,
@@ -649,13 +667,44 @@ mod tests {
             json!({ "requested": null, "largestFree": null, "freeShares": null }),
         );
         assert_has(
-            &text(&nodes, &cluster(partly)),
-            &["56 offered to Pods, how many are held is unknown"],
+            &text(&nodes, &cluster(partly, None)),
+            &[
+                "56 offered to Pods, how many are held is unknown",
+                "ask for GPUs: unknown, because not all Pods could be read",
+            ],
         );
         assert_has(
-            &text(&[], &cluster(Value::Null)),
+            &text(&[], &cluster(Value::Null, None)),
             &["GPUs of the cluster: unknown, because the nodes could not be read"],
         );
+
+        // It fits nowhere, but one node is close
+        let mut nodes = vec![named("full", true, 4); 12];
+        nodes.push(named("close", true, 3));
+        let close = text(&nodes, &cluster(json!(null), None));
+        assert_has(&close, &["Node close: "]);
+        // Free GPUs of one kind do not help a Pod that asks for two
+        let both_kinds = |name: &str, gpus: i64, parts: i64| {
+            let gpus = slots("gpu", "nvidia.com/gpu", (4, 4, Some(4 - gpus)));
+            let parts = slots(
+                "partition",
+                "nvidia.com/mig-1g.10gb",
+                (4, 4, Some(4 - parts)),
+            );
+            node(json!({ "target": target("Node", name), "pods": [], "slots": [gpus, parts] }))
+        };
+        let mut nodes = vec![both_kinds("half", 4, 0); 12];
+        nodes.push(both_kinds("fitting", 1, 1));
+        let requests = json!({ "nvidia.com/gpu": 1, "nvidia.com/mig-1g.10gb": 1 });
+        let asks_for_both = with(pod("batch-1"), json!({ "requests": requests }));
+        let asks_for_both = pod_details(asks_for_both, json!([]));
+        let evidence = GpuEvidence {
+            pod: Some(&asks_for_both),
+            nodes: &nodes,
+            cluster: Some(&cluster(json!(null), None)),
+            live: None,
+        };
+        assert_has(&evidence.text(), &["Node fitting: "]);
 
         let no_gpu = with(pod("chat-0"), json!({ "requests": {} }));
         let no_gpu = pod_details(
