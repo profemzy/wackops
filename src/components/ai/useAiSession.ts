@@ -181,9 +181,12 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
   }, [stopStream]);
 
   const prepare = useCallback(
-    async (req: PrepareAiPromptRequest, autoSendIfAllow = true) => {
+    async (
+      request: PrepareAiPromptRequest | (() => Promise<PrepareAiPromptRequest>),
+      autoSendIfAllow = true,
+    ) => {
       const seq = ++runSeqRef.current;
-      lastRequestRef.current = req;
+      lastRequestRef.current = typeof request === 'function' ? null : request;
       await stopStream();
       if (seq !== runSeqRef.current) return null;
       setState((prev) => ({
@@ -199,6 +202,9 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
       }));
 
       try {
+        const req = typeof request === 'function' ? await request() : request;
+        if (seq !== runSeqRef.current) return null;
+        lastRequestRef.current = req;
         const manifest = await getApi().prepareAiPrompt(req);
         if (seq !== runSeqRef.current) return null;
         setState((prev) => ({
@@ -284,8 +290,11 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
     await stopStream();
   }, [stopStream]);
 
+  const lastRequest = useCallback(() => lastRequestRef.current, []);
+
   return {
     state,
+    lastRequest,
     prepare,
     sendManifest,
     stopStream,

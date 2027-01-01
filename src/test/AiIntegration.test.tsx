@@ -1429,7 +1429,12 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
       throw new Error('not needed here');
     });
     setApiClientForTesting(
-      buildMinimalMockApi({ prepareAiPrompt: prepareSpy, getResourceDetail: () => new Promise(() => {}) }),
+      buildMinimalMockApi({
+        prepareAiPrompt: prepareSpy,
+        getResourceDetail: async () => {
+          throw new Error('not needed here');
+        },
+      }),
     );
     const noop = () => {};
     render(

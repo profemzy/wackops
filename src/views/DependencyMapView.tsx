@@ -3,6 +3,7 @@ import { BrainCircuit, List, Maximize2, Network, RefreshCw, ZoomIn, ZoomOut } fr
 import { getApi } from '@/api/client';
 import { HealthBadge } from '@/components/StatusBadge';
 import { RequestStateBanner } from '@/components/RequestStateBanner';
+import { neighborhood } from '@/components/ai/evidence';
 import type {
   AiAvailability,
   ContextInfo,
@@ -1038,18 +1039,8 @@ export function DependencyMapView({
                         onClick={() => {
                           const ref = buildNodeResourceRef(selectedNode);
                           if (!ref || !graph) return;
-                          const neighborUids = new Set<string>();
-                          for (const e of selectedEdges.hostedOrDependents) neighborUids.add(e.sourceUid);
-                          for (const e of selectedEdges.outgoing) neighborUids.add(e.targetUid);
-                          const neighborSummaries = graph.nodes
-                            .filter((n) => neighborUids.has(n.uid))
-                            .map((n) => `${n.kind}/${n.name} (${n.statusLabel}, health=${n.health})`);
-                          onAnalyzeBlastRadius(
-                            ref,
-                            selectedEdges.hostedOrDependents,
-                            selectedEdges.outgoing,
-                            neighborSummaries,
-                          );
+                          const { upstream, downstream, neighborSummaries = [] } = neighborhood(graph, ref);
+                          onAnalyzeBlastRadius(ref, upstream, downstream, neighborSummaries);
                         }}
                       >
                         <BrainCircuit size={13} aria-hidden="true" />

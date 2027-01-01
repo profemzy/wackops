@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { getApi } from '@/api/client';
 import type { ContainerSummary, ContextId, Generation, LogLine } from '@/types/ipc';
+import type { LogSource } from '@/components/ai/playbooks';
 import { shortcut } from '@/platform';
 
 const MAX_LOG_RING_LINES = 20_000;
@@ -92,6 +93,8 @@ interface LogViewerProps {
   namespace: string;
   podName: string;
   containers: ContainerSummary[];
+  /** Which logs to show first, otherwise the current ones of the first container. */
+  initialSource?: LogSource | null;
   highlightSeq?: number | null;
   onExplainLogs?: (payload: {
     container: string | null;
@@ -106,12 +109,13 @@ export function LogViewer({
   namespace,
   podName,
   containers,
+  initialSource = null,
   highlightSeq = null,
   onExplainLogs,
 }: LogViewerProps) {
   const defaultContainer = containers[0]?.name ?? '';
-  const [container, setContainer] = useState(defaultContainer);
-  const [previous, setPrevious] = useState(false);
+  const [container, setContainer] = useState(initialSource?.container ?? defaultContainer);
+  const [previous, setPrevious] = useState(initialSource?.previous ?? false);
   const [timestamps, setTimestamps] = useState(true);
   const [showLineNumbers, setShowLineNumbers] = useState(true);
   const [tailLines, setTailLines] = useState(200);
