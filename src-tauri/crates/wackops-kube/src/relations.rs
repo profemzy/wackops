@@ -37,6 +37,7 @@ pub fn relations(api_version: &str, kind: &str, object: &DynamicObject) -> Relat
         } else {
             Rollout::Rolling
         },
+        starts_new_first: group == "apps" && starts_new_first(kind, data),
         first_ordinal: data
             .pointer("/spec/ordinals/start")
             .and_then(Value::as_i64)
@@ -61,6 +62,35 @@ fn rollout(data: &Value) -> Rollout {
         Rollout::Partial
     } else {
         Rollout::Rolling
+    }
+}
+
+/// Without a strategy, a Deployment with up to 3 replicas may stop none of them before a new one is
+/// ready, because 25% is less than one Pod.
+fn starts_new_first(kind: &str, data: &Value) -> bool {
+    let limit = |strategy: &str, field: &str, default: &str| {
+        let value = data.pointer(&format!("/spec/{strategy}/rollingUpdate/{field}"));
+        let text = match value {
+            Some(Value::String(text)) => text.clone(),
+            Some(Value::Number(number)) => number.to_string(),
+            _ => default.to_string(),
+        };
+        let replicas = data.pointer("/spec/replicas").and_then(Value::as_i64);
+        match text.strip_suffix('%') {
+            Some(percent) => percent.parse::<i64>().unwrap_or(0) * replicas.unwrap_or(1),
+            None => text.parse::<i64>().unwrap_or(0) * 100,
+        }
+    };
+    if rollout(data) != Rollout::Rolling {
+        return false;
+    }
+    match kind {
+        "Deployment" => {
+            limit("strategy", "maxUnavailable", "25%") < 100
+                && limit("strategy", "maxSurge", "25%") > 0
+        }
+        "DaemonSet" => limit("updateStrategy", "maxSurge", "0") > 0,
+        _ => false,
     }
 }
 
@@ -204,6 +234,41 @@ mod tests {
             json!({ "tls": [{ "secretName": "cert" }] }),
         );
         assert_eq!(tls.uses[0].name, "cert");
+    }
+
+    #[test]
+    fn knows_if_a_new_pod_starts_before_an_old_one_stops() {
+        let rolling = |unavailable: Value, surge: Value, replicas: i64| {
+            json!({ "replicas": replicas, "strategy": { "type": "RollingUpdate", "rollingUpdate": {
+                "maxUnavailable": unavailable, "maxSurge": surge
+            } } })
+        };
+        for (kind, spec, expected) in [
+            ("Deployment", json!({}), true),
+            ("Deployment", json!({ "replicas": 3 }), true),
+            ("Deployment", json!({ "replicas": 4 }), false),
+            ("Deployment", rolling(json!(0), json!(1), 8), true),
+            ("Deployment", rolling(json!(1), json!(1), 1), false),
+            ("Deployment", rolling(json!(1), json!(0), 1), false),
+            // If both come to 0, Kubernetes stops one Pod first
+            ("Deployment", rolling(json!("25%"), json!(0), 1), false),
+            ("Deployment", rolling(json!("50%"), json!("50%"), 2), false),
+            (
+                "Deployment",
+                json!({ "strategy": { "type": "Recreate" } }),
+                false,
+            ),
+            ("StatefulSet", json!({}), false),
+            ("DaemonSet", json!({}), false),
+            (
+                "DaemonSet",
+                json!({ "updateStrategy": { "rollingUpdate": { "maxSurge": "10%" } } }),
+                true,
+            ),
+        ] {
+            let found = read("apps/v1", kind, spec.clone()).starts_new_first;
+            assert_eq!(found, expected, "{kind} {spec}");
+        }
     }
 
     #[test]

@@ -82,7 +82,7 @@ fn active_pods_on<'a>(
 }
 
 /// Facts of a Pod that still holds its GPUs or waits for them.
-fn active_pod(pod: &ResourceSummary) -> Option<&PodGpuFacts> {
+pub(crate) fn active_pod(pod: &ResourceSummary) -> Option<&PodGpuFacts> {
     match &pod.gpu {
         Some(GpuFacts::Pod(facts)) if !facts.finished => Some(facts),
         _ => None,
@@ -190,7 +190,7 @@ fn gpu_totals(nodes: &[ResourceSummary], pods: PodsRead<'_>) -> GpuTotals {
     }
 }
 
-fn accepts_pods(node: &ResourceSummary) -> bool {
+pub(crate) fn accepts_pods(node: &ResourceSummary) -> bool {
     node.status_label.starts_with("Ready") && !node.status_label.contains("SchedulingDisabled")
 }
 

@@ -48,10 +48,10 @@ export function BlastRadiusSection({ previewId }: { previewId: string }) {
   );
 }
 
-function summaryOf({ facts, affected, unread, namespace }: BlastRadius): string {
+function summaryOf({ facts, warnings, affected, unread, namespace }: BlastRadius): string {
   const where = namespace === null ? 'all namespaces' : `namespace ${namespace}`;
   const checked = `workloads, Services, routes and autoscalers in ${where}`;
-  const nothing = facts.length === 0 && affected.length === 0;
+  const nothing = facts.length === 0 && warnings.length === 0 && affected.length === 0;
   if (unread.length > 0) {
     const result = nothing ? 'Found nothing in what' : 'Checked only what';
     return `${result} WackOps could read in ${where}. Could not read ${unread.join(', ')}, so more objects may be affected.`;
@@ -77,6 +77,16 @@ function Result({ radius }: { radius: BlastRadius }) {
 
   return (
     <>
+      {radius.warnings.length > 0 && (
+        <ul className="blast-radius-list">
+          {radius.warnings.map((warning) => (
+            <li key={warning} className="loss">
+              <AlertTriangle size={14} role="img" aria-label="Warning" />
+              <span>{warning}</span>
+            </li>
+          ))}
+        </ul>
+      )}
       {radius.facts.length > 0 && (
         <ul className="blast-radius-facts">
           {radius.facts.map((fact) => (

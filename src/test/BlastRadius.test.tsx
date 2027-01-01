@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, within } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
 import { setApiClientForTesting, type WackOpsApi } from '@/api/client';
 import { BlastRadiusSection } from '@/components/BlastRadiusSection';
@@ -22,7 +22,7 @@ function answer(getBlastRadius: WackOpsApi['getBlastRadius']) {
   setApiClientForTesting({ getBlastRadius } as WackOpsApi);
 }
 
-const empty: BlastRadius = { facts: [], affected: [], unread: [], namespace: 'shop' };
+const empty: BlastRadius = { facts: [], warnings: [], affected: [], unread: [], namespace: 'shop' };
 
 describe('BlastRadiusSection', () => {
   it('shows what depends on the Pods before them, and the rest on request', async () => {
@@ -41,6 +41,20 @@ describe('BlastRadiusSection', () => {
     expect(screen.getByText('Pod/p6')).toBeInTheDocument();
     expect(screen.getByRole('list', { name: 'Affected objects' })).toHaveFocus();
     expect(screen.getByRole('status')).toHaveTextContent(/^Checked the workloads.* in namespace shop\.$/);
+  });
+
+  it('shows first why a change may not work out', async () => {
+    answer(async () => ({ ...empty, warnings: ['The update will wait.'], facts: ['Replaces 1 Pod.'] }));
+    render(<BlastRadiusSection previewId="p1" />);
+    const [first, second] = await screen.findAllByRole('listitem');
+    expect(first).toHaveTextContent('The update will wait.');
+    expect(within(first!).getByRole('img', { name: 'Warning' })).toBeInTheDocument();
+    expect(second).toHaveTextContent('Replaces 1 Pod.');
+
+    answer(async () => ({ ...empty, warnings: ['The new Pod has to wait.'] }));
+    render(<BlastRadiusSection previewId="p2" />);
+    await screen.findByText('The new Pod has to wait.');
+    expect(screen.queryByText(/Found nothing/)).not.toBeInTheDocument();
   });
 
   it('says what it checked and what it could not read', async () => {
