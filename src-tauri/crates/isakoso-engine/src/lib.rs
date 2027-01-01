@@ -5208,11 +5208,27 @@ mod tests {
         assert!(error.message.contains("Is it healthy?"));
         let recorded = serde_json::to_string(&activity).unwrap();
         assert!(!recorded.contains("Is it healthy?"), "{recorded}");
-        assert!(
-            activity
-                .error_message
-                .unwrap()
-                .contains("returned an error")
+        assert!(!error.message.contains("502"), "no status was sent");
+        assert_eq!(
+            activity.error_message.as_deref(),
+            Some("The AI server reported an error while answering.")
+        );
+    }
+
+    #[tokio::test]
+    async fn too_large_ai_request_has_a_status_only_if_the_server_sent_one() {
+        let (last, activity) = ask_ai(
+            "data: {\"error\":{\"message\":\"too long\",\"code\":\"context_length_exceeded\"}}\n\n",
+        )
+        .await;
+        let isakoso_domain::AiStreamPayload::Error { error, .. } = last else {
+            panic!("{last:?}");
+        };
+        assert_eq!(error.code, "AI_CONTEXT_TOO_LARGE");
+        assert!(!error.message.contains("400"), "{}", error.message);
+        assert_eq!(
+            activity.error_message.as_deref(),
+            Some("The request was too large for the model.")
         );
     }
 

@@ -21,6 +21,8 @@ pub fn ensure_rustls_ring_provider() {
     });
 }
 
+const TOO_LARGE_HINT: &str = "Uncheck one or more attachments (such as YAML or logs) in the Context Manifest, or lower Max Output Tokens or Max context tokens in Settings -> AI Assistant.";
+
 #[derive(Debug, Error)]
 pub enum AiError {
     #[error("Invalid AI endpoint configuration: {0}")]
@@ -47,6 +49,12 @@ pub enum AiError {
     },
     #[error("AI provider server error ({status}): {message}")]
     ProviderError { status: u16, message: String },
+    /// Reported inside a reply that had started as a success, so there is no error status.
+    #[error("AI server reported an error while answering: {message}")]
+    StreamError {
+        message: String,
+        context_length_exceeded: bool,
+    },
     #[error("AI endpoint unreachable: {0}")]
     Offline(String),
     #[error("AI request timed out: {0}")]
@@ -76,6 +84,7 @@ impl AiError {
             | Self::RateLimited { .. }
             | Self::BadRequest { .. }
             | Self::ProviderError { .. }
+            | Self::StreamError { .. }
             | Self::Cancelled
             | Self::Protocol(_)
             | Self::NoAnswer { .. } => RequestState::Error,
@@ -109,6 +118,13 @@ impl AiError {
                     "The AI server rejected the request"
                 };
                 (what, *status)
+            }
+            Self::StreamError {
+                context_length_exceeded: true,
+                ..
+            } => return "The request was too large for the model.".into(),
+            Self::StreamError { .. } => {
+                return "The AI server reported an error while answering.".into();
             }
             Self::ProviderError { status, .. } => ("The AI server returned an error", *status),
             other => return other.to_error_detail().message,
@@ -186,10 +202,27 @@ impl AiError {
                 Some(*status),
                 false,
                 Some(if *context_length_exceeded {
-                    "Uncheck one or more attachments (such as YAML or logs) in the Context Manifest, or lower Max Output Tokens or Max context tokens in Settings -> AI Assistant.".into()
+                    TOO_LARGE_HINT.into()
                 } else {
                     "Check model compatibility and structured output settings for this endpoint.".into()
                 }),
+            ),
+            Self::StreamError {
+                message,
+                context_length_exceeded: true,
+            } => ErrorDetail::new(
+                "AI_CONTEXT_TOO_LARGE",
+                format!("The request was too large for the model: {message}"),
+                None,
+                false,
+                Some(TOO_LARGE_HINT.into()),
+            ),
+            Self::StreamError { message, .. } => ErrorDetail::new(
+                "AI_STREAM_ERROR",
+                format!("The AI server reported an error while answering: {message}"),
+                None,
+                true,
+                Some("Retry shortly. If it keeps happening, check the AI server.".into()),
             ),
             Self::ProviderError { status, message } => ErrorDetail::new(
                 format!("AI_HTTP_{status}"),

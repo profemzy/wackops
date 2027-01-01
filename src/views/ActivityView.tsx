@@ -83,7 +83,8 @@ export function ActivityView({ activeContext, density = 'comfortable' }: Activit
   }, [selectedId]);
 
   const closeDetails = () => {
-    selectedRow()?.focus();
+    // The table only renders the rows in view, so the selected one may be gone
+    (selectedRow() ?? document.querySelector<HTMLElement>('tr.data-row'))?.focus();
     setSelectedId(null);
   };
 
@@ -233,7 +234,7 @@ export function ActivityView({ activeContext, density = 'comfortable' }: Activit
           <div className="empty-state">
             <h2>No recorded activity{onlyCurrent && activeContext ? ` in ${activeContext.name}` : ' yet'}</h2>
             <p>
-              Every attempted change and AI request is listed here, whether it succeeded or not, with secrets redacted.
+              Attempted changes and AI requests are listed here, with secrets redacted.
               {onlyCurrent ? ' Uncheck "Current context only" to inspect activity from other contexts.' : ''}
             </p>
           </div>

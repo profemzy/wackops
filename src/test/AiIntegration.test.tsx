@@ -1357,6 +1357,30 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
     expect(screen.getByText('Question').closest('tr')).toHaveFocus();
   });
 
+  it('keeps keyboard focus in the table when details are closed after their row scrolled away', async () => {
+    const entries = Array.from({ length: 60 }, (_, i) => ({
+      id: `e${i}`,
+      timestamp: new Date(Date.UTC(2026, 0, 1, 0, 60 - i)).toISOString(),
+      contextId: 'ctx-1',
+      namespace: null,
+      kind: 'Pod',
+      name: `pod-${i}`,
+      action: `Action ${i}`,
+      summary: 's',
+      outcome: 'succeeded',
+      errorMessage: null,
+      correlationId: '',
+    }));
+    setApiClientForTesting(buildMinimalMockApi({ listActivity: async () => entries }));
+    render(<ActivityView activeContext={null} />);
+    fireEvent.click(await screen.findByText('Action 0'));
+    // Only part of a long list is rendered, and sorting moves the newest row out of it
+    fireEvent.click(screen.getByRole('button', { name: /Timestamp/ }));
+    expect(screen.queryByRole('cell', { name: 'Action 0' })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Close activity details' }));
+    expect(document.activeElement).toHaveClass('data-row');
+  });
+
   it('sends a typed question as a question, also after a diagnosis', async () => {
     const prepareSpy = vi.fn(async (_req: PrepareAiPromptRequest): Promise<PreparedPromptManifest> => {
       throw new Error('not needed here');

@@ -1,5 +1,6 @@
 use crate::AiError;
 use crate::client::{MAX_OUTPUT_TOKENS, is_token_limit_error};
+use isakoso_diagnostics::redact_text;
 use isakoso_domain::AiTokenUsage;
 use serde_json::Value;
 
@@ -228,33 +229,39 @@ impl SseParser {
     }
 }
 
+/// Some servers send an error field without content next to every piece of a good answer.
+fn has_content(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64() != Some(0.0),
+        Value::String(s) => !s.trim().is_empty(),
+        Value::Array(items) => items.iter().any(has_content),
+        Value::Object(fields) => fields.values().any(has_content),
+    }
+}
+
 pub fn parse_openai_json_payload(raw: &str) -> Result<Option<SseParsedEvent>, AiError> {
     let val: Value = serde_json::from_str(raw)
         .map_err(|e| AiError::Protocol(format!("Malformed JSON payload in AI response: {e}")))?;
 
     // Mid-stream or top-level OpenAI error object
-    if let Some(err_obj) = val.get("error") {
+    if let Some(err_obj) = val.get("error").filter(|e| has_content(e)) {
         let msg = err_obj
             .get("message")
             .and_then(Value::as_str)
             .or_else(|| err_obj.as_str())
-            .unwrap_or("Upstream provider returned a stream error")
-            .to_string();
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or("no details given");
         let code = err_obj
             .get("code")
             .and_then(Value::as_str)
             .unwrap_or("");
         let lower = msg.to_ascii_lowercase();
-        if code == "context_length_exceeded" || is_token_limit_error(&lower) {
-            return Err(AiError::BadRequest {
-                status: 400,
-                message: msg,
-                context_length_exceeded: true,
-            });
-        }
-        return Err(AiError::ProviderError {
-            status: 502,
-            message: msg,
+        return Err(AiError::StreamError {
+            context_length_exceeded: code == "context_length_exceeded"
+                || is_token_limit_error(&lower),
+            message: redact_text(msg),
         });
     }
 
@@ -428,6 +435,41 @@ mod tests {
     }
 
     #[test]
+    fn an_error_field_without_content_is_not_an_error() {
+        for empty in [
+            "null",
+            "false",
+            "\"\"",
+            "{}",
+            r#"{"message":"","type":"","param":null,"code":0}"#,
+        ] {
+            let chunk =
+                format!(r#"{{"error":{empty},"choices":[{{"delta":{{"content":"Yes"}}}}]}}"#);
+            let event = parse_openai_json_payload(&chunk);
+            assert!(
+                matches!(&event, Ok(Some(SseParsedEvent::Delta { content: Some(c), .. })) if c == "Yes"),
+                "{empty}: {event:?}"
+            );
+        }
+        for (error, shown) in [
+            (r#""overloaded""#, "overloaded"),
+            (r#"{"message":"overloaded"}"#, "overloaded"),
+            (r#"{"code":529}"#, "no details given"),
+            (
+                r#"{"message":"bad header Bearer abcdef123456"}"#,
+                "bad header Bearer [REDACTED]",
+            ),
+        ] {
+            let chunk = format!(r#"{{"error":{error},"choices":[]}}"#);
+            let event = parse_openai_json_payload(&chunk);
+            assert!(
+                matches!(&event, Err(AiError::StreamError { message, .. }) if message == shown),
+                "{error}: {event:?}"
+            );
+        }
+    }
+
+    #[test]
     fn detects_mid_stream_error_and_enforces_frame_cap() {
         let mut p = SseParser::new();
         let err = p
@@ -435,7 +477,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(
             err,
-            AiError::BadRequest {
+            AiError::StreamError {
                 context_length_exceeded: true,
                 ..
             }
