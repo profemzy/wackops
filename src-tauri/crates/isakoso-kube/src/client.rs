@@ -293,23 +293,28 @@ pub async fn get_resource_detail(
     };
 
     let obj = api.get(&target.name).await.map_err(KubeError::from_kube)?;
-    let events = list_events_for_object(
+    let (events, events_error) = match list_events_for_object(
         client,
         target.namespace.as_deref(),
         &target.kind,
         &target.name,
     )
     .await
-    .unwrap_or_default();
+    {
+        Ok(events) => (events, None),
+        Err(e) => (Vec::new(), Some(e.to_error_detail())),
+    };
 
-    Ok(build_resource_detail(
+    let mut detail = build_resource_detail(
         &target.context_id,
         &target.api_version,
         &target.kind,
         &target.plural,
         &obj,
         events,
-    ))
+    );
+    detail.events_error = events_error;
+    Ok(detail)
 }
 
 pub async fn reveal_secret_key(

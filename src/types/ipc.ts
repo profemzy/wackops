@@ -180,6 +180,8 @@ export interface ResourceDetail {
   yaml: string;
   conditions: ConditionSummary[];
   events: EventSummary[];
+  /** Why `events` is empty when they could not be read. */
+  eventsError: ErrorDetail | null;
   secretKeys: MaskedSecretKey[] | null;
   configData: Record<string, string> | null;
   metricsNote: string;
@@ -488,6 +490,7 @@ export interface HomeOverview {
   statefulsetsTotal?: number | null;
   daemonsetsTotal?: number | null;
   cronjobsTotal?: number | null;
+  eventsState: RequestState;
   warningEvents: EventSummary[];
   recentActivity: ActivityEntry[];
   incidentCount: number | null;

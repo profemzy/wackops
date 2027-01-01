@@ -1,4 +1,4 @@
-import { describe, expect, it, afterEach } from 'vitest';
+import { describe, expect, it, afterEach, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { App } from '@/App';
 import { resetApiClient, setApiClientForTesting, type IsakosoApi } from '@/api/client';
@@ -231,6 +231,7 @@ function buildMockApi(options?: { offline?: boolean }): IsakosoApi {
           yaml: `kind: Pod\nmetadata:\n  name: ${found.resourceRef.name}\n`,
           conditions: [],
           events: [],
+          eventsError: null,
           secretKeys: null,
           configData: null,
           metricsNote: 'Metrics unavailable',
@@ -300,6 +301,7 @@ function buildMockApi(options?: { offline?: boolean }): IsakosoApi {
       workloadsState: offline ? 'offline' : 'live',
       workloadsTotal: offline ? null : 1,
       workloadsDegraded: offline ? null : 0,
+      eventsState: offline ? 'offline' : 'live',
       warningEvents: [],
       recentActivity: [],
       incidentCount: offline ? null : 0,
@@ -930,6 +932,7 @@ describe('Ìṣàkóso UI truthfulness and safety invariants', () => {
           workloadsState: 'offline',
           workloadsTotal: null,
           workloadsDegraded: null,
+          eventsState: 'offline',
           warningEvents: [],
           recentActivity: [],
           incidentCount: null,
@@ -1136,6 +1139,45 @@ describe('Ìṣàkóso UI truthfulness and safety invariants', () => {
       expect(screen.getByRole('complementary', { name: /Resource inspector/i })).toBeInTheDocument();
       expect(screen.getByRole('heading', { name: 'checkout-api-0' })).toBeInTheDocument();
     });
+  });
+
+  it('never shows events it could not read as an all-clear', async () => {
+    const base = buildMockApi({ offline: false });
+    const { getHomeOverview, getResourceDetail } = base;
+    base.getHomeOverview = async (id, g, s) => ({
+      ...(await getHomeOverview(id, g, s)),
+      eventsState: 'unauthorized',
+    });
+    const loadDetail = vi.fn(async (...args: Parameters<typeof getResourceDetail>) => {
+      const response = await getResourceDetail(...args);
+      const eventsError = {
+        code: 'FORBIDDEN',
+        message: 'events is forbidden',
+        httpStatus: 403,
+        retryable: false,
+        nextStep: null,
+        correlationId: 'c',
+      };
+      return { ...response, data: response.data && { ...response.data, eventsError } };
+    });
+    base.getResourceDetail = loadDetail;
+    setApiClientForTesting(base);
+    render(<App />);
+
+    expect(await screen.findByText(/there may be Warning events you cannot see/i)).toBeInTheDocument();
+    expect(screen.getByText(/some may be missing/i)).toBeInTheDocument();
+    expect(screen.queryByText(/No Warning events in/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/No active runtime incidents/i)).not.toBeInTheDocument();
+    expect(screen.queryByText('Clear')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getAllByRole('button', { name: /^Pods/i })[0]!);
+    fireEvent.click(await screen.findByText('checkout-api-0'));
+    fireEvent.click(await screen.findByRole('tab', { name: 'Events' }));
+    expect(await screen.findByText(/events is forbidden/i)).toBeInTheDocument();
+    expect(screen.queryByText(/No Kubernetes events recorded/i)).not.toBeInTheDocument();
+    const loads = loadDetail.mock.calls.length;
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    await waitFor(() => expect(loadDetail.mock.calls.length).toBe(loads + 1));
   });
 
   it('dismisses Keyboard shortcuts dialog on Escape, keeps Projects empty by default, and groups Incident Lens hygiene rules', async () => {

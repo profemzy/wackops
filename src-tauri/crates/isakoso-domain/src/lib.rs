@@ -425,6 +425,9 @@ pub struct ResourceDetail {
     pub yaml: String,
     pub conditions: Vec<ConditionSummary>,
     pub events: Vec<EventSummary>,
+    /// Why `events` is empty when they could not be read.
+    #[serde(default)]
+    pub events_error: Option<ErrorDetail>,
     pub secret_keys: Option<Vec<MaskedSecretKey>>,
     pub config_data: Option<BTreeMap<String, String>>,
     pub metrics_note: String,
@@ -878,6 +881,7 @@ pub struct HomeOverview {
     pub daemonsets_total: Option<usize>,
     #[serde(default)]
     pub cronjobs_total: Option<usize>,
+    pub events_state: RequestState,
     pub warning_events: Vec<EventSummary>,
     pub recent_activity: Vec<ActivityEntry>,
     #[serde(default)]
