@@ -1493,11 +1493,14 @@ mod tests {
         free_node.nodes.push(node("gpu-2", gpus("1"), rtx_labels()));
         let mut no_plugin = cluster("chat", "1", late);
         no_plugin.nodes[0]["status"]["allocatable"] = gpus("0");
+        let mut stopping = cluster("chat", "1", late);
+        stopping.pods[0]["metadata"]["deletionTimestamp"] = json!(late);
         let mut cordoned = cluster("chat", "1", late);
         cordoned.nodes[0]["spec"] = json!({ "unschedulable": true });
         for other in [
             free_node,
             no_plugin,
+            stopping,
             cordoned,
             cluster("chat", "2", late),
             cluster("search", "1", late),
@@ -1665,7 +1668,7 @@ mod tests {
         let mut elastic = broken();
         elastic["spec"] = json!({ "predictor": { "minReplicas": 0 } });
         let found = with(elastic, vec![]).incidents().await;
-        assert_eq!(found[0].summary, "WackOps found no Pods of it.");
+        assert_eq!(found[0].summary, "WackOps found no active Pods of it.");
         assert_eq!(found[0].severity, FindingSeverity::Critical);
 
         let mut failed = not_ready("Predictor is not ready.");
@@ -1710,6 +1713,8 @@ mod tests {
         let unready = |minutes, state: Value| {
             let mut pod = predictor("chat", "gpu-1");
             pod["metadata"]["creationTimestamp"] = minutes_ago(minutes);
+            pod["metadata"]["name"] = json!("chat-new");
+            pod["metadata"]["uid"] = json!("uid-chat-new");
             pod["spec"]["containers"][0]["image"] = json!("nvcr.io/nim/meta/llama:1.0");
             pod["spec"]["initContainers"] = json!([]);
             pod["status"]["initContainerStatuses"] = json!([]);
@@ -1734,10 +1739,24 @@ mod tests {
         assert_eq!(titles("False", vec![unready(5, running())]).await, 0);
         assert_eq!(titles("False", vec![unready(9, creating)]).await, 0);
         assert_eq!(titles("False", vec![queued]).await, 0);
-        // A new version starts while the old one still answers
-        let old = predictor("chat", "gpu-1");
-        assert_eq!(titles("Unknown", vec![old, unready(5, running())]).await, 0);
+        // More Pods, or a new version, start while the old one still answers
+        for ready in ["False", "Unknown"] {
+            let old = predictor("chat", "gpu-1");
+            let pods = vec![old, unready(5, running())];
+            assert_eq!(titles(ready, pods).await, 0, "{ready}");
+        }
+        let unseen = |minutes| {
+            let mut pod = unready(minutes, json!({}));
+            pod["spec"].as_object_mut().unwrap().remove("nodeName");
+            pod["status"] = json!({ "phase": "Pending" });
+            pod
+        };
+        assert_eq!(titles("False", vec![unseen(1)]).await, 0);
 
+        assert_eq!(titles("False", vec![unseen(600)]).await, 1);
+        let old = predictor("chat", "gpu-1");
+        let pods = vec![old, unready(90, running())];
+        assert_eq!(titles("False", pods).await, 1);
         assert_eq!(titles("False", vec![unready(90, running())]).await, 1);
         assert_eq!(titles("False", vec![unready(5, crashing.clone())]).await, 1);
         assert_eq!(titles("Unknown", vec![unready(5, crashing)]).await, 1);

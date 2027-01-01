@@ -8,8 +8,8 @@ use crate::gpu::{
 use std::collections::HashMap;
 use wackops_domain::{
     FindingCategory, FindingEvidence, FindingSeverity, GpuCounts, GpuFacts, GpuNode, GpuOverview,
-    GpuPod, GpuSlots, GpuWorkload, HealthStatus, IncidentFinding, PodGpuFacts, ResourceRef,
-    ResourceSummary, StartStep, StartStepKind, StartStepState,
+    GpuPod, GpuSlots, GpuWorkload, HealthStatus, IncidentFinding, LONGEST_PLAUSIBLE_LOAD_SECONDS,
+    PodGpuFacts, ResourceRef, ResourceSummary, StartStep, StartStepKind, StartStepState,
 };
 
 /// A new node first has to install its GPU driver.
@@ -143,7 +143,7 @@ impl Cluster<'_> {
         if let Some(old) = self.older_pod_in_the_way(pod).filter(|_| gpus_are_taken) {
             severity = FindingSeverity::Warning;
             cause += &format!(" The older Pod {old} of the same Deployment holds what it needs.");
-            guidance = "A rolling update starts the new Pod before it stops the old one. Set maxSurge to 0, or the strategy to Recreate, so that the old Pod frees its GPU first. The service is then down until the new Pod is ready. If another object creates the Deployment, change it there.".into();
+            guidance = "A rolling update starts the new Pod before it stops the old one. Set maxSurge to 0, or the strategy to Recreate, so that the old Pod frees its GPU first. With one replica, the service is then down until the new Pod is ready. If another object creates the Deployment, change it there.".into();
         }
         Some(finding(
             format!("gpu-blocked:{}", waiting.target.uid),
@@ -201,7 +201,7 @@ impl Cluster<'_> {
             let most = open.map(|(_, s)| free(s)).max().unwrap_or(0);
             if most < *wanted {
                 let mut cordoned = slots().filter(|(node, s)| {
-                    node.status_label.contains("SchedulingDisabled") && free(s) >= *wanted
+                    node.status_label == "Ready,SchedulingDisabled" && free(s) >= *wanted
                 });
                 let guidance = match cordoned.next() {
                     Some((node, _)) => format!(
@@ -282,7 +282,8 @@ impl Cluster<'_> {
             let is_older_version = || {
                 let old = self.pods.get(held.target.uid.as_str())?;
                 let (name, other) = deployment_of(old)?;
-                let same = old.resource_ref.namespace == pod.resource_ref.namespace
+                let same = !old.relations.terminating
+                    && old.resource_ref.namespace == pod.resource_ref.namespace
                     && name == deployment
                     && other != version;
                 Some(same && old.created_at? < pod.created_at?)
@@ -398,14 +399,20 @@ impl Cluster<'_> {
             .filter(|(pod, facts)| !facts.finished && !pod.relations.terminating)
             .collect();
         let needs_time = |(pod, facts): &(&ResourceSummary, &PodGpuFacts)| {
-            let is_new = pod.node_name.is_none() && facts.unscheduled_reason.is_none();
+            let is_new = pod.node_name.is_none()
+                && facts.unscheduled_reason.is_none()
+                && pod
+                    .age_seconds
+                    .is_none_or(|age| age <= LONGEST_PLAUSIBLE_LOAD_SECONDS);
             !is_failing(pod) && (facts.held_back || is_new || is_coming_up(pod, facts))
         };
+        let is_fine = |p: &(&ResourceSummary, &PodGpuFacts)| is_ready(p.0) || needs_time(p);
         let is_new = service
             .age_seconds
             .is_some_and(|age| age < SERVICE_SETUP_SECONDS);
-        let is_starting = !own.is_empty() && own.iter().all(needs_time);
-        let is_updating = is_undecided && own.iter().any(|p| is_ready(p.0) || needs_time(p));
+        // Some services only report ready once all of their Pods are
+        let is_starting = own.iter().any(needs_time) && own.iter().all(is_fine);
+        let is_updating = is_undecided && own.iter().any(is_fine);
         if service.relations.terminating
             || (row.load_failure.is_none() && (is_new || is_starting || is_updating))
             || own
@@ -441,7 +448,7 @@ impl Cluster<'_> {
                 "Open the logs of its Pod. A wrong model path or format and too little GPU memory are common reasons.",
             ),
             (None, Some(pods)) if pods.total == 0 => (
-                "WackOps found no Pods of it.".into(),
+                "WackOps found no active Pods of it.".into(),
                 "Look at its conditions and events to see why no Pods were created.",
             ),
             (None, Some(_)) if serves => (
