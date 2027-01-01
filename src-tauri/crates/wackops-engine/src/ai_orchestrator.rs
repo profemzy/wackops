@@ -527,10 +527,11 @@ impl WackOpsEngine {
                             ),
                         ];
                         if let Some(owner) = detail.summary.gitops_owner() {
-                            lines.push(format!(
-                                "GitOps / Controller Owner: {} ({})",
-                                owner.tool, owner.indicator
-                            ));
+                            let app = owner.app.as_deref().unwrap_or("name not known");
+                            lines.push(format!("GitOps owner: {} ({app})", owner.tool));
+                            if let Some(source) = owner.created_from {
+                                lines.push(format!("Created from: {source}"));
+                            }
                         }
                         if !detail.summary.containers.is_empty() {
                             lines.push("Containers:".into());

@@ -1,6 +1,8 @@
 pub mod ai;
+pub mod gitops;
 pub mod gpu;
 pub use ai::*;
+pub use gitops::*;
 pub use gpu::*;
 
 use chrono::{DateTime, Utc};
@@ -338,59 +340,9 @@ pub struct ResourceSummary {
     pub gpu: Option<GpuFacts>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GitOpsOwnership {
-    pub tool: String,
-    pub indicator: String,
-}
-
-pub fn detect_gitops_owner(
-    labels: &BTreeMap<String, String>,
-    annotations: &BTreeMap<String, String>,
-) -> Option<GitOpsOwnership> {
-    for (k, v) in annotations.iter().chain(labels.iter()) {
-        if k.starts_with("argocd.argoproj.io/") {
-            return Some(GitOpsOwnership {
-                tool: "Argo CD".to_string(),
-                indicator: format!("{k}={v}"),
-            });
-        }
-        if k.starts_with("kustomize.toolkit.fluxcd.io/") || k.starts_with("helm.toolkit.fluxcd.io/")
-        {
-            return Some(GitOpsOwnership {
-                tool: "Flux".to_string(),
-                indicator: format!("{k}={v}"),
-            });
-        }
-        if k == "objectset.rio.cattle.io/id" {
-            return Some(GitOpsOwnership {
-                tool: "Fleet / Rancher".to_string(),
-                indicator: format!("{k}={v}"),
-            });
-        }
-    }
-    if let Some(release) = annotations.get("meta.helm.sh/release-name") {
-        return Some(GitOpsOwnership {
-            tool: "Helm".to_string(),
-            indicator: format!("meta.helm.sh/release-name={release}"),
-        });
-    }
-    if labels
-        .get("app.kubernetes.io/managed-by")
-        .is_some_and(|v| v.eq_ignore_ascii_case("helm"))
-    {
-        return Some(GitOpsOwnership {
-            tool: "Helm".to_string(),
-            indicator: "app.kubernetes.io/managed-by=Helm".to_string(),
-        });
-    }
-    None
-}
-
 impl ResourceSummary {
-    pub fn gitops_owner(&self) -> Option<GitOpsOwnership> {
-        detect_gitops_owner(&self.labels, &self.annotations)
+    pub fn gitops_owner(&self) -> Option<GitOpsOwner> {
+        GitOpsOwner::of(self)
     }
 }
 
@@ -456,6 +408,8 @@ pub struct ResourceDetail {
     pub secret_keys: Option<Vec<MaskedSecretKey>>,
     pub config_data: Option<BTreeMap<String, String>>,
     pub metrics_note: String,
+    #[serde(default)]
+    pub gitops_owner: Option<GitOpsOwner>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -646,6 +600,8 @@ pub struct ActionPreview {
     pub requires_typed_confirmation: bool,
     pub blocked_reason: Option<String>,
     pub can_execute: bool,
+    #[serde(default)]
+    pub gitops_owner: Option<GitOpsOwner>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

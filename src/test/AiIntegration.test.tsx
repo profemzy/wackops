@@ -279,6 +279,9 @@ function buildMinimalMockApi(overrides: Partial<WackOpsApi> = {}): WackOpsApi {
       expiresAt: null,
       reason: null,
     }),
+    getGitPatch: async () => {
+      throw new Error('unused');
+    },
     previewMutation: async () => {
       throw new Error('unused');
     },
@@ -1541,6 +1544,7 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
         onCancel={() => {}}
         onConfirm={async () => {}}
         onRefresh={() => {}}
+        onGetGitPatch={async () => Promise.reject(new Error('unused'))}
       />,
     );
 

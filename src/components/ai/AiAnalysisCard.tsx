@@ -13,6 +13,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { AiMarkdown } from './AiMarkdown';
+import { gitOpsOwnerName } from '@/types/ipc';
 import type {
   AiAnalysisStructuredResult,
   AiAnswerEnd,
@@ -20,7 +21,7 @@ import type {
   AiDraftRemediation,
   AiTokenUsage,
   ErrorDetail,
-  GitOpsOwnership,
+  GitOpsOwner,
   MutationRequest,
   RequestState,
 } from '@/types/ipc';
@@ -38,7 +39,7 @@ interface AiAnalysisCardProps {
   durationMs: number | null;
   answerEnd: AiAnswerEnd | null;
   isStaleGeneration: boolean;
-  gitOpsOwner?: GitOpsOwnership | null;
+  gitOpsOwner?: GitOpsOwner | null;
   onStop: () => void;
   onRegenerate: () => void;
   onClear: () => void;
@@ -266,7 +267,7 @@ export function AiAnalysisCard({
           <div style={{ display: 'inline-flex', gap: 6, flexWrap: 'wrap' }}>
             <span className="status-pill warning">Proposed Draft · Not Applied</span>
             {isGitOps && gitOpsOwner && (
-              <span className="status-pill info" title={`Managed by ${gitOpsOwner.tool}: ${gitOpsOwner.indicator}`}>
+              <span className="status-pill info" title={`Managed by ${gitOpsOwnerName(gitOpsOwner)}`}>
                 <GitBranch size={12} aria-hidden="true" />
                 {gitOpsOwner.tool} managed - live apply may drift
               </span>

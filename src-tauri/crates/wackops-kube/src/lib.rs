@@ -1,4 +1,5 @@
 pub mod client;
+pub mod gitops;
 mod gpu;
 pub mod gpu_live;
 pub mod helm;

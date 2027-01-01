@@ -1837,6 +1837,52 @@ textarea {
   color: var(--wackops-danger-text);
 }
 
+.git-patch {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.git-patch h2 {
+  width: fit-content;
+  margin: 0;
+  font-size: 0.85rem;
+}
+
+.git-patch ul {
+  margin: 0;
+  padding-left: 18px;
+}
+
+.git-patch pre {
+  max-height: 300px;
+  margin: 0;
+}
+
+.git-patch-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.inspector-scope {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  min-width: 0;
+}
+
+.gitops-pill {
+  max-width: 100%;
+}
+
+.gitops-pill > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .gpu-section-head .btn {
   margin-left: auto;
 }

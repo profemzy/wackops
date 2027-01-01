@@ -1,6 +1,18 @@
 import { useEffect, useRef, useState } from 'react';
-import { AlertTriangle, BrainCircuit, CheckCircle2, Lock, ShieldBan, X } from 'lucide-react';
-import type { ActionExecutionResult, ActionPreview } from '@/types/ipc';
+import { AlertTriangle, BrainCircuit, CheckCircle2, GitBranch, Lock, ShieldBan, X } from 'lucide-react';
+import { GitPatchSection } from '@/components/GitPatchSection';
+import { errorText } from '@/errorText';
+import { gitOpsDriftWarning, gitOpsOwnerName } from '@/types/ipc';
+import type { ActionExecutionResult, ActionPreview, GitPatch, MutationKind } from '@/types/ipc';
+
+/** Git needs a whole file for these instead of a patch. */
+const WITHOUT_PATCH: MutationKind[] = ['createYaml', 'delete', 'rolloutUndo'];
+
+type PatchState = { previewId: string } & (
+  | { status: 'loading' }
+  | { status: 'failed'; error: string }
+  | { status: 'ready'; patch: GitPatch }
+);
 
 interface MutationPreviewDialogProps {
   preview: ActionPreview | null;
@@ -11,6 +23,7 @@ interface MutationPreviewDialogProps {
   onCancel: () => void;
   onConfirm: (confirmationText: string | null) => Promise<ActionExecutionResult | void>;
   onRefresh: () => void;
+  onGetGitPatch: () => Promise<GitPatch>;
   onExplainRbacDenial?: (reason: string) => void;
 }
 
@@ -23,11 +36,13 @@ export function MutationPreviewDialog({
   onCancel,
   onConfirm,
   onRefresh,
+  onGetGitPatch,
   onExplainRbacDenial,
 }: MutationPreviewDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const cancelRef = useRef<HTMLButtonElement>(null);
   const [typed, setTyped] = useState({ previewId: '', text: '' });
+  const [patchState, setPatchState] = useState<PatchState | null>(null);
 
   useEffect(() => {
     const el = dialogRef.current;
@@ -49,6 +64,24 @@ export function MutationPreviewDialog({
   const confirmInput = typed.previewId === preview.previewId ? typed.text : '';
   const typedOk = !preview.requiresTypedConfirmation || confirmInput === preview.target.name;
   const busy = executing || refreshing;
+  const owner = preview.gitopsOwner ?? null;
+  const { previewId } = preview;
+  const gitPatch = patchState?.previewId === previewId ? patchState : null;
+  const offersPatch =
+    !preview.isNoop &&
+    !owner?.createdFrom &&
+    preview.target.kind !== 'Secret' &&
+    !WITHOUT_PATCH.includes(preview.mutationKind);
+  const loadPatch = async () => {
+    setPatchState({ previewId, status: 'loading' });
+    let next: PatchState;
+    try {
+      next = { previewId, status: 'ready', patch: await onGetGitPatch() };
+    } catch (err) {
+      next = { previewId, status: 'failed', error: errorText(err) };
+    }
+    setPatchState((now) => (now?.previewId === previewId ? next : now));
+  };
   const applyEnabled = preview.canExecute && typedOk && !busy && !error;
   const refreshButton = (
     <button type="button" className="btn" style={{ flexShrink: 0 }} disabled={busy} onClick={onRefresh}>
@@ -101,6 +134,14 @@ export function MutationPreviewDialog({
               <span className="kv-val">{preview.summary}</span>
             </div>
           </div>
+
+          {owner && (
+            <div className="state-banner info">
+              <span>
+                <strong>Managed by {gitOpsOwnerName(owner)}.</strong> {gitOpsDriftWarning(owner)}
+              </span>
+            </div>
+          )}
 
           <div className="toolbar-row">
             <span className={`status-pill ${preview.writeModeActive ? 'warning' : 'info'}`}>
@@ -210,6 +251,15 @@ export function MutationPreviewDialog({
             </div>
           </div>
 
+          {gitPatch?.status === 'ready' && <GitPatchSection patch={gitPatch.patch} />}
+          {gitPatch?.status === 'failed' && (
+            <div className="state-banner danger" role="alert">
+              <span>
+                <strong>No patch for Git:</strong> {gitPatch.error}
+              </span>
+            </div>
+          )}
+
           {preview.requiresTypedConfirmation && preview.canExecute && !error && (
             <div>
               <label htmlFor="confirm-resource-name" style={{ display: 'block', fontWeight: 600, marginBottom: 4 }}>
@@ -233,9 +283,20 @@ export function MutationPreviewDialog({
           <button ref={cancelRef} type="button" className="btn" disabled={busy} onClick={onCancel}>
             Cancel
           </button>
+          {offersPatch && gitPatch?.status !== 'ready' && (
+            <button
+              type="button"
+              className={owner ? 'btn btn-primary' : 'btn'}
+              disabled={busy || gitPatch?.status === 'loading'}
+              onClick={() => void loadPatch()}
+            >
+              <GitBranch size={14} aria-hidden="true" />
+              {gitPatch?.status === 'loading' ? 'Reading...' : 'Get patch for Git'}
+            </button>
+          )}
           <button
             type="button"
-            className={preview.mutationKind === 'delete' ? 'btn btn-danger' : 'btn btn-primary'}
+            className={preview.mutationKind === 'delete' ? 'btn btn-danger' : owner ? 'btn' : 'btn btn-primary'}
             disabled={!applyEnabled}
             onClick={() => void onConfirm(preview.requiresTypedConfirmation ? confirmInput : null)}
           >

@@ -15,6 +15,7 @@ import {
   Copy,
   Eye,
   EyeOff,
+  GitBranch,
   Maximize2,
   Minimize2,
   PanelBottom,
@@ -48,7 +49,7 @@ import type {
   ResourceDetail,
   ResourceRef,
 } from '@/types/ipc';
-import { detectGitOpsOwner, formatAge, formatUtcTimestamp } from '@/types/ipc';
+import { formatAge, formatUtcTimestamp, gitOpsDriftWarning, gitOpsOwnerName } from '@/types/ipc';
 import { shortcut } from '@/platform';
 
 export type InspectorTab = 'overview' | 'yaml' | 'events' | 'logs' | 'debug' | 'actions' | 'ai';
@@ -426,9 +427,7 @@ export function ResourceInspector({
     }
   };
 
-  const gitOpsOwner = detail
-    ? detectGitOpsOwner(detail.summary.labels, detail.summary.annotations)
-    : null;
+  const gitOpsOwner = detail?.gitopsOwner ?? null;
 
   const getMaxDimension = (): number => {
     const parent = splitterRef.current?.parentElement;
@@ -756,18 +755,26 @@ export function ResourceInspector({
           </div>
 
           {/* Row 3: Full-width context + namespace metadata */}
-          <div
-            className="mono"
-            style={{
-              fontSize: '0.75rem',
-              color: 'var(--wackops-ink-muted)',
-              overflow: 'hidden',
-              textOverflow: 'ellipsis',
-              whiteSpace: 'nowrap',
-            }}
-            title={`${target.contextId} · ${target.namespace ? `ns: ${target.namespace}` : 'cluster-scoped'}`}
-          >
-            {target.contextId} · {target.namespace ? `ns: ${target.namespace}` : 'cluster-scoped'}
+          <div className="inspector-scope">
+            <div
+              className="mono"
+              style={{
+                fontSize: '0.75rem',
+                color: 'var(--wackops-ink-muted)',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+              }}
+              title={`${target.contextId} · ${target.namespace ? `ns: ${target.namespace}` : 'cluster-scoped'}`}
+            >
+              {target.contextId} · {target.namespace ? `ns: ${target.namespace}` : 'cluster-scoped'}
+            </div>
+            {gitOpsOwner && (
+              <span className="status-pill stale gitops-pill" title={gitOpsDriftWarning(gitOpsOwner)}>
+                <GitBranch size={12} aria-hidden="true" />
+                <span>{gitOpsOwnerName(gitOpsOwner)}</span>
+              </span>
+            )}
           </div>
         </div>
 
@@ -1119,7 +1126,7 @@ export function ResourceInspector({
             <YamlViewer
               key={targetInstanceKey}
               yaml={detail.yaml}
-              writeModeActive={writeModeActive && effectiveKind !== 'Secret' && !isOffline}
+              canEdit={effectiveKind !== 'Secret' && !isOffline}
               highlightPath={highlightYamlPath}
               externalDraft={yamlExternalDraft}
               onExplainYaml={
@@ -1253,7 +1260,7 @@ export function ResourceInspector({
                 <span>
                   {writeModeActive
                     ? 'Write Mode is active for this context. Every action still opens a preview and dry-run before applying.'
-                    : 'Read-Only guardrail is active. You can preview diffs now; enable Write Mode in the top bar to execute.'}
+                    : 'Read-Only guardrail is active. You can preview changes and copy them as a patch for Git. Enable Write Mode in the top bar to apply them.'}
                 </span>
               </div>
 
@@ -1587,7 +1594,7 @@ export function ResourceInspector({
                     <YamlViewer
                       key={`split-yaml-${targetInstanceKey}`}
                       yaml={detail.yaml}
-                      writeModeActive={false}
+                      canEdit={false}
                       highlightPath={highlightYamlPath}
                       onPreviewApplyYaml={() => {}}
                     />

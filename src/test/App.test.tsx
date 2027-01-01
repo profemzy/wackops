@@ -383,6 +383,9 @@ function buildMockApi(options?: { offline?: boolean }): WackOpsApi {
       expiresAt: null,
       reason: null,
     }),
+    getGitPatch: async () => {
+      throw new Error('unused');
+    },
     previewMutation: async (req) => ({
       previewId: 'p1',
       contextId: req.contextId,

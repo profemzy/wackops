@@ -33,6 +33,7 @@ import { getApi, isTauriRuntime } from '@/api/client';
 import { TitleBar } from '@/components/TitleBar';
 import { RequestStatePill } from '@/components/StatusBadge';
 import { CommandPalette } from '@/components/CommandPalette';
+import { errorText } from '@/errorText';
 import { MutationPreviewDialog } from '@/components/MutationPreviewDialog';
 import { WriteModeDialog } from '@/components/WriteModeDialog';
 import { ToastRegion, type ToastItem } from '@/components/ToastRegion';
@@ -120,12 +121,6 @@ const NAV_GROUPS: Array<{
     ],
   },
 ];
-
-function errorText(err: unknown): string {
-  return typeof err === 'object' && err && 'message' in err
-    ? String((err as { message: unknown }).message)
-    : String(err);
-}
 
 interface NavLiveCounts {
   contextId: string;
@@ -1831,6 +1826,7 @@ export function App() {
         }}
         onConfirm={handleConfirmMutation}
         onRefresh={() => void handleRefreshPreview()}
+        onGetGitPatch={() => getApi().getGitPatch(pendingMutationReq!)}
         onExplainRbacDenial={
           aiAvailability === 'ready' && pendingPreview
             ? (reason) =>
