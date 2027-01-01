@@ -11,6 +11,7 @@ import type {
   ContextId,
   ErrorDetail,
   Generation,
+  HiddenName,
   PrepareAiPromptRequest,
   PreparedPromptManifest,
   RequestState,
@@ -19,7 +20,10 @@ import type {
 export interface AiSessionState {
   /** The question of the current request and answer, without what the app adds to it. */
   question: string | null;
-  /** Earlier questions and answers that the current question follows up on, oldest first. */
+  /**
+   * Earlier questions and answers that the current question follows up on, oldest first. They are as
+   * the AI knows them, with placeholders, because they go back to it.
+   */
   turns: AiConversationTurn[];
   /** What a follow-up continues if the current question has no answer. */
   kept: AiConversationTurn[];
@@ -92,12 +96,17 @@ export function withoutSuggestedQuestions(answer: string): string {
 const answerOf = ({ result, streamText }: AiSessionState) =>
   (result?.rawMarkdown || withoutSuggestedQuestions(streamText)).trim();
 
+const NONE: HiddenName[] = [];
+
+/** What the placeholders of the current question and answer stand for. They keep their meaning in a conversation. */
+const hiddenIn = ({ manifest, turns }: AiSessionState) => manifest?.hiddenNames ?? turns.at(-1)?.hiddenNames ?? NONE;
+
 /** The conversation with the current answer, if there is one. */
 function conversationOf(state: AiSessionState): AiConversationTurn[] {
   const answer = answerOf(state);
   if (!state.question || !answer) return state.kept;
   const note = state.answerEnd === 'finished' ? '' : '\n\n(This answer is incomplete.)';
-  return [...state.turns, { question: state.question, answer: answer + note }];
+  return [...state.turns, { question: state.question, answer: answer + note, hiddenNames: hiddenIn(state) }];
 }
 
 /** `subject` is what the questions are about. Another one starts over. */
@@ -301,7 +310,9 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
           const { gaps, question, asked = null } = built;
           setState((prev) => ({ ...prev, gaps, question, asked }));
           const attachments: AiAttachmentSpec[] = built.request.attachments.filter((a) => a.kind !== 'conversation');
-          if (turns.length > 0) attachments.push({ kind: 'conversation', turns });
+          if (turns.length > 0) {
+            attachments.push({ kind: 'conversation', turns });
+          }
           req = {
             ...built.request,
             attachments,
@@ -419,6 +430,7 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
 
   return {
     state,
+    names: hiddenIn(state),
     lastRequest,
     prepare,
     sendManifest,

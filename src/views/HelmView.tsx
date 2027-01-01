@@ -534,6 +534,7 @@ export function HelmView({
               <AiAnalysisCard
                 title={`Helm Upgrade Risk (${selected.name})`}
                 question={aiSession.state.turns.length > 0 ? aiSession.state.question : null}
+                names={aiSession.names}
                 modelLabel={aiSession.state.manifest?.model}
                 endpointHost={aiSession.state.manifest?.endpointHost}
                 streaming={aiSession.state.streaming}

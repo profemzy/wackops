@@ -9,7 +9,7 @@ use wackops_diagnostics::{
 };
 use wackops_domain::{
     AiAnalysisStructuredResult, AiCitation, AiContextEgressPolicy, AiConversationTurn,
-    AiDraftRemediation, AiEndpointClass, AiProviderProfile, AiSettings, AiTaskKind,
+    AiDraftRemediation, AiEndpointClass, AiProviderProfile, AiSettings, AiTaskKind, HiddenName,
     PreparedAttachmentPreview, PreparedPromptManifest, RedactionStats, ResourceRef,
 };
 
@@ -23,7 +23,7 @@ static ANSI_OSC_RE: LazyLock<Regex> =
 static INLINE_LOG_CITE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\[(?:(Log)\s+)?L(\d+)(?:\s*(?:-|\.\.)\s*L?(\d+))?\]").unwrap());
 static PSEUDONYM_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\[((?:IP|HOST|EMAIL)_[0-9]+)\]").unwrap());
+    LazyLock::new(|| Regex::new(r"\[((?:IP|HOST|EMAIL|USER)_[0-9]+)\]").unwrap());
 static LIST_MARKER_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(?:[-*+]|[0-9]+[.)])\s+").unwrap());
 static ASK_NEXT_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -241,13 +241,26 @@ fn keep_newest_log_lines(text: &str, max_bytes: usize) -> (String, u64) {
 const MAX_FOLLOW_UPS: usize = 3;
 const MAX_FOLLOW_UP_CHARS: usize = 160;
 
-/// Log line numbers and the names of hidden values mean something else in every request, so a text
-/// that refers to an earlier answer names that answer.
+/// Log line numbers mean something else in every request, so a text that refers to an earlier answer
+/// names that answer.
 pub fn refer_to_answer(text: &str, number: usize) -> String {
-    let text = INLINE_LOG_CITE_RE.replace_all(text, format!("[a log line of answer {number}]"));
-    PSEUDONYM_RE
-        .replace_all(&text, format!("[$1 of answer {number}]"))
+    INLINE_LOG_CITE_RE
+        .replace_all(text, format!("[a log line of answer {number}]"))
         .into_owned()
+}
+
+/// Puts the real values where the AI wrote placeholders.
+fn with_real_names(text: &str, names: &[HiddenName]) -> String {
+    let real = |caps: &regex::Captures<'_>| {
+        let name = names.iter().find(|n| n.placeholder == caps[0]);
+        name.map_or_else(|| caps[0].to_string(), |n| n.value.clone())
+    };
+    PSEUDONYM_RE.replace_all(text, real).into_owned()
+}
+
+/// Evidence can contain a text that looks like a placeholder. It would get a real value.
+fn without_placeholders(text: &str) -> String {
+    PSEUDONYM_RE.replace_all(text, "($1)").into_owned()
 }
 
 /// Earlier questions and answers, newest first. Nothing is cut here: half a secret would not be
@@ -295,6 +308,7 @@ pub fn build_staged_prompt(
     settings: &AiSettings,
     scrub_network_and_pii: bool,
     user_prompt: &str,
+    known_names: &[HiddenName],
     mut raw_attachments: Vec<ContextAttachmentInput>,
     disabled_ids: &HashSet<String>,
     default_target: Option<ResourceRef>,
@@ -304,7 +318,7 @@ pub fn build_staged_prompt(
         extra_redacted_prefixes: settings.extra_redacted_prefixes.clone(),
         strip_k8s_metadata_bloat: true,
     };
-    let mut pseudo = Pseudonymizer::new();
+    let mut pseudo = Pseudonymizer::continuing(known_names);
     let mut total_stats = RedactionStats::default();
 
     // Redact and sanitize user prompt too, bounded strictly within context budget
@@ -353,8 +367,17 @@ pub fn build_staged_prompt(
 
     let sanitized: Vec<_> = raw_attachments
         .into_iter()
-        .map(|att| {
-            let mut att_stats = RedactionStats::default();
+        .map(|mut att| {
+            if att.kind != "conversation" {
+                att.raw_text = without_placeholders(&att.raw_text);
+                // Brackets with such a name can only be inside a text of the JSON
+                att.raw_json = att.raw_json.map(|json| {
+                    serde_json::from_str(&without_placeholders(&json.to_string())).unwrap_or(json)
+                });
+            }
+            let label = redact_text_with_stats(&att.label, &opts, &mut pseudo);
+            att.label = label.sanitized;
+            let mut att_stats = label.stats;
             let mut sanitized_text = if let Some(ref json_val) = att.raw_json {
                 let outcome = redact_json_value_with_stats(json_val, &opts, &mut pseudo);
                 att_stats.merge(&outcome.stats);
@@ -380,6 +403,7 @@ pub fn build_staged_prompt(
             (att, sanitized_text, att_stats, included, truncated)
         })
         .collect();
+    let hidden_names = pseudo.hidden_names();
     // What the attachments after one need. Long logs must not push out the YAML.
     let mut still_to_come: usize = sanitized
         .iter()
@@ -437,7 +461,7 @@ pub fn build_staged_prompt(
             if att.kind == "yaml" || att.kind == "helmDiff" {
                 citation_index
                     .yaml_text_lower
-                    .push_str(&final_body.to_ascii_lowercase());
+                    .push_str(&with_real_names(&final_body, &hidden_names).to_ascii_lowercase());
                 citation_index.yaml_text_lower.push('\n');
             }
 
@@ -508,6 +532,7 @@ pub fn build_staged_prompt(
         egress_policy,
         is_production_context,
         scrub_network_and_pii,
+        hidden_names,
         user_prompt_redacted,
         attachments: previews,
         total_bytes,
@@ -589,14 +614,43 @@ fn build_system_prompt(task_kind: AiTaskKind, nonce: &str) -> String {
          RESPONSE FORMAT:\n\
          Markdown with these headings, in this order, and only those that have content: {headings}. Answer a simple question in a few sentences or bullets without headings.\n\
          If something is still open, end with the heading ### Ask next and up to 3 short questions as bullets, which the operator can send to you as they are. Ask only what the same kinds of evidence can answer.\n\
-         Commands go in ```bash blocks and only read (kubectl get, describe, logs, top, events). Changes go in ```yaml blocks with apiVersion, kind, metadata.name and metadata.namespace, plus only the fields to change. List entries keep their name, and null removes a field. Never write a placeholder such as [REDACTED]. Describe a rollback, restart or scaling in words. A Pod that a workload owns is changed through that workload.\n\
+         Commands go in ```bash blocks and only read (kubectl get, describe, logs, top, events). Changes go in ```yaml blocks with apiVersion, kind, metadata.name and metadata.namespace, plus only the fields to change. List entries keep their name, and null removes a field. Never write [REDACTED]. Use placeholders such as [IP_1] or [HOST_1] as they are, because the app fills in the real values. Describe a rollback, restart or scaling in words. A Pod that a workload owns is changed through that workload.\n\
          If the caller requests JSON schema / json_object output, return a JSON object with fields: summary (string, the verdict), rootCauseHypotheses (string[], empty if there is no problem), recommendedChecks (string[]), followUpQuestions (string[], the questions of ### Ask next), markdown (string, the whole answer in the format above), and optional drafts (array of {{kind: 'scale'|'restart'|'applyYamlPatch'|'createYaml'|'diagnosticExec', title, rationale, desiredReplicas?, yamlContent?, command?}})."
     )
 }
 
 /// Parses model output (JSON or Markdown), extracts & verifies all citations against `CitationIndex`,
 /// and extracts safe bounded draft remediations (strictly rejecting any Delete proposal).
+///
+/// Everything has the real values, except the answer and the suggested questions. They go back to
+/// the AI, so they keep their placeholders.
 pub fn parse_and_verify_analysis(
+    raw_output: &str,
+    structured_mode_used: &str,
+    index: &CitationIndex,
+    default_target: Option<&ResourceRef>,
+    default_context_id: &wackops_domain::ContextId,
+    hidden_names: &[HiddenName],
+) -> AiAnalysisStructuredResult {
+    let parse = |output: &str| {
+        parse_answer(
+            output,
+            structured_mode_used,
+            index,
+            default_target,
+            default_context_id,
+        )
+    };
+    let as_written = parse(raw_output);
+    AiAnalysisStructuredResult {
+        raw_markdown: as_written.raw_markdown,
+        follow_ups: as_written.follow_ups,
+        // Before it is read: a placeholder can be no valid YAML
+        ..parse(&with_real_names(raw_output, hidden_names))
+    }
+}
+
+fn parse_answer(
     raw_output: &str,
     structured_mode_used: &str,
     index: &CitationIndex,
@@ -1226,7 +1280,7 @@ mod tests {
         let index = staged(8192, vec![incidents]).citation_index;
         let ctx = wackops_domain::ContextId::new("c");
         let answer = "[Pod/db-0] and [Pod/api] are down.";
-        let result = parse_and_verify_analysis(answer, "prompt_only", &index, None, &ctx);
+        let result = parse_and_verify_analysis(answer, "prompt_only", &index, None, &ctx, &[]);
         let found: Vec<_> = result
             .citations
             .iter()
@@ -1387,6 +1441,15 @@ mod tests {
         max_context_tokens: u32,
         attachments: Vec<ContextAttachmentInput>,
     ) -> StagedPromptBundle {
+        staged_hiding(max_context_tokens, false, &[], attachments)
+    }
+
+    fn staged_hiding(
+        max_context_tokens: u32,
+        hide: bool,
+        known_names: &[HiddenName],
+        attachments: Vec<ContextAttachmentInput>,
+    ) -> StagedPromptBundle {
         let profile = serde_json::from_value(serde_json::json!({
             "id": "p", "name": "Local", "preset": "ollama", "baseUrl": "http://127.0.0.1:11434/v1",
             "endpointClass": "loopback", "model": "m", "authMode": { "mode": "none" },
@@ -1406,18 +1469,109 @@ mod tests {
                 max_context_tokens,
                 ..AiSettings::default()
             },
-            false,
+            hide,
             "Explain",
+            known_names,
             attachments,
             &HashSet::new(),
             None,
         )
     }
 
+    #[test]
+    fn hidden_names_never_leave_and_are_real_before_an_answer_is_read() {
+        let node = "ip-10-0-0-7.ec2.internal";
+        let mut summary = log_attachment(0, 0);
+        summary.kind = "summary".into();
+        summary.label = format!("Node {node} summary");
+        summary.raw_text = format!("Resource: Node/{node} at 10.0.0.9\nIts log says [HOST_1].");
+        summary.resource_refs = vec![("Node".into(), node.into(), None)];
+        let mut yaml = log_attachment(0, 0);
+        yaml.kind = "yaml".into();
+        yaml.raw_json = Some(serde_json::json!({ "note": "[IP_1]", "spec": { "host": node } }));
+        let known = HiddenName {
+            placeholder: "[IP_1]".into(),
+            value: "10.0.0.8".into(),
+        };
+        let bundle = staged_hiding(8192, true, &[known], vec![summary, yaml]);
+        let sent = &bundle.user_message;
+        assert!(!sent.contains(node) && !sent.contains("10.0.0."), "{sent}");
+        assert!(sent.contains("label=\"Node [HOST_1] summary\""));
+        // What looks like a placeholder in the evidence gets no real value
+        assert!(sent.contains("Node/[HOST_1] at [IP_2]\nIts log says (HOST_1)."));
+        assert!(sent.contains("\"note\": \"(IP_1)\""));
+        assert!(
+            bundle
+                .system_prompt
+                .contains("Use placeholders such as [IP_1]")
+        );
+
+        let pod = ResourceRef {
+            context_id: wackops_domain::ContextId::new("c"),
+            api_version: "v1".into(),
+            kind: "Pod".into(),
+            plural: "pods".into(),
+            namespace: Some("shop".into()),
+            name: "api-0".into(),
+            uid: String::new(),
+            resource_version: None,
+        };
+        let read = |answer: &str| {
+            let names = &bundle.manifest.hidden_names;
+            let index = &bundle.citation_index;
+            parse_and_verify_analysis(
+                answer,
+                "prompt_only",
+                index,
+                Some(&pod),
+                &pod.context_id,
+                names,
+            )
+        };
+        for (kind, name, field, real) in [
+            (
+                "Node",
+                "[HOST_1]",
+                "podCIDR: [IP_2]/32",
+                "podCIDR: 10.0.0.9/32",
+            ),
+            (
+                "Node",
+                "[HOST_1]",
+                "db: [HOST_1]:5432",
+                "db: ip-10-0-0-7.ec2.internal:5432",
+            ),
+            ("Node", "[HOST_1]", "host: [IP_9]", "host: [IP_9]"),
+        ] {
+            let yaml = format!(
+                "apiVersion: v1\nkind: {kind}\nmetadata:\n  name: {name}\nspec:\n  {field}"
+            );
+            let markdown = format!(
+                "[Node/[HOST_1]] is down, see [YAML spec.host: [HOST_1]].\n```yaml\n{yaml}\n```\n### Ask next\n- Is [IP_1] up?"
+            );
+            let json = serde_json::json!({ "markdown": markdown, "drafts": [
+                { "kind": "applyYamlPatch", "title": "t", "rationale": "r", "yamlContent": yaml }
+            ] });
+            for answer in [markdown.clone(), json.to_string()] {
+                let result = read(&answer);
+                let draft = serde_json::to_value(&result.drafts[0]).unwrap();
+                assert_eq!(draft["target"]["name"], node, "{draft}");
+                assert!(draft["yamlContent"].as_str().unwrap().contains(real));
+                let cited = |kind: &str| result.citations.iter().find(|c| c.kind == kind).unwrap();
+                assert!(cited("yaml").verified && cited("resource").verified);
+                assert_eq!(cited("resource").resource_name.as_deref(), Some(node));
+                // These go back to the AI
+                assert!(result.raw_markdown.starts_with("[Node/[HOST_1]] is down,"));
+                assert_eq!(result.follow_ups, ["Is [IP_1] up?"]);
+            }
+        }
+    }
+
     fn turn(question: &str, answer: &str) -> AiConversationTurn {
         AiConversationTurn {
             question: question.into(),
             answer: answer.into(),
+            hidden_names: Vec::new(),
         }
     }
 
@@ -1432,15 +1586,13 @@ mod tests {
         ];
         let text = conversation_text(&turns);
         assert!(text.starts_with("Question 2: Why?\nAnswer 2:\nIt calls "));
-        assert!(text.contains("[HOST_1 of answer 2] at [IP_2 of answer 2]"));
+        assert!(text.contains("[HOST_1] at [IP_2] [a log line of answer 2]"));
         assert!(!text.contains("L41") && text.contains("[YAML spec.replicas]"));
         assert!(text.contains("Question 1: First?"));
         // So does a question, which refers to the answer before it
         let text =
             conversation_text(&[turn("One?", "[IP_1]"), turn("Is [IP_1] up [Log L41]?", "")]);
-        assert!(text.contains("Is [IP_1 of answer 1] up [a log line of answer 1]?"));
-        // A draft must not write such a name into the cluster
-        assert!(wackops_diagnostics::has_placeholder("[IP_2 of answer 2]"));
+        assert!(text.contains("Is [IP_1] up [a log line of answer 1]?"));
     }
 
     fn conversation(turns: &[AiConversationTurn]) -> ContextAttachmentInput {
@@ -1485,7 +1637,7 @@ mod tests {
     fn takes_the_suggested_questions_out_of_the_answer() {
         let parse = |text: &str, mode: &str| {
             let ctx = wackops_domain::ContextId::new("c");
-            parse_and_verify_analysis(text, mode, &CitationIndex::default(), None, &ctx)
+            parse_and_verify_analysis(text, mode, &CitationIndex::default(), None, &ctx, &[])
         };
         let long = format!("{}?", "x".repeat(200));
         let answer = format!(
@@ -1602,7 +1754,7 @@ mod tests {
         let resp = r#"{"summary":"OOM crash","markdown":"Container died at [Log L188], [Log L188-L189], [L188-189], [L188..L189], [L188], [L189-L188], [L188-L999], [L188-L99999999999999999999999999], `[L777]`, and [Log L999] with [Event: OOMKilled] and [Event: FakeEvent] on [Pod/api-0] ([YAML spec.containers[0].memory]).\n```text\n[L999] quoted inside code fence\n```\nAfter fence still sees [L189].","drafts":[{"kind":"delete","title":"Delete pod","rationale":"bad"}]}"#;
         idx.log_seqs.insert(189);
         let ctx = wackops_domain::ContextId::new("ctx-test");
-        let result = parse_and_verify_analysis(resp, "json_schema", &idx, None, &ctx);
+        let result = parse_and_verify_analysis(resp, "json_schema", &idx, None, &ctx, &[]);
         assert!(result.drafts.is_empty());
 
         assert!(result.citations.iter().find(|c| c.tag == "[Log L188]").unwrap().verified);
@@ -1634,6 +1786,7 @@ mod tests {
             &no_logs_idx,
             None,
             &ctx,
+            &[],
         );
         assert!(net_res.citations.is_empty());
         let oom = result
@@ -1655,7 +1808,7 @@ mod tests {
         let idx = CitationIndex::default();
         let ctx = wackops_domain::ContextId::new("prod-ctx");
         let md = "```yaml\napiVersion: rbac.authorization.k8s.io/v1\nkind: RoleBinding\nmetadata:\n  name: read-pods-binding\n  namespace: app\nroleRef:\n  apiGroup: rbac.authorization.k8s.io\n  kind: Role\n  name: pod-reader\n```\n\n```yaml\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: payments-api\n  namespace: app\nspec:\n  template:\n    metadata:\n      labels:\n        app: payments\n    spec:\n      volumes:\n        - name: cfg\n          configMap:\n            name: wrong-inner-name\n```";
-        let res = parse_and_verify_analysis(md, "prompt_only", &idx, None, &ctx);
+        let res = parse_and_verify_analysis(md, "prompt_only", &idx, None, &ctx, &[]);
         assert_eq!(res.drafts.len(), 2);
         match &res.drafts[0] {
             AiDraftRemediation::CreateYaml { target, .. } => {

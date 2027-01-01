@@ -426,6 +426,7 @@ export function IncidentLensView({
           <AiAnalysisCard
             title={`Check-up (${scopeLabel(scope)})`}
             question={aiSession.state.turns.length > 0 ? aiSession.state.question : null}
+            names={aiSession.names}
             modelLabel={aiSession.state.manifest?.model}
             endpointHost={aiSession.state.manifest?.endpointHost}
             streaming={aiSession.state.streaming}

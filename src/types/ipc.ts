@@ -1033,6 +1033,8 @@ export type AiAttachmentSpec =
 export interface AiConversationTurn {
   question: string;
   answer: string;
+  /** What the placeholders in the answer stand for, and those of all answers before it. */
+  hiddenNames: HiddenName[];
 }
 
 export interface PrepareAiPromptRequest {
@@ -1059,6 +1061,12 @@ export interface PreparedAttachmentPreview {
   redactionStats: RedactionStats;
 }
 
+/** A name or address that the AI only sees as a placeholder. */
+export interface HiddenName {
+  placeholder: string;
+  value: string;
+}
+
 export interface PreparedPromptManifest {
   manifestId: string;
   contextId: ContextId;
@@ -1074,6 +1082,7 @@ export interface PreparedPromptManifest {
   egressPolicy: AiContextEgressPolicy;
   isProductionContext: boolean;
   scrubNetworkAndPii: boolean;
+  hiddenNames: HiddenName[];
   userPromptRedacted: string;
   attachments: PreparedAttachmentPreview[];
   totalBytes: number;

@@ -13,6 +13,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { AiMarkdown } from './AiMarkdown';
+import { withRealNames } from './hiddenNames';
 import { withoutSuggestedQuestions } from './useAiSession';
 import { gitOpsOwnerName } from '@/types/ipc';
 import type {
@@ -23,6 +24,7 @@ import type {
   AiTokenUsage,
   ErrorDetail,
   GitOpsOwner,
+  HiddenName,
   MutationRequest,
   RequestState,
 } from '@/types/ipc';
@@ -30,6 +32,8 @@ import type {
 interface AiAnalysisCardProps {
   title: string;
   question?: string | null;
+  /** The names and addresses that were hidden from the AI. */
+  names: HiddenName[];
   modelLabel?: string | null;
   endpointHost?: string | null;
   streaming: boolean;
@@ -89,6 +93,7 @@ export function AiAnalysisCard({
   streaming,
   streamText,
   result,
+  names,
   errorState,
   errorDetail,
   usage,
@@ -149,7 +154,8 @@ export function AiAnalysisCard({
     };
   }, [streaming, title, result, errorDetail, incomplete]);
 
-  const answer = result?.rawMarkdown || withoutSuggestedQuestions(streamText);
+  const answerOfAi = result?.rawMarkdown || withoutSuggestedQuestions(streamText);
+  const answer = withRealNames(answerOfAi, names);
   const displayedMarkdown = answer.trim() ? answer : '';
   const attribution = [endpointHost, modelLabel].filter(Boolean).join('/') || 'AI Assistant';
 
@@ -396,7 +402,7 @@ export function AiAnalysisCard({
         </div>
       </div>
 
-      {question && <p className="ai-question">{question}</p>}
+      {question && <p className="ai-question">{withRealNames(question, names)}</p>}
 
       {errorDetail && (
         <div className="state-banner danger" role="alert">
@@ -474,6 +480,12 @@ export function AiAnalysisCard({
         </div>
       )}
 
+      {answer !== answerOfAi && (
+        <p className="ai-names-note">
+          Names and addresses are filled in on this computer. The AI only saw placeholders such as [IP_1].
+        </p>
+      )}
+
       {result && result.citations.length > 0 && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
           <span style={{ fontSize: '0.73rem', fontWeight: 600, color: 'var(--wackops-ink-muted)' }}>
@@ -525,7 +537,7 @@ export function AiAnalysisCard({
           <span aria-hidden="true">Ask next</span>
           {result.followUps.map((next) => (
             <button key={next} type="button" className="btn" onClick={() => onAsk(next)}>
-              {next}
+              {withRealNames(next, names)}
             </button>
           ))}
         </div>

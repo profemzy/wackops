@@ -300,6 +300,7 @@ export function RbacView({
                 <AiAnalysisCard
                   title="RBAC Least-Privilege Diagnosis"
                   question={aiSession.state.turns.length > 0 ? aiSession.state.question : null}
+                  names={aiSession.names}
                   modelLabel={aiSession.state.manifest?.model}
                   endpointHost={aiSession.state.manifest?.endpointHost}
                   streaming={aiSession.state.streaming}
