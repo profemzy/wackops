@@ -7,6 +7,7 @@ import { App } from '@/App';
 import { AiAnalysisCard } from '@/components/ai/AiAnalysisCard';
 import { AiMarkdown } from '@/components/ai/AiMarkdown';
 import { AiSettingsSection } from '@/components/ai/AiSettingsSection';
+import { AiContextManifest } from '@/components/ai/AiContextManifest';
 import { useAiSession } from '@/components/ai/useAiSession';
 import { ResourceInspector } from '@/components/inspector/ResourceInspector';
 import { MutationPreviewDialog } from '@/components/MutationPreviewDialog';
@@ -994,6 +995,46 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
       await result.current.regenerate();
     });
     expect(sendSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('says before sending which names and addresses the AI server will see', () => {
+    const manifest = {
+      egressPolicy: 'ask',
+      endpointClass: 'loopback',
+      endpointHost: '127.0.0.1',
+      attachments: [],
+      warnings: [],
+      estimatedTokens: 1,
+      maxContextTokens: 8192,
+      redactionStats: {},
+      scrubNetworkAndPii: false,
+    } as unknown as PreparedPromptManifest;
+    const noop = () => {};
+    const view = (m: PreparedPromptManifest) => (
+      <AiContextManifest manifest={m} sending={false} onToggleAttachment={noop} onToggleScrubPii={noop} onSend={noop} />
+    );
+    const { rerender, unmount } = render(view(manifest));
+    expect(screen.getByText(/names and addresses are sent as they are/)).toBeInTheDocument();
+    const masking = screen.getByRole('checkbox', { name: /Pseudonymize/ });
+    expect(masking).toHaveAccessibleDescription(/sent as they are/);
+
+    rerender(view({ ...manifest, scrubNetworkAndPii: true }));
+    expect(screen.queryByText(/sent as they are/)).not.toBeInTheDocument();
+    expect(screen.getByText(/Names of resources.* after a space stay visible/)).toBeInTheDocument();
+    unmount();
+
+    render(
+      <AiSettingsSection
+        contexts={[]}
+        settings={defaultAiSettings(true)}
+        profiles={[sampleProfile()]}
+        contextPolicies={[]}
+        onRefreshAiState={async () => {}}
+      />,
+    );
+    expect(screen.getByRole('checkbox', { name: /Pseudonymize/ })).toHaveAccessibleDescription(
+      /Names of resources.* not masked.* set to Allow, requests are sent right away/,
+    );
   });
 
   it('drops stale (contextId, generation) SSE chunks and cancels active streams on context switch', async () => {

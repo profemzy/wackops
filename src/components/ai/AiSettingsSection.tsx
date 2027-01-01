@@ -14,6 +14,7 @@ import {
   WifiOff,
 } from 'lucide-react';
 import { getApi } from '@/api/client';
+import { PSEUDONYMIZED, STILL_VISIBLE } from './AiContextManifest';
 import type {
   AiAuthMode,
   AiConnectionTestResult,
@@ -983,7 +984,7 @@ export function AiSettingsSection({
                   }
                 >
                   <option value="ask">Ask (review Context Manifest first)</option>
-                  <option value="allow">Allow (still shows redacted Context Manifest)</option>
+                  <option value="allow">Allow (sends right away, without a review)</option>
                   <option value="block">Block (no AI egress)</option>
                 </select>
               </label>
@@ -1066,13 +1067,18 @@ export function AiSettingsSection({
                 <input
                   type="checkbox"
                   checked={settings.scrubNetworkAndPii}
+                  aria-describedby="ai-masking-note"
                   onChange={(e) =>
                     void handleSaveSettingsPatch({ scrubNetworkAndPii: e.target.checked })
                   }
                 />
-                Pseudonymize internal IPs, hostnames, emails &amp; user paths by default
+                Pseudonymize {PSEUDONYMIZED} in new requests
               </label>
             </div>
+            <p id="ai-masking-note" style={{ margin: 0, fontSize: '0.77rem', color: 'var(--isakoso-ink-muted)' }}>
+              {STILL_VISIBLE} are not masked. If a context is set to Ask, you can turn masking on or off for each
+              request before you send it. If it is set to Allow, requests are sent right away with this setting.
+            </p>
             <div className="toolbar-row">
               <label>
                 Max context tokens

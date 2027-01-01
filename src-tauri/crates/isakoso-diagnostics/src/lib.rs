@@ -139,11 +139,12 @@ static KEY_VALUE_SECRET_RE: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
+// These also run on serialized JSON, so they must stop at quotes and escapes.
 static WINDOWS_USER_PATH_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)([A-Z]:[\\/]+Users[\\/]+)([^\\/\r\n\s]+)").unwrap());
+    LazyLock::new(|| Regex::new(r#"(?i)([A-Z]:[\\/]+Users[\\/]+)([^\\/\s"]+)"#).unwrap());
 
 static UNIX_USER_PATH_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(/home/)([^/\r\n\s]+)").unwrap());
+    LazyLock::new(|| Regex::new(r#"(/(?:home|Users)/)([^\\/\s"]+)"#).unwrap());
 
 static PRIVATE_IPV4_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -1225,6 +1226,29 @@ mod tests {
         assert!(out.sanitized.contains(r"C:\Users\[USER]"));
         // Deterministic repeat of same IP
         assert_eq!(out.sanitized.matches("[IP_1]").count(), 2);
+
+        for (path, masked) in [
+            ("/home/alice/.kube", "/home/[USER]/.kube"),
+            ("/Users/alice/go/src", "/Users/[USER]/go/src"),
+            (
+                r#"{"log":"open \"/Users/alice\"","path":"C:\\Users\\alice","n":1}"#,
+                r#"{"log":"open \"/Users/[USER]\"","path":"C:\\Users\\[USER]","n":1}"#,
+            ),
+            // Where a name with spaces ends is unknown, and the app says so (STILL_VISIBLE)
+            (r"C:\Users\John Smith", r"C:\Users\[USER] Smith"),
+        ] {
+            let out = redact_text_with_stats(path, &opts, &mut pseudo);
+            assert_eq!(out.sanitized, masked);
+        }
+
+        // The app tells operators that these stay visible (STILL_VISIBLE in AiContextManifest.tsx)
+        let visible =
+            "pod api-0 in payments on worker-1, db.payments, api.example.com, 8.8.8.8, fd00::12";
+        let out = redact_text_with_stats(visible, &opts, &mut pseudo);
+        assert_eq!(out.sanitized, visible);
+        let label = serde_json::json!({ "team.acme.internal/owner": "db.acme.internal" });
+        let out = redact_json_value_with_stats(&label, &opts, &mut pseudo).sanitized;
+        assert_eq!(out["team.acme.internal/owner"], "[HOST_2]");
     }
 
     #[test]
