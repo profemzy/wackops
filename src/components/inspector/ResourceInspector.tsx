@@ -340,7 +340,7 @@ export function ResourceInspector({
   const tabs: Array<{ id: InspectorTab; label: string }> = [
     { id: 'overview', label: 'Overview' },
     { id: 'yaml', label: 'YAML' },
-    { id: 'events', label: detail ? `Events (${detail.events.length})` : 'Events' },
+    { id: 'events', label: detail && !detail.eventsError ? `Events (${detail.events.length})` : 'Events' },
     ...(isPod
       ? [
           { id: 'logs' as const, label: 'Logs' },
@@ -350,6 +350,23 @@ export function ResourceInspector({
     { id: 'actions', label: 'Actions' },
     ...(aiReady ? [{ id: 'ai' as const, label: 'AI' }] : []),
   ];
+
+  const eventsUnreadable = detail?.eventsError && (
+    <div className="state-banner warning" role="status">
+      <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
+        <div>Events could not be read, so there may be some you cannot see.</div>
+        <div style={{ marginTop: 4, fontSize: '0.76rem' }}>{detail.eventsError.message}</div>
+      </div>
+      <button
+        type="button"
+        className="btn"
+        style={{ flexShrink: 0 }}
+        onClick={() => void loadDetail()}
+      >
+        Retry
+      </button>
+    </div>
+  );
 
   const triggerResourceAi = (
     taskKind: AiTaskKind,
@@ -1145,7 +1162,8 @@ export function ResourceInspector({
                   </button>
                 </div>
               )}
-              {detail.events.length === 0 ? (
+              {eventsUnreadable}
+              {eventsUnreadable ? null : detail.events.length === 0 ? (
                 <div className="empty-state" style={{ padding: 16 }}>
                   <p>No Kubernetes events recorded for this resource.</p>
                 </div>
@@ -1570,6 +1588,7 @@ export function ResourceInspector({
                   )}
                   {splitEvidenceTab === 'events' && (
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                      {eventsUnreadable}
                       {detail.events.map((ev) => (
                         <div key={ev.uid} className="card" style={{ padding: 8, fontSize: '0.78rem' }}>
                           <HealthBadge

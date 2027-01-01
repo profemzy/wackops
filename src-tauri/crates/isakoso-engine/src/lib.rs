@@ -2976,6 +2976,7 @@ impl IsakosoEngine {
                 + cronjobs_total.unwrap_or(0)
         });
 
+        let events_state = events_res.state;
         let all_events = events_res.data.unwrap_or_default();
         let all_warning_events: Vec<EventSummary> = all_events
             .into_iter()
@@ -3118,6 +3119,7 @@ impl IsakosoEngine {
             statefulsets_total,
             daemonsets_total,
             cronjobs_total,
+            events_state,
             warning_events,
             recent_activity,
             top_incidents,
@@ -4631,6 +4633,107 @@ mod tests {
             })
             .await
             .unwrap()
+    }
+
+    /// An API server with one running Pod that refuses to list events.
+    async fn serve_pod_without_event_access(listener: TcpListener) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                while !raw.ends_with(b"\r\n\r\n") {
+                    if socket.read_buf(&mut raw).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                }
+                let request = String::from_utf8_lossy(&raw).to_string();
+                let path = request.split(' ').nth(1).unwrap_or("");
+                let (status, body) = if path.contains("/events") {
+                    let denied = serde_json::json!({
+                        "apiVersion": "v1", "kind": "Status", "metadata": {}, "status": "Failure",
+                        "reason": "Forbidden", "message": "events is forbidden", "code": 403
+                    });
+                    ("403 Forbidden", denied)
+                } else if path.contains("/pods/api-0") {
+                    let pod = serde_json::json!({
+                        "apiVersion": "v1", "kind": "Pod", "status": { "phase": "Running" },
+                        "metadata": { "name": "api-0", "namespace": "default", "uid": "u-pod" }
+                    });
+                    ("200 OK", pod)
+                } else {
+                    let empty = serde_json::json!({
+                        "apiVersion": "v1", "kind": "List", "metadata": {}, "items": []
+                    });
+                    ("200 OK", empty)
+                };
+                let body = body.to_string();
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    }
+
+    #[tokio::test]
+    async fn events_that_could_not_be_read_are_never_reported_as_none() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(serve_pod_without_event_access(listener));
+        let engine = IsakosoEngine::new_for_test();
+        let ctx = ContextId::new("prod");
+        engine.apply_kubeconfigs(prod_kubeconfig(&url)).await;
+        let (generation, _, _) = engine.select_context(ctx.clone()).await;
+        let pod = ResourceRef {
+            context_id: ctx.clone(),
+            api_version: "v1".into(),
+            kind: "Pod".into(),
+            plural: "pods".into(),
+            namespace: Some("default".into()),
+            name: "api-0".into(),
+            uid: "u-pod".into(),
+            resource_version: None,
+        };
+
+        engine
+            .save_ai_profile(ai_profile("http://127.0.0.1:11434/v1"))
+            .await
+            .unwrap();
+        let mut settings = engine.get_ai_settings();
+        settings.enabled = true;
+        engine.save_ai_settings(settings).unwrap();
+        let prompt = engine
+            .prepare_ai_prompt(isakoso_domain::PrepareAiPromptRequest {
+                context_id: ctx.clone(),
+                generation,
+                task_kind: isakoso_domain::AiTaskKind::DiagnoseIncident,
+                profile_id: None,
+                user_prompt: "Is it healthy?".into(),
+                attachments: vec![isakoso_domain::AiAttachmentSpec::ResourceEvents {
+                    target: pod.clone(),
+                    max_events: None,
+                }],
+                disabled_attachment_ids: Vec::new(),
+                scrub_network_and_pii: None,
+            })
+            .await
+            .unwrap();
+        let sent = &prompt.attachments[0];
+        assert!(!sent.redacted_preview.contains("No recent"), "{sent:?}");
+        assert!(
+            sent.redacted_preview.contains("could not be read"),
+            "{sent:?}"
+        );
+        assert!(sent.label.contains("not read"), "{sent:?}");
+
+        let detail = engine.get_detail(&pod, generation).await.data.unwrap();
+        assert_eq!(detail.events_error.unwrap().http_status, Some(403));
+        let home = engine
+            .build_home_overview(&ctx, generation, &NamespaceScope::AllNamespaces)
+            .await;
+        assert_eq!(home.pods_state, RequestState::Live);
+        assert_eq!(home.events_state, RequestState::Unauthorized);
     }
 
     #[tokio::test]

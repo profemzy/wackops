@@ -756,6 +756,7 @@ impl DemoCluster {
             yaml,
             conditions,
             events,
+            events_error: None,
             secret_keys,
             config_data,
             metrics_note,

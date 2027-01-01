@@ -621,17 +621,21 @@ impl IsakosoEngine {
                                 ev.message
                             ));
                         }
-                        if lines.is_empty() {
+                        if let Some(error) = &detail.events_error {
+                            lines.push(format!(
+                                "Events for this resource could not be read ({}), so it is unknown whether there are any.",
+                                error.code
+                            ));
+                        } else if lines.is_empty() {
                             lines.push("No recent Kubernetes Events recorded for this resource.".into());
                         }
+                        let count = match detail.events_error {
+                            Some(_) => "not read".to_string(),
+                            None => reasons.len().to_string(),
+                        };
                         att_inputs.push(ContextAttachmentInput {
                             id: format!("events-{idx}"),
-                            label: format!(
-                                "{} {} events ({})",
-                                target.kind,
-                                target.name,
-                                reasons.len()
-                            ),
+                            label: format!("{} {} events ({count})", target.kind, target.name),
                             kind: "events".into(),
                             priority: 1,
                             raw_text: lines.join("\n"),

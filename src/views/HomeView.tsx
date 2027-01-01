@@ -268,6 +268,10 @@ export function HomeView({
   const nodesNotReady = Math.max(0, nodesTotal - nodesReady);
 
   const overviewAvailable = Boolean(scopedOverview && !isOffline && allowsNumericCount(scopedOverview.connectionState));
+  const eventsReadable = overviewAvailable && canRead(scopedOverview?.eventsState);
+  // Without events, finding no incident does not mean that there is none.
+  const foundIncidents = overviewAvailable ? scopedOverview?.incidentCount ?? null : null;
+  const incidentCount = eventsReadable || foundIncidents ? foundIncidents : null;
   const topIncidents = overviewAvailable ? scopedOverview?.topIncidents ?? [] : [];
   const topHygieneRules = overviewAvailable ? scopedOverview?.topHygieneRules ?? [] : [];
 
@@ -314,7 +318,7 @@ export function HomeView({
           </div>
           <div className="health-ring-layout">
             <HealthRing
-              incidentCount={scopedOverview?.incidentCount ?? null}
+              incidentCount={incidentCount}
               effectiveState={effectiveState}
               available={overviewAvailable}
             />
@@ -323,17 +327,13 @@ export function HomeView({
                 <span className="health-ring-label">
                   <span
                     className={`stat-dot ${
-                      (scopedOverview?.incidentCount ?? 0) > 0 ? 'danger' : 'healthy'
+                      incidentCount === null ? 'info' : incidentCount > 0 ? 'danger' : 'healthy'
                     }`}
                     aria-hidden="true"
                   />
                   Active Incidents
                 </span>
-                <strong>
-                  {overviewAvailable && scopedOverview?.incidentCount !== null
-                    ? scopedOverview?.incidentCount
-                    : '--'}
-                </strong>
+                <strong>{incidentCount ?? '--'}</strong>
               </div>
               <div
                 style={{
@@ -352,7 +352,7 @@ export function HomeView({
               </div>
               <div className="health-ring-row">
                 <span className="health-ring-label">Warning Events</span>
-                <strong>{overviewAvailable && podsReadable ? scopedOverview?.warningEvents.length ?? 0 : '--'}</strong>
+                <strong>{eventsReadable ? scopedOverview?.warningEvents.length ?? 0 : '--'}</strong>
               </div>
             </div>
           </div>
@@ -528,22 +528,28 @@ export function HomeView({
             </p>
           ) : topIncidents.length === 0 ? (
             <>
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 8,
-                  padding: '10px 12px',
-                  borderRadius: 8,
-                  background: 'var(--isakoso-healthy-bg)',
-                  color: 'var(--isakoso-healthy-text)',
-                  fontSize: '0.83rem',
-                  fontWeight: 500,
-                }}
-              >
-                <CheckCircle2 size={15} aria-hidden="true" style={{ flexShrink: 0 }} />
-                <span>No active runtime incidents detected in {scopeLabel(scope)}.</span>
-              </div>
+              {eventsReadable ? (
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 8,
+                    padding: '10px 12px',
+                    borderRadius: 8,
+                    background: 'var(--isakoso-healthy-bg)',
+                    color: 'var(--isakoso-healthy-text)',
+                    fontSize: '0.83rem',
+                    fontWeight: 500,
+                  }}
+                >
+                  <CheckCircle2 size={15} aria-hidden="true" style={{ flexShrink: 0 }} />
+                  <span>No active runtime incidents detected in {scopeLabel(scope)}.</span>
+                </div>
+              ) : (
+                <p style={{ margin: 0, color: 'var(--isakoso-ink-muted)', fontSize: '0.83rem' }}>
+                  No incidents found, but events could not be read, so some may be missing.
+                </p>
+              )}
 
               {topHygieneRules.length > 0 && (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
@@ -632,7 +638,7 @@ export function HomeView({
               </button>
             </div>
             {!scopedOverview || isOffline || scopedOverview.warningEvents.length === 0 ? (
-              scopedOverview && !isOffline && allowsNumericCount(scopedOverview.podsState) ? (
+              eventsReadable ? (
                 <div
                   style={{
                     display: 'flex',
@@ -651,7 +657,9 @@ export function HomeView({
                 </div>
               ) : (
                 <p style={{ margin: 0, color: 'var(--isakoso-ink-muted)', fontSize: '0.83rem' }}>
-                  Event data unavailable until cluster contact succeeds.
+                  {overviewAvailable
+                    ? 'Events could not be read, so there may be Warning events you cannot see.'
+                    : 'Event data unavailable until cluster contact succeeds.'}
                 </p>
               )
             ) : (
