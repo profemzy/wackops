@@ -49,6 +49,7 @@ import type {
   ResourceRef,
 } from '@/types/ipc';
 import { detectGitOpsOwner, formatAge, formatUtcTimestamp } from '@/types/ipc';
+import { shortcut } from '@/platform';
 
 export type InspectorTab = 'overview' | 'yaml' | 'events' | 'logs' | 'debug' | 'actions' | 'ai';
 export type InspectorDock = 'right' | 'bottom';
@@ -680,8 +681,8 @@ export function ResourceInspector({
               <button
                 type="button"
                 className="btn btn-quiet"
-                aria-label={dock === 'right' ? 'Dock inspector to bottom (Ctrl+J)' : 'Dock inspector to right (Ctrl+J)'}
-                title={dock === 'right' ? 'Dock bottom for wide logs (Ctrl+J)' : 'Dock right split (Ctrl+J)'}
+                aria-label={dock === 'right' ? `Dock inspector to bottom (${shortcut('Ctrl+J')})` : `Dock inspector to right (${shortcut('Ctrl+J')})`}
+                title={dock === 'right' ? `Dock bottom for wide logs (${shortcut('Ctrl+J')})` : `Dock right split (${shortcut('Ctrl+J')})`}
                 onClick={onToggleDock}
               >
                 {dock === 'right' ? <PanelBottom size={14} aria-hidden="true" /> : <PanelRight size={14} aria-hidden="true" />}
@@ -689,8 +690,8 @@ export function ResourceInspector({
               <button
                 type="button"
                 className="btn btn-quiet"
-                aria-label={maximized ? 'Restore inspector split (Ctrl+Shift+M)' : 'Maximize inspector to focus mode (Ctrl+Shift+M)'}
-                title={maximized ? 'Restore split view (Ctrl+Shift+M)' : 'Full-workspace Focus Mode (Ctrl+Shift+M)'}
+                aria-label={maximized ? `Restore inspector split (${shortcut('Ctrl+Shift+M')})` : `Maximize inspector to focus mode (${shortcut('Ctrl+Shift+M')})`}
+                title={maximized ? `Restore split view (${shortcut('Ctrl+Shift+M')})` : `Full-workspace Focus Mode (${shortcut('Ctrl+Shift+M')})`}
                 onClick={onToggleMaximize}
               >
                 {maximized ? <Minimize2 size={14} aria-hidden="true" /> : <Maximize2 size={14} aria-hidden="true" />}
@@ -1461,7 +1462,7 @@ export function ResourceInspector({
                     rows={2}
                     style={{ flex: 1, resize: 'vertical', fontSize: '0.8rem' }}
                     aria-label="Ask AI about this resource"
-                    placeholder={`Ask about ${effectiveKind}/${target.name} (Ctrl+Enter to prepare context)...`}
+                    placeholder={`Ask about ${effectiveKind}/${target.name} (${shortcut('Ctrl+Enter')} to prepare context)...`}
                     value={aiPromptInput}
                     onChange={(e) => setAiPromptInput(e.target.value)}
                     onKeyDown={(e) => {

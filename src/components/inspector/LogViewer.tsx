@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { getApi } from '@/api/client';
 import type { ContainerSummary, ContextId, Generation, LogLine } from '@/types/ipc';
+import { shortcut } from '@/platform';
 
 const MAX_LOG_RING_LINES = 20_000;
 const ISO_TS_RE = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?)\s+(.*)$/;
@@ -496,7 +497,7 @@ export function LogViewer({
           className="input"
           style={{ flex: '1 1 130px', minWidth: 110 }}
           aria-label="Filter log lines"
-          placeholder="Search logs (Ctrl+F)..."
+          placeholder={`Search logs (${shortcut('Ctrl+F')})...`}
           value={search}
           onChange={(e) => setSearch(e.target.value)}
         />

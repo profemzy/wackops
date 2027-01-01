@@ -77,6 +77,7 @@ import type {
 } from '@/types/ipc';
 import { allowsNumericCount, scopeLabel } from '@/types/ipc';
 import { readLayoutSetting } from './layoutStorage';
+import { shortcut } from '@/platform';
 
 const NAV_GROUPS: Array<{
   title: string;
@@ -1096,6 +1097,7 @@ export function App() {
         railCollapsed={railCollapsed}
         railForcedCompact={isNarrowViewport}
         onToggleRail={handleToggleRail}
+        zoomPercent={preferences.zoomPercent ?? 100}
       />
       <div className={`app-shell${railCollapsed ? ' rail-collapsed' : ''}`}>
         <div role="status" aria-live="polite" className="visually-hidden">
@@ -1330,8 +1332,8 @@ export function App() {
                 <button
                   type="button"
                   className="rail-zoom-btn"
-                  aria-label="Zoom out (Ctrl+-)"
-                  title="Zoom out (Ctrl+-)"
+                  aria-label={`Zoom out (${shortcut('Ctrl+-')})`}
+                  title={`Zoom out (${shortcut('Ctrl+-')})`}
                   disabled={(preferences.zoomPercent ?? 100) <= 80}
                   onClick={() => void applyZoom((preferences.zoomPercent ?? 100) - 10, true)}
                 >
@@ -1341,7 +1343,7 @@ export function App() {
                   type="button"
                   className={`rail-zoom-btn tabular${(preferences.zoomPercent ?? 100) !== 100 ? ' zoomed' : ''}`}
                   aria-label={`Current zoom ${preferences.zoomPercent ?? 100}%, click to reset to 100%`}
-                  title="Click to reset zoom to 100% (Ctrl+0)"
+                  title={`Click to reset zoom to 100% (${shortcut('Ctrl+0')})`}
                   onClick={() => void applyZoom(100, true)}
                 >
                   {preferences.zoomPercent ?? 100}%
@@ -1349,8 +1351,8 @@ export function App() {
                 <button
                   type="button"
                   className="rail-zoom-btn"
-                  aria-label="Zoom in (Ctrl++)"
-                  title="Zoom in (Ctrl++)"
+                  aria-label={`Zoom in (${shortcut('Ctrl++')})`}
+                  title={`Zoom in (${shortcut('Ctrl++')})`}
                   disabled={(preferences.zoomPercent ?? 100) >= 200}
                   onClick={() => void applyZoom((preferences.zoomPercent ?? 100) + 10, true)}
                 >
@@ -1464,7 +1466,7 @@ export function App() {
               <Search size={14} aria-hidden="true" style={{ flexShrink: 0 }} />
               Jump to resource...
             </span>
-            <span className="kbd">Ctrl+K</span>
+            <span className="kbd">{shortcut('Ctrl+K')}</span>
           </button>
 
           <div className="bar-spacer" />

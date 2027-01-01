@@ -127,6 +127,11 @@ textarea {
   -webkit-user-select: none;
 }
 
+/* Room for the window buttons of macOS, see trafficLightPosition in tauri.macos.conf.json */
+.titlebar.native-controls {
+  padding-left: 78px;
+}
+
 .titlebar.write-armed {
   border-bottom: 2px solid var(--wackops-writemode-border);
 }
@@ -915,7 +920,8 @@ textarea {
   border-radius: 4px;
   border: 1px solid var(--wackops-border-control);
   background: var(--wackops-bg-sunken);
-  font-family: var(--wackops-font-mono);
+  /* Only Apple systems have the first one. In the code font, the signs for Cmd and Shift are too small. */
+  font-family: -apple-system, var(--wackops-font-mono);
   font-size: 0.72rem;
   color: var(--wackops-ink-muted);
 }
