@@ -768,6 +768,7 @@ export interface AiConnectionTestResult {
 }
 
 export type AiTaskKind =
+  | 'askQuestion'
   | 'diagnoseIncident'
   | 'analyzeLogs'
   | 'explainResource'

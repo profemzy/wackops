@@ -327,6 +327,7 @@ pub struct AiConnectionTestResult {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum AiTaskKind {
+    AskQuestion,
     DiagnoseIncident,
     AnalyzeLogs,
     ExplainResource,
@@ -338,6 +339,7 @@ pub enum AiTaskKind {
 impl AiTaskKind {
     pub fn label(self) -> &'static str {
         match self {
+            Self::AskQuestion => "Question",
             Self::DiagnoseIncident => "Incident Diagnosis",
             Self::AnalyzeLogs => "Pod Log Triage",
             Self::ExplainResource => "YAML / Resource Explanation",

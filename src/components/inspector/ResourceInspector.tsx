@@ -140,7 +140,6 @@ export function ResourceInspector({
   const effectiveAiGen = aiGeneration ?? generation;
   const aiSession = useAiSession(target?.contextId ?? null, effectiveAiGen);
   const [aiPromptInput, setAiPromptInput] = useState('');
-  const [aiTaskKind, setAiTaskKind] = useState<AiTaskKind>('diagnoseIncident');
   const [splitEvidence, setSplitEvidence] = useState(false);
   const [splitEvidenceTab, setSplitEvidenceTab] = useState<'logs' | 'yaml' | 'events'>('yaml');
   const [citationReturn, setCitationReturn] = useState<{ label: string } | null>(null);
@@ -260,7 +259,6 @@ export function ResourceInspector({
       prevTargetIdentityRef.current = targetIdentity;
       void aiSession.clear();
       setAiPromptInput('');
-      setAiTaskKind('diagnoseIncident');
       setYamlExternalDraft(null);
       setExecPrefill(null);
       setCitationReturn(null);
@@ -304,7 +302,6 @@ export function ResourceInspector({
     if (aiTrigger.seq <= handledAiTriggerSeqRef.current) return;
     handledAiTriggerSeqRef.current = aiTrigger.seq;
     setTab('ai');
-    setAiTaskKind(aiTrigger.taskKind);
     setAiPromptInput(aiTrigger.prompt);
     const attachments: AiAttachmentSpec[] = [
       { kind: 'resourceSummary', target },
@@ -376,7 +373,6 @@ export function ResourceInspector({
   ) => {
     if (!aiReady) return;
     setTab('ai');
-    setAiTaskKind(taskKind);
     setAiPromptInput(prompt);
     const attachments: AiAttachmentSpec[] = [
       { kind: 'resourceSummary', target: resolvedRef },
@@ -1471,7 +1467,7 @@ export function ResourceInspector({
                     onKeyDown={(e) => {
                       if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && aiPromptInput.trim()) {
                         e.preventDefault();
-                        triggerResourceAi(aiTaskKind, aiPromptInput.trim());
+                        triggerResourceAi('askQuestion', aiPromptInput.trim());
                       }
                     }}
                   />
@@ -1484,7 +1480,7 @@ export function ResourceInspector({
                       aiSession.state.preparing ||
                       aiSession.state.streaming
                     }
-                    onClick={() => triggerResourceAi(aiTaskKind, aiPromptInput.trim())}
+                    onClick={() => triggerResourceAi('askQuestion', aiPromptInput.trim())}
                   >
                     <BrainCircuit size={13} aria-hidden="true" />
                     {aiSession.state.preparing ? 'Preparing...' : 'Prepare'}
