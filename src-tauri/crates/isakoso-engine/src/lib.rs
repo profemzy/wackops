@@ -70,8 +70,11 @@ const PREVIEW_TTL: Duration = Duration::from_secs(600);
 
 struct CachedPreviewEntry {
     context_id: ContextId,
+    target: ResourceRef,
+    namespaced: bool,
     payload_hash: String,
     requires_typed_confirmation: bool,
+    can_execute: bool,
     created_at: Instant,
 }
 
@@ -2128,7 +2131,12 @@ impl IsakosoEngine {
         }
     }
 
-    async fn cache_preview(&self, req: &MutationRequest, preview: &ActionPreview) {
+    async fn cache_preview(
+        &self,
+        req: &MutationRequest,
+        preview: &ActionPreview,
+        namespaced: bool,
+    ) {
         let now = Instant::now();
         let hash = mutation_payload_hash(req);
         let mut guard = self.pending_previews.write().await;
@@ -2137,8 +2145,11 @@ impl IsakosoEngine {
             preview.preview_id.clone(),
             CachedPreviewEntry {
                 context_id: req.context_id.clone(),
+                target: preview.target.clone(),
+                namespaced,
                 payload_hash: hash,
                 requires_typed_confirmation: preview.requires_typed_confirmation,
+                can_execute: preview.can_execute,
                 created_at: now,
             },
         );
@@ -2329,7 +2340,8 @@ impl IsakosoEngine {
                 can_execute: blocked_reason.is_none(),
                 blocked_reason,
             };
-            self.cache_preview(&req, &preview).await;
+            let namespaced = req.target.namespace.is_some();
+            self.cache_preview(&req, &preview, namespaced).await;
             return Ok(preview);
         }
 
@@ -2346,8 +2358,67 @@ impl IsakosoEngine {
         let preview = preview_mutation(&client, &resolved_req, wm.enabled, namespaced)
             .await
             .map_err(|e| e.to_error_detail())?;
-        self.cache_preview(&resolved_req, &preview).await;
+        self.cache_preview(&resolved_req, &preview, namespaced)
+            .await;
         Ok(preview)
+    }
+
+    /// Removes and returns the preview that allows `req`, so each preview can run one change.
+    /// It stays available when the typed name is wrong, so the operator can correct a typo.
+    async fn take_approved_preview(
+        &self,
+        req: &MutationRequest,
+        confirmation_text: Option<&str>,
+    ) -> Result<CachedPreviewEntry, ErrorDetail> {
+        let Some(pid) = req.preview_id.as_deref() else {
+            return Err(ErrorDetail::new(
+                "PREVIEW_REQUIRED",
+                "Every change must be previewed before it runs.",
+                Some(422),
+                false,
+                None,
+            ));
+        };
+        let expected_hash = mutation_payload_hash(req);
+        let mut previews = self.pending_previews.write().await;
+        let matches = previews.get(pid).is_some_and(|entry| {
+            entry.context_id == req.context_id
+                && entry.created_at.elapsed() < PREVIEW_TTL
+                && entry.payload_hash == expected_hash
+        });
+        let Some(entry) = matches.then(|| previews.remove(pid)).flatten() else {
+            return Err(ErrorDetail::new(
+                "PREVIEW_MISMATCH",
+                "Execution rejected: preview expired, context changed, or payload drifted from the previewed diff. Refresh the preview before applying.",
+                Some(409),
+                false,
+                None,
+            ));
+        };
+        if !entry.can_execute {
+            return Err(ErrorDetail::new(
+                "PREVIEW_BLOCKED",
+                "Execution rejected: the preview did not allow this change. Refresh the preview and check why it was blocked.",
+                Some(409),
+                false,
+                None,
+            ));
+        }
+        if entry.requires_typed_confirmation && confirmation_text != Some(req.target.name.as_str())
+        {
+            previews.insert(pid.to_string(), entry);
+            return Err(ErrorDetail::new(
+                "CONFIRMATION_REQUIRED",
+                format!(
+                    "This action requires typing the exact resource name '{}'.",
+                    req.target.name
+                ),
+                None,
+                false,
+                None,
+            ));
+        }
+        Ok(entry)
     }
 
     pub async fn execute_action(
@@ -2386,7 +2457,6 @@ impl IsakosoEngine {
         }
 
         // Verify preview binding so the executed payload cannot drift from the previewed manifest
-        let mut requires_typed_from_preview = false;
         let mut preview_check_req = req.clone();
         if !self.demo_clusters.read().await.contains_key(&req.context_id) {
             let (resolved_target, namespaced) = self.resolve_target_ref(&req.target).await;
@@ -2395,116 +2465,32 @@ impl IsakosoEngine {
                 preview_check_req.target.namespace = None;
             }
         }
-        if let Some(ref pid) = req.preview_id {
-            let expected_hash = mutation_payload_hash(&preview_check_req);
-            let matched = {
-                let previews = self.pending_previews.read().await;
-                previews.get(pid).and_then(|entry| {
-                    if entry.context_id == req.context_id
-                        && entry.created_at.elapsed() < PREVIEW_TTL
-                        && entry.payload_hash == expected_hash
-                    {
-                        Some(entry.requires_typed_confirmation)
-                    } else {
-                        None
-                    }
-                })
-            };
-            match matched {
-                Some(req_typed) => {
-                    requires_typed_from_preview = req_typed;
-                }
-                None => {
-                    self.pending_previews.write().await.remove(pid);
-                    let err = ErrorDetail::new(
-                        "PREVIEW_MISMATCH",
-                        "Execution rejected: preview expired, context changed, or payload drifted from the previewed diff. Re-run Preview before applying.",
-                        Some(409),
-                        false,
-                        Some("Click Refresh Preview to verify the exact manifest diff before executing.".into()),
-                    );
-                    self.record_activity(
-                        &req,
-                        &activity_id,
-                        &correlation_id,
-                        "blocked",
-                        Some(&err.message),
-                    );
-                    return ActionExecutionResult {
-                        activity_id,
-                        correlation_id,
-                        succeeded: false,
-                        message: err.message.clone(),
-                        error: Some(err),
-                        updated_resource_version: None,
-                    };
-                }
+        let approved = self
+            .take_approved_preview(&preview_check_req, confirmation_text.as_deref())
+            .await;
+        let approved = match approved {
+            Ok(approved) => approved,
+            Err(err) => {
+                self.record_activity(
+                    &req,
+                    &activity_id,
+                    &correlation_id,
+                    "blocked",
+                    Some(&err.message),
+                );
+                return ActionExecutionResult {
+                    activity_id,
+                    correlation_id,
+                    succeeded: false,
+                    message: err.message.clone(),
+                    error: Some(err),
+                    updated_resource_version: None,
+                };
             }
-        } else if matches!(
-            req.mutation_kind,
-            MutationKind::ApplyYaml | MutationKind::CreateYaml
-        ) {
-            let err = ErrorDetail::new(
-                "PREVIEW_REQUIRED",
-                "YAML Apply/Create execution requires a verified preview_id from preview_mutation.",
-                Some(422),
-                false,
-                Some("Run Preview first so the manifest diff and security checks are verified.".into()),
-            );
-            self.record_activity(
-                &req,
-                &activity_id,
-                &correlation_id,
-                "blocked",
-                Some(&err.message),
-            );
-            return ActionExecutionResult {
-                activity_id,
-                correlation_id,
-                succeeded: false,
-                message: err.message.clone(),
-                error: Some(err),
-                updated_resource_version: None,
-            };
-        }
-
-        if (req
-            .mutation_kind
-            .requires_typed_confirmation(&req.target.kind, req.desired_replicas)
-            || requires_typed_from_preview)
-            && confirmation_text.as_deref() != Some(req.target.name.as_str())
-        {
-            let err = ErrorDetail::new(
-                "CONFIRMATION_REQUIRED",
-                format!(
-                    "This action requires typing the exact resource name '{}'.",
-                    req.target.name
-                ),
-                None,
-                false,
-                None,
-            );
-            self.record_activity(
-                &req,
-                &activity_id,
-                &correlation_id,
-                "blocked",
-                Some(&err.message),
-            );
-            return ActionExecutionResult {
-                activity_id,
-                correlation_id,
-                succeeded: false,
-                message: err.message.clone(),
-                error: Some(err),
-                updated_resource_version: None,
-            };
-        }
-
-        // Consume verified preview_id only after typed confirmation succeeds so typos can be corrected
-        if let Some(ref pid) = req.preview_id {
-            self.pending_previews.write().await.remove(pid);
-        }
+        };
+        // Run against the exact object and version the operator saw in the preview
+        let mut req = req;
+        req.target = approved.target;
 
         // Demo execution
         if self
@@ -2646,31 +2632,22 @@ impl IsakosoEngine {
             }
         };
 
-        let (resolved_target, namespaced) = self.resolve_target_ref(&req.target).await;
-        let mut resolved_req = req;
-        resolved_req.target = resolved_target;
-        if !namespaced {
-            resolved_req.target.namespace = None;
-        }
-        match execute_mutation(&client, &resolved_req, namespaced).await {
+        match execute_mutation(&client, &req, approved.namespaced).await {
             Ok(mut res) => {
                 res.activity_id = activity_id.clone();
                 res.correlation_id = correlation_id.clone();
                 // Invalidate cached lists for this context so Command Palette & cache stay truthful
-                if let Some(rt) = self.contexts.write().await.get_mut(&resolved_req.context_id) {
-                    let prefix = format!(
-                        "{}|{}|",
-                        resolved_req.target.api_version, resolved_req.target.plural
-                    );
+                if let Some(rt) = self.contexts.write().await.get_mut(&req.context_id) {
+                    let prefix = format!("{}|{}|", req.target.api_version, req.target.plural);
                     rt.cached_resources.retain(|k, _| !k.starts_with(&prefix));
                 }
-                self.record_activity(&resolved_req, &activity_id, &correlation_id, "succeeded", None);
+                self.record_activity(&req, &activity_id, &correlation_id, "succeeded", None);
                 res
             }
             Err(e) => {
                 let err = e.to_error_detail();
                 self.record_activity(
-                    &resolved_req,
+                    &req,
                     &activity_id,
                     &correlation_id,
                     "failed",
@@ -3729,6 +3706,181 @@ mod tests {
         assert_eq!(activity[0].summary, "Scale Deployment 'checkout-api' to 4 replicas");
         assert!(!activity[0].summary.contains("Some("));
         assert_eq!(activity[0].correlation_id, exec.correlation_id);
+    }
+
+    /// A Deployment at version 7 with UID live-uid. Its API rejects writes that do not name them.
+    async fn serve_versioned_deployment(listener: TcpListener) {
+        use tokio::io::AsyncWriteExt;
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let request = loop {
+                    if socket.read_buf(&mut raw).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let text = String::from_utf8_lossy(&raw).to_string();
+                    if text.starts_with("GET") || text.ends_with('}') {
+                        break text;
+                    }
+                };
+                let names_live_object = match request.split(' ').next() {
+                    Some("PATCH") => request.contains(r#""resourceVersion":"7""#),
+                    Some("DELETE") => request.contains(r#""uid":"live-uid""#),
+                    _ => true,
+                };
+                let (status, body) = if request.contains("selfsubjectaccessreviews") {
+                    let access = serde_json::json!({
+                        "apiVersion": "authorization.k8s.io/v1", "kind": "SelfSubjectAccessReview",
+                        "metadata": {}, "spec": {}, "status": { "allowed": true }
+                    });
+                    ("201 Created", access)
+                } else if !names_live_object && !request.contains("dryRun") {
+                    let conflict = serde_json::json!({
+                        "apiVersion": "v1", "kind": "Status", "metadata": {}, "status": "Failure",
+                        "reason": "Conflict", "message": "the object has been modified", "code": 409
+                    });
+                    ("409 Conflict", conflict)
+                } else {
+                    let deployment = serde_json::json!({
+                        "apiVersion": "apps/v1", "kind": "Deployment", "spec": { "replicas": 2 },
+                        "metadata": { "name": "checkout-api", "namespace": "payments", "resourceVersion": "7", "uid": "live-uid" }
+                    });
+                    ("200 OK", deployment)
+                };
+                let body = body.to_string();
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    }
+
+    #[tokio::test]
+    async fn change_runs_once_against_the_object_its_preview_read() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(serve_versioned_deployment(listener));
+        let engine = IsakosoEngine::new_for_test();
+        engine.enable_demo_mode().await;
+        let ctx = ContextId::new(DEMO_CTX_PRIMARY);
+        engine.demo_clusters.write().await.remove(&ctx);
+        let client = Client::try_from(kube::Config::new(url.parse().unwrap())).unwrap();
+        engine.contexts.write().await.get_mut(&ctx).unwrap().client = Some(client);
+        engine.set_write_mode(ctx.clone(), true, None).await;
+
+        // The list that the operator opened this from is older than the live object.
+        let mut req = MutationRequest {
+            context_id: ctx.clone(),
+            target: ResourceRef {
+                context_id: ctx.clone(),
+                api_version: "apps/v1".into(),
+                kind: "Deployment".into(),
+                plural: "deployments".into(),
+                namespace: Some("payments".into()),
+                name: "checkout-api".into(),
+                uid: "u1".into(),
+                resource_version: Some("3".into()),
+            },
+            mutation_kind: MutationKind::Scale,
+            desired_replicas: Some(4),
+            yaml_content: None,
+            config_map_data: None,
+            target_revision: None,
+            preview_id: None,
+            ai_attribution: None,
+        };
+        let preview = engine.preview_action(req.clone()).await.unwrap();
+        assert!(preview.can_execute, "{:?}", preview.blocked_reason);
+        req.preview_id = Some(preview.preview_id);
+
+        let mut altered = req.clone();
+        altered.desired_replicas = Some(9);
+        let rejected = engine.execute_action(altered, None).await;
+        assert_eq!(rejected.error.unwrap().code, "PREVIEW_MISMATCH");
+        let first = engine.execute_action(req.clone(), None).await;
+        assert!(first.succeeded, "{}", first.message);
+        let again = engine.execute_action(req.clone(), None).await;
+        assert_eq!(again.error.unwrap().code, "PREVIEW_MISMATCH");
+
+        req.mutation_kind = MutationKind::Delete;
+        req.preview_id = None;
+        let preview = engine.preview_action(req.clone()).await.unwrap();
+        req.preview_id = Some(preview.preview_id);
+        let deleted = engine
+            .execute_action(req, Some("checkout-api".into()))
+            .await;
+        assert!(deleted.succeeded, "{}", deleted.message);
+    }
+
+    #[tokio::test]
+    async fn no_change_runs_without_a_preview_that_allowed_it() {
+        let engine = IsakosoEngine::new_for_test();
+        engine.enable_demo_mode().await;
+        let ctx = ContextId::new(DEMO_CTX_PRIMARY);
+        let (cur_gen, _, _) = engine.select_context(ctx.clone()).await;
+        let scope = NamespaceScope::Single {
+            namespace: "payments".into(),
+        };
+        let deployments =
+            || engine.list_resources(&ctx, cur_gen, "deployments", Some("apps/v1"), &scope);
+        let before = deployments().await.data.unwrap();
+        let target = before
+            .iter()
+            .find(|d| d.resource_ref.name == "checkout-api")
+            .unwrap()
+            .resource_ref
+            .clone();
+        let request = |mutation_kind| MutationRequest {
+            context_id: ctx.clone(),
+            target: target.clone(),
+            mutation_kind,
+            desired_replicas: Some(4),
+            yaml_content: None,
+            config_map_data: None,
+            target_revision: None,
+            preview_id: None,
+            ai_attribution: None,
+        };
+        let run = async |req| {
+            let result = engine
+                .execute_action(req, Some("checkout-api".into()))
+                .await;
+            result.error.map(|e| e.code)
+        };
+
+        // Previewed in Read-Only mode, so that preview did not allow the change.
+        let mut blocked = request(MutationKind::Scale);
+        let preview = engine.preview_action(blocked.clone()).await.unwrap();
+        assert!(!preview.can_execute);
+        blocked.preview_id = Some(preview.preview_id);
+        engine.set_write_mode(ctx.clone(), true, None).await;
+        assert_eq!(run(blocked).await.as_deref(), Some("PREVIEW_BLOCKED"));
+
+        for kind in [
+            MutationKind::Scale,
+            MutationKind::Restart,
+            MutationKind::Delete,
+            MutationKind::ApplyYaml,
+            MutationKind::CreateYaml,
+            MutationKind::PatchConfigMap,
+            MutationKind::RolloutUndo,
+            MutationKind::SuspendCronJob,
+            MutationKind::ResumeCronJob,
+        ] {
+            let code = run(request(kind)).await;
+            assert_eq!(code.as_deref(), Some("PREVIEW_REQUIRED"), "{kind:?}");
+        }
+
+        let after = deployments().await.data.unwrap();
+        assert_eq!(after.len(), before.len());
+        let replicas = after
+            .iter()
+            .find(|d| d.resource_ref.name == "checkout-api")
+            .unwrap()
+            .replicas_desired;
+        assert_eq!(replicas, Some(2));
     }
 
     #[tokio::test]

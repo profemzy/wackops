@@ -6,9 +6,11 @@ interface MutationPreviewDialogProps {
   preview: ActionPreview | null;
   aiAttribution?: string | null;
   executing: boolean;
-  executionError: string | null;
+  refreshing: boolean;
+  error: { title: string; message: string } | null;
   onCancel: () => void;
   onConfirm: (confirmationText: string | null) => Promise<ActionExecutionResult | void>;
+  onRefresh: () => void;
   onExplainRbacDenial?: (reason: string) => void;
 }
 
@@ -16,31 +18,43 @@ export function MutationPreviewDialog({
   preview,
   aiAttribution = null,
   executing,
-  executionError,
+  refreshing,
+  error,
   onCancel,
   onConfirm,
+  onRefresh,
   onExplainRbacDenial,
 }: MutationPreviewDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
-  const [confirmInput, setConfirmInput] = useState('');
+  const cancelRef = useRef<HTMLButtonElement>(null);
+  const [typed, setTyped] = useState({ previewId: '', text: '' });
 
   useEffect(() => {
     const el = dialogRef.current;
     if (!el) return;
-    if (preview && !el.open) {
-      setConfirmInput('');
-      el.showModal();
-    } else if (!preview && el.open) {
+    if (preview) {
+      if (!el.open) el.showModal();
+      // The safe default, also when a failure or refresh disables or removes the focused button
+      cancelRef.current?.focus();
+    } else if (el.open) {
       el.close();
     }
-  }, [preview]);
+  }, [preview, error]);
 
   if (!preview) {
     return <dialog ref={dialogRef} aria-label="Change preview" />;
   }
 
+  // Typed text counts only for the preview it was entered for, never for a refreshed one
+  const confirmInput = typed.previewId === preview.previewId ? typed.text : '';
   const typedOk = !preview.requiresTypedConfirmation || confirmInput === preview.target.name;
-  const applyEnabled = preview.canExecute && typedOk && !executing;
+  const busy = executing || refreshing;
+  const applyEnabled = preview.canExecute && typedOk && !busy && !error;
+  const refreshButton = (
+    <button type="button" className="btn" style={{ flexShrink: 0 }} disabled={busy} onClick={onRefresh}>
+      {refreshing ? 'Refreshing...' : 'Refresh preview'}
+    </button>
+  );
 
   return (
     <dialog
@@ -48,7 +62,7 @@ export function MutationPreviewDialog({
       aria-labelledby="preview-dialog-title"
       onCancel={(e) => {
         e.preventDefault();
-        if (!executing) onCancel();
+        if (!busy) onCancel();
       }}
     >
       <div className="dialog-inner">
@@ -66,7 +80,7 @@ export function MutationPreviewDialog({
             type="button"
             className="btn btn-quiet"
             aria-label="Cancel preview"
-            disabled={executing}
+            disabled={busy}
             onClick={onCancel}
           >
             <X size={16} aria-hidden="true" />
@@ -156,14 +170,16 @@ export function MutationPreviewDialog({
                   Explain &amp; Draft Least-Privilege Role
                 </button>
               )}
+              {!error && refreshButton}
             </div>
           )}
 
-          {executionError && (
+          {error && (
             <div className="state-banner danger" role="alert">
               <span>
-                <strong>Execution failed:</strong> {executionError}
+                <strong>{error.title}:</strong> {error.message}
               </span>
+              {refreshButton}
             </div>
           )}
 
@@ -194,7 +210,7 @@ export function MutationPreviewDialog({
             </div>
           </div>
 
-          {preview.requiresTypedConfirmation && preview.canExecute && (
+          {preview.requiresTypedConfirmation && preview.canExecute && !error && (
             <div>
               <label htmlFor="confirm-resource-name" style={{ display: 'block', fontWeight: 600, marginBottom: 4 }}>
                 Type <span className="mono">{preview.target.name}</span> to confirm this change:
@@ -205,7 +221,7 @@ export function MutationPreviewDialog({
                 className="input mono"
                 style={{ width: '100%' }}
                 value={confirmInput}
-                onChange={(e) => setConfirmInput(e.target.value)}
+                onChange={(e) => setTyped({ previewId: preview.previewId, text: e.target.value })}
                 placeholder={preview.target.name}
                 autoComplete="off"
               />
@@ -214,7 +230,7 @@ export function MutationPreviewDialog({
         </div>
 
         <div className="dialog-footer">
-          <button type="button" className="btn" autoFocus disabled={executing} onClick={onCancel}>
+          <button ref={cancelRef} type="button" className="btn" disabled={busy} onClick={onCancel}>
             Cancel
           </button>
           <button

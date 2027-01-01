@@ -708,9 +708,11 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
         preview={preview}
         aiAttribution="127.0.0.1/qwen2.5"
         executing={false}
-        executionError={null}
+        refreshing={false}
+        error={null}
         onCancel={() => {}}
         onConfirm={async () => {}}
+        onRefresh={() => {}}
       />,
     );
 
