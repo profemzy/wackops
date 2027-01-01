@@ -1584,6 +1584,7 @@ textarea {
 .gpu-strip-fact {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
+  align-content: start;
   align-items: baseline;
   column-gap: 8px;
 }

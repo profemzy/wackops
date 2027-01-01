@@ -902,7 +902,7 @@ pub struct HomeOverview {
     pub top_hygiene_rules: Vec<HygieneRuleSummary>,
     pub incident_count: Option<usize>,
     pub hygiene_count: Option<usize>,
-    /// `None` if WackOps found no GPUs and no AI services.
+    /// `None` if nothing that WackOps could read uses or offers GPUs, and it found no AI services.
     pub gpus: Option<GpuSummary>,
 }
 

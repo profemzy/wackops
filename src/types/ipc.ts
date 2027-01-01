@@ -525,7 +525,7 @@ export interface HomeOverview {
   /** Resources that the incident check needs but could not read. */
   incidentsUnread: string[];
   topHygieneRules?: HygieneRuleSummary[];
-  /** `null` if WackOps found no GPUs and no AI services. */
+  /** `null` if nothing that WackOps could read uses or offers GPUs, and it found no AI services. */
   gpus: GpuSummary | null;
 }
 

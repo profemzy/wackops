@@ -18,7 +18,10 @@ function gpuFacts({ totals, units, waiting }: GpuSummary, scope: NamespaceScope)
   };
   const waitingFor = (): string => {
     if (waiting === null) return 'Pods could not be read';
-    if (waiting.pods > 0) return describeWaiting(waiting.pods, waiting.gpus);
+    if (waiting.pods > 0) {
+      const text = describeWaiting(waiting.pods, waiting.gpus);
+      return scope.kind === 'single' ? `In ${scope.namespace}: ${text}` : text;
+    }
     return scope.kind === 'single' ? `No GPU Pod in ${scope.namespace} is waiting` : 'No GPU Pod is waiting';
   };
   return [

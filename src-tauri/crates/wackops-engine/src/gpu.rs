@@ -1877,6 +1877,13 @@ mod tests {
         let found = summary(denied, &all).await.unwrap();
         assert_eq!((found.totals, found.services), (None, None));
 
+        // Only the Pods show that there are GPUs
+        let mut no_nodes = gpu_cluster(vec![pod("ai", "chat", "gpu-1", gpus("1"))]);
+        no_nodes.denied = vec!["/api/v1/nodes"];
+        let found = summary(no_nodes, &all).await.unwrap();
+        assert_eq!(found.totals, None);
+        assert_eq!(found.waiting, Some(WaitingGpuPods { pods: 0, gpus: 0 }));
+
         let cpu_only = Cluster {
             nodes: vec![node("cpu-1", json!({ "cpu": "4" }), json!({}))],
             pods: vec![pod("shop", "web-0", "cpu-1", json!({}))],

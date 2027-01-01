@@ -38,6 +38,9 @@ describe('GPU summary on Home', () => {
     expect(scoped).toContain('GPUs in use -- / 4 Only Pods in payments were read');
     expect(scoped).toContain('Waiting for a GPU 0 No GPU Pod in payments is waiting');
 
+    const waiting = textOf({ totals: unknown, waiting: { pods: 1, gpus: 2 } }, payments);
+    expect(waiting).toContain('Waiting for a GPU 1 In payments: 1 Pod without a node, asking for 2');
+
     const noPods = textOf({ totals: unknown, waiting: null }, payments);
     expect(noPods).toContain('GPUs in use -- / 4 Not all Pods could be read');
     expect(noPods).toContain('Waiting for a GPU -- Pods could not be read');

@@ -273,7 +273,7 @@ pub fn build_gpu_overview(
     }
 }
 
-/// The same numbers as in the overview. `None` if there are no GPUs and no AI services.
+/// The same numbers as in the overview. `None` if there is no sign of GPUs or AI services.
 pub fn gpu_summary(
     nodes: Option<&[ResourceSummary]>,
     pods: PodsRead<'_>,
@@ -281,7 +281,14 @@ pub fn gpu_summary(
     services_complete: bool,
 ) -> Option<GpuSummary> {
     let overview = build_gpu_overview(nodes, pods, services, |_| false);
-    if overview.nodes.is_empty() && overview.waiting.is_empty() && services.is_empty() {
+    // Without access to the nodes, only the Pods show that there are GPUs
+    let mut active = pods
+        .items()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(active_pod);
+    let asks_for_gpus = active.any(|facts| !facts.requests.is_empty());
+    if overview.nodes.is_empty() && !asks_for_gpus && services.is_empty() {
         return None;
     }
     let mut units = Vec::new();
