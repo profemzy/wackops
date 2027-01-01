@@ -1098,8 +1098,17 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
     expect(sent[2]!.attachments.map((a) => a.kind)).toEqual(['helmDiff', 'conversation']);
     expect(sent[2]!.attachments[1]).toMatchObject({ turns: [{ answer: 'Answer 1.' }, { answer: 'Answer 2.' }] });
 
+    let compared = () => {};
+    const compare = base.diffHelmRevisions;
+    base.diffHelmRevisions = async (...args) => {
+      await new Promise<void>((resolve) => (compared = resolve));
+      return compare(...args);
+    };
     fireEvent.change(screen.getByLabelText(/From/), { target: { value: '1' } });
     await waitFor(() => expect(screen.queryByText('Answer 3.')).not.toBeInTheDocument());
+    // The old comparison is still there, but no longer the one that was chosen
+    expect(screen.getByRole('button', { name: 'Explain Upgrade Risk' })).toBeDisabled();
+    await act(async () => compared());
     await explain();
     await screen.findByText('Answer 4.');
     expect(sent[3]!.attachments).toMatchObject([{ kind: 'helmDiff', fromRevision: 1, toRevision: 3 }]);

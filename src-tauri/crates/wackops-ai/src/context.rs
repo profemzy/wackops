@@ -26,8 +26,12 @@ static PSEUDONYM_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\[((?:IP|HOST|EMAIL)_[0-9]+)\]").unwrap());
 static LIST_MARKER_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(?:[-*+]|[0-9]+[.)])\s+").unwrap());
-static INLINE_CODE_SPAN_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"`[^`\n]+`").unwrap());
+static ASK_NEXT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^(?:(?:#+ *|\*\*)ask next(?: questions)?(?: *\([^)]*\))?[:* ]*|ask next(?: questions)?:)$")
+        .unwrap()
+});
+static BOLD_LINE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\*\*[^*]+\*\*:?$").unwrap());
+static INLINE_CODE_SPAN_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"`[^`\n]+`").unwrap());
 static INLINE_YAML_CITE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\[YAML\s+([^\]]+)\]").unwrap());
 static INLINE_EVENT_CITE_RE: LazyLock<Regex> =
@@ -718,16 +722,11 @@ fn split_follow_ups(markdown: &str) -> (String, Vec<String>) {
         if text.starts_with("```") {
             in_code = !in_code;
             in_section = false;
-        } else if !in_code && text.starts_with(['#', '*']) {
-            let heading = text
-                .trim_matches(|c: char| matches!(c, '#' | '*' | ':' | ' '))
-                .to_ascii_lowercase();
-            if heading == "ask next" || heading == "ask next questions" {
-                in_section = true;
-                heading_at = Some(answer.len());
-            } else {
-                in_section &= !text.starts_with('#');
-            }
+        } else if !in_code && ASK_NEXT_RE.is_match(text) {
+            in_section = true;
+            heading_at = Some(answer.len());
+        } else if text.starts_with('#') || BOLD_LINE_RE.is_match(text) {
+            in_section = false;
         }
         match as_question(text) {
             Some(question) if in_section && LIST_MARKER_RE.is_match(text) => {
@@ -1449,6 +1448,7 @@ mod tests {
             ("- None.\nLet me know if you need more.", vec![]),
             ("- Is the Service api rea", vec![]),
             ("Shall I go on?", vec![]),
+            ("**Verify**\n- Does it answer?", vec!["Why now?"]),
             ("### Verify\n- Does it answer?", vec!["Why now?"]),
             ("```\n### Ask next\n- In a file?\n```", vec!["Why now?"]),
         ] {
@@ -1461,6 +1461,16 @@ mod tests {
             assert!(
                 result.raw_markdown.starts_with("Down.") && result.raw_markdown.ends_with(rest)
             );
+        }
+        for heading in [
+            "### Ask next (optional)",
+            "Ask next:",
+            "**Ask next**:",
+            "#### ASK NEXT",
+        ] {
+            let result = parse(&format!("Down.\n{heading}\n- Why now?"), "prompt_only");
+            assert_eq!(result.follow_ups, ["Why now?"], "{heading}");
+            assert_eq!(result.raw_markdown, "Down.");
         }
         let only = "### Ask next\n- Why now?";
         let result = parse(only, "prompt_only");

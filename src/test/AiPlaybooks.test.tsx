@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { resetApiClient, setApiClientForTesting, type WackOpsApi } from '@/api/client';
 import { ResourceInspector, type InspectorAiTrigger } from '@/components/inspector/ResourceInspector';
 import { buildClusterCheck, buildResourceQuestion, neighborhood } from '@/components/ai/evidence';
+import { withoutSuggestedQuestions } from '@/components/ai/useAiSession';
 import { evidenceFor, playbooksFor } from '@/components/ai/playbooks';
 import type {
   AiStreamEnvelope,
@@ -730,7 +731,7 @@ describe('ready-made questions in the details panel', () => {
     const start = async (api: Partial<WackOpsApi>, trigger?: InspectorAiTrigger) => {
       const asked: PrepareAiPromptRequest[] = [];
       const fetchPodLogs = vi.fn(async () => [{ seq: 1, timestamp: null, text: 'panic: no database' }]);
-      await setup(
+      const { open } = await setup(
         crashing,
         {
           fetchPodLogs,
@@ -742,7 +743,7 @@ describe('ready-made questions in the details panel', () => {
         },
         trigger,
       );
-      return { asked, fetchPodLogs };
+      return { asked, fetchPodLogs, open };
     };
     const turnsOf = (req: PrepareAiPromptRequest | undefined) =>
       req?.attachments.flatMap((a) => (a.kind === 'conversation' ? a.turns : []));
@@ -805,6 +806,7 @@ describe('ready-made questions in the details panel', () => {
         ask(/Why does it crash/);
       } else {
         ask(way);
+        expect(box()).toHaveFocus();
         await waitFor(() => expect(screen.queryByText('Two.')).not.toBeInTheDocument());
         type('Something else?');
       }
@@ -816,7 +818,7 @@ describe('ready-made questions in the details panel', () => {
     it('keeps the conversation if a question is cancelled', async () => {
       let hold: Promise<void> = Promise.resolve();
       const asked: PrepareAiPromptRequest[] = [];
-      await start({
+      const { open } = await start({
         ...chat(completed('One.'), completed('Two.')),
         prepareAiPrompt: async (req) => {
           asked.push(req);
@@ -832,6 +834,7 @@ describe('ready-made questions in the details panel', () => {
       ask('Cancel');
       // The answer is back, also after it was to be replaced
       expect(screen.getByText('One.')).toBeInTheDocument();
+      expect(box()).toHaveFocus();
       expect(earlier()).not.toBeInTheDocument();
       ask('Regenerate');
       await waitFor(() => expect(asked).toHaveLength(3));
@@ -842,6 +845,17 @@ describe('ready-made questions in the details panel', () => {
       type('And now?');
       await screen.findByText('Two.');
       expect(turnsOf(asked[3])!.map((t) => t.answer)).toEqual(['One.']);
+
+      // The answer about one resource never comes back for another
+      open({ ...crashing.summary.resourceRef, name: 'other-0', uid: 'other' });
+      await waitFor(() => expect(screen.queryByText('Two.')).not.toBeInTheDocument());
+      fireEvent.click(screen.getByRole('tab', { name: 'AI' }));
+      hold = new Promise(() => {});
+      type('And here?');
+      await waitFor(() => expect(asked).toHaveLength(5));
+      ask('Cancel');
+      expect(screen.queryByText(/^(One|Two)\.$/)).not.toBeInTheDocument();
+      expect(turnsOf(asked[4])).toEqual([]);
     });
 
     it('keeps the conversation if an answer could not be replaced', async () => {
@@ -869,6 +883,17 @@ describe('ready-made questions in the details panel', () => {
       expect(turnsOf(asked[1])!.map((t) => t.answer.trim())).toEqual([
         'It panics.\n\n### Ask next door\nOK\n\n(This answer is incomplete.)',
       ]);
+    });
+
+    it.each([
+      ['Down.\n### Ask next (optional)\n- Why', 'Down.'],
+      ['Down.\r\n  ### Ask next questions\r\n- Why', 'Down.'],
+      ['Down.\nAsk next:\n- Why', 'Down.'],
+      ['Down.\n**Ask next**:\n- Why', 'Down.'],
+      ['Down.\n```\n# ask next\n```\nMore.', 'Down.\n```\n# ask next\n```\nMore.'],
+      ['Down.\nWhat I would ask next:\n- Why', 'Down.\nWhat I would ask next:\n- Why'],
+    ])('hides the suggestions while %j arrives', (text, shown) => {
+      expect(withoutSuggestedQuestions(text)).toBe(shown);
     });
 
     it('reads the logs that the first question was about again', async () => {
@@ -905,8 +930,11 @@ describe('ready-made questions in the details panel', () => {
       fireEvent.click(await screen.findByRole('checkbox'));
       await waitFor(() => expect(asked).toHaveLength(2));
       await waitFor(() => expect(screen.getByRole('button', { name: 'Send to ai.example' })).toBeEnabled());
-      ask('Send to ai.example');
+      const send = screen.getByRole('button', { name: 'Send to ai.example' });
+      send.focus();
+      fireEvent.click(send);
       await screen.findByText('One.');
+      expect(screen.getByRole('article')).toHaveFocus();
       type('And now?');
       await waitFor(() => expect(asked).toHaveLength(3));
       expect(asked[2]).toMatchObject({ userPrompt: 'And now?', scrubNetworkAndPii: asked[1]!.scrubNetworkAndPii });
@@ -921,6 +949,12 @@ describe('ready-made questions in the details panel', () => {
       ask(/Why does it crash/);
       await waitFor(() => expect(asked).toHaveLength(5));
       expect(asked[4]!.scrubNetworkAndPii).toBeUndefined();
+      // Without it, the earlier conversation goes on as it was
+      fireEvent.click(await screen.findByRole('button', { name: 'Dismiss' }));
+      type('Back to this?');
+      await waitFor(() => expect(asked).toHaveLength(6));
+      expect(asked[5]!.scrubNetworkAndPii).toBe(true);
+      expect(turnsOf(asked[5])!.map((t) => t.answer)).toEqual(['One.']);
     });
   });
 
