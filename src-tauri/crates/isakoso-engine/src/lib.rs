@@ -2788,6 +2788,7 @@ impl IsakosoEngine {
             outcome: outcome.to_string(),
             error_message: error_msg.map(String::from),
             correlation_id: correlation_id.to_string(),
+            ai: None,
         };
         let _ = self.storage.record_activity(&entry);
     }
@@ -2819,6 +2820,7 @@ impl IsakosoEngine {
             outcome: outcome.to_string(),
             error_message: error_msg.map(String::from),
             correlation_id: correlation_id.to_string(),
+            ai: None,
         };
         let _ = self.storage.record_activity(&entry);
     }
@@ -5133,7 +5135,99 @@ mod tests {
             );
             assert_eq!(activity.outcome, outcome, "{body}");
             assert_eq!(activity.error_message.is_some(), outcome == "partial");
+            let details = activity.ai.unwrap();
+            assert_eq!(details.end, Some(expected));
+            assert_eq!(details.citations, Some(0));
         }
+    }
+
+    #[tokio::test]
+    async fn tokens_are_recorded_when_the_model_gives_no_answer() {
+        let (_, activity) = ask_ai(
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}],\"usage\":{\"prompt_tokens\":4023,\"completion_tokens\":1536,\"total_tokens\":5559}}\n\ndata: [DONE]\n\n",
+        )
+        .await;
+        assert_eq!(activity.outcome, "failed");
+        let usage = activity.ai.unwrap().usage.unwrap();
+        assert_eq!(usage.completion_tokens, Some(1536));
+        assert!(activity.summary.contains("5559 tokens"));
+    }
+
+    #[tokio::test]
+    async fn text_from_the_ai_server_is_shown_but_not_recorded() {
+        let (last, activity) =
+            ask_ai("data: {\"error\":{\"message\":\"invalid input: Is it healthy?\"}}\n\n").await;
+        let isakoso_domain::AiStreamPayload::Error { error, .. } = last else {
+            panic!("{last:?}");
+        };
+        assert!(error.message.contains("Is it healthy?"));
+        let recorded = serde_json::to_string(&activity).unwrap();
+        assert!(!recorded.contains("Is it healthy?"), "{recorded}");
+        assert!(
+            activity
+                .error_message
+                .unwrap()
+                .contains("returned an error")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_ai_request_records_what_was_sent() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let engine = IsakosoEngine::new_for_test();
+        engine.enable_demo_mode().await;
+        let ctx = ContextId::new(DEMO_CTX_PRIMARY);
+        let (generation, _, _) = engine.select_context(ctx.clone()).await;
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        engine.save_ai_profile(ai_profile(&url)).await.unwrap();
+        let mut settings = engine.get_ai_settings();
+        settings.enabled = true;
+        engine.save_ai_settings(settings).unwrap();
+        let pods = engine
+            .list_resources(
+                &ctx,
+                generation,
+                "pods",
+                Some("v1"),
+                &NamespaceScope::AllNamespaces,
+            )
+            .await;
+        let target = pods.data.unwrap()[0].resource_ref.clone();
+        let attachment = |target| isakoso_domain::AiAttachmentSpec::ResourceSummary { target };
+        let manifest = engine
+            .prepare_ai_prompt(isakoso_domain::PrepareAiPromptRequest {
+                context_id: ctx.clone(),
+                generation,
+                task_kind: isakoso_domain::AiTaskKind::AskQuestion,
+                profile_id: None,
+                user_prompt: "Is it healthy?".into(),
+                attachments: vec![attachment(target.clone())],
+                disabled_attachment_ids: Vec::new(),
+                scrub_network_and_pii: Some(true),
+            })
+            .await
+            .unwrap();
+
+        let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let emit = move |event: isakoso_domain::AiStreamEnvelope| {
+            let _ = events.send(event.payload);
+        };
+        let stream = engine
+            .send_ai_prompt(&manifest.manifest_id, emit)
+            .await
+            .unwrap();
+        let _connection = listener.accept().await.unwrap();
+        engine.cancel_ai_analysis(&stream).await;
+        while received.recv().await.is_some() {}
+
+        let activity = engine.list_activity(Some(ctx.as_str()), 1).remove(0);
+        assert_eq!(activity.outcome, "cancelled");
+        let details = activity.ai.unwrap();
+        let about = format!("{}/{}", target.kind, target.name);
+        assert_eq!(details.target, Some(about));
+        assert_eq!(details.attachment_kinds, ["summary"]);
+        assert_eq!(details.context_bytes, manifest.total_bytes);
+        assert!(details.pseudonymized && details.end.is_none() && details.usage.is_none());
     }
 
     #[tokio::test]
@@ -5150,6 +5244,7 @@ mod tests {
                 panic!("{last:?}");
             };
             assert!(error.message.contains(reason), "{}", error.message);
+            assert!(activity.ai.unwrap().end.is_some());
             assert_eq!(activity.outcome, "failed");
         }
     }

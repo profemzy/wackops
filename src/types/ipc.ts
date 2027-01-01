@@ -338,6 +338,8 @@ export interface ActivityEntry {
   outcome: string;
   errorMessage: string | null;
   correlationId: string;
+  /** Only for AI requests, and missing for those recorded by older versions. */
+  ai?: AiRequestDetails | null;
 }
 
 export type EdgeKind =
@@ -939,6 +941,22 @@ export interface AiTokenUsage {
   promptTokens?: number | null;
   completionTokens?: number | null;
   totalTokens?: number | null;
+}
+
+export interface AiRequestDetails {
+  target: string | null;
+  profileName: string;
+  model: string;
+  endpointClass: AiEndpointClass;
+  egressPolicy: AiContextEgressPolicy;
+  pseudonymized: boolean;
+  attachmentKinds: string[];
+  contextBytes: number;
+  redactions: number;
+  durationMs: number;
+  end: AiAnswerEnd | null;
+  usage: AiTokenUsage | null;
+  citations: number | null;
 }
 
 export type AiStreamPayload =

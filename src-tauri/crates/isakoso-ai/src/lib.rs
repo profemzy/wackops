@@ -4,7 +4,7 @@ pub mod context;
 pub mod credentials;
 pub mod sse;
 
-use isakoso_domain::{AiAnswerEnd, AiEndpointClass, ErrorDetail, RequestState};
+use isakoso_domain::{AiAnswerEnd, AiEndpointClass, AiTokenUsage, ErrorDetail, RequestState};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::OnceLock;
 use thiserror::Error;
@@ -57,7 +57,11 @@ pub enum AiError {
     Protocol(String),
     /// The model ended without any answer text.
     #[error("AI model returned no answer")]
-    NoAnswer { end: AiAnswerEnd, output_limit: u32 },
+    NoAnswer {
+        end: AiAnswerEnd,
+        output_limit: u32,
+        usage: Option<AiTokenUsage>,
+    },
 }
 
 impl AiError {
@@ -76,6 +80,40 @@ impl AiError {
             | Self::Protocol(_)
             | Self::NoAnswer { .. } => RequestState::Error,
         }
+    }
+
+    /// For anything that is stored: leaves out text from the AI server, because it may repeat the
+    /// prompt.
+    pub fn stored_message(&self) -> String {
+        let (what, status) = match self {
+            Self::Auth { status, .. } => ("Authentication failed", *status),
+            Self::NotFound { status, .. } => ("Model or endpoint not found", *status),
+            Self::RateLimited {
+                quota_exhausted, ..
+            } => {
+                let what = if *quota_exhausted {
+                    "The AI quota is used up"
+                } else {
+                    "The AI server's rate limit was reached"
+                };
+                (what, 429)
+            }
+            Self::BadRequest {
+                status,
+                context_length_exceeded,
+                ..
+            } => {
+                let what = if *context_length_exceeded {
+                    "The request was too large for the model"
+                } else {
+                    "The AI server rejected the request"
+                };
+                (what, *status)
+            }
+            Self::ProviderError { status, .. } => ("The AI server returned an error", *status),
+            other => return other.to_error_detail().message,
+        };
+        format!("{what} ({status}).")
     }
 
     pub fn to_error_detail(&self) -> ErrorDetail {
@@ -188,7 +226,7 @@ impl AiError {
                 true,
                 Some("Verify the endpoint implements the OpenAI Chat Completions API.".into()),
             ),
-            Self::NoAnswer { end, output_limit } => {
+            Self::NoAnswer { end, output_limit, .. } => {
                 let (message, next_step) = match end {
                     AiAnswerEnd::TokenLimit => (
                         format!("The model ran out of tokens before giving an answer (the output limit is {output_limit})."),

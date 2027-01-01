@@ -660,6 +660,9 @@ pub struct ActivityEntry {
     pub outcome: String,
     pub error_message: Option<String>,
     pub correlation_id: String,
+    /// Only for AI requests, and missing for those recorded by older versions.
+    #[serde(default)]
+    pub ai: Option<AiRequestDetails>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
