@@ -105,6 +105,19 @@ impl DemoCluster {
             printer_columns: Vec::new(),
         });
 
+        descriptors.push(ApiResourceDescriptor {
+            group: "keda.sh".into(),
+            version: "v1alpha1".into(),
+            api_version: "keda.sh/v1alpha1".into(),
+            kind: "ScaledObject".into(),
+            plural: "scaledobjects".into(),
+            namespaced: true,
+            verbs: vec!["get".into(), "list".into(), "watch".into(), "patch".into()],
+            is_crd: true,
+            category: "Custom Resources".into(),
+            printer_columns: Vec::new(),
+        });
+
         let mut resources = gpu_resources(&ctx_id, now);
         // Nodes
         for (i, (name, role, ip, health, status)) in [
@@ -1003,6 +1016,33 @@ fn gpu_resources(ctx_id: &ContextId, now: DateTime<Utc>) -> Vec<ResourceSummary>
         service("chat-70b", "True"),
         service("embeddings", "False"),
         (
+            "Deployment",
+            json!({
+                "metadata": meta("transcribe", json!({})),
+                "spec": {
+                    "replicas": 0, "selector": { "matchLabels": { "app": "transcribe" } },
+                    "template": { "metadata": { "labels": { "app": "transcribe" } }, "spec": { "containers": [
+                        { "name": "main", "image": "vllm/vllm-openai:v0.11.0", "resources": resources(1) }
+                    ] } }
+                },
+                "status": {}
+            }),
+        ),
+        (
+            "ScaledObject",
+            json!({
+                "metadata": meta("transcribe", json!({})),
+                "spec": {
+                    "scaleTargetRef": { "name": "transcribe" }, "minReplicaCount": 0, "maxReplicaCount": 2,
+                    "triggers": [{ "type": "prometheus" }]
+                },
+                "status": { "conditions": [
+                    { "type": "Ready", "status": "True", "reason": "ScaledObjectReady" },
+                    { "type": "Active", "status": "False", "reason": "ScalerNotActive" }
+                ] }
+            }),
+        ),
+        (
             "Pod",
             json!({
                 "metadata": meta("chat-70b-predictor-5d9f7c-x2kqp", json!({ "serving.kserve.io/inferenceservice": "chat-70b" })),
@@ -1093,6 +1133,8 @@ fn gpu_resources(ctx_id: &ContextId, now: DateTime<Utc>) -> Vec<ResourceSummary>
             let (api_version, plural) = match kind {
                 "Node" => ("v1", "nodes"),
                 "Pod" => ("v1", "pods"),
+                "Deployment" => ("apps/v1", "deployments"),
+                "ScaledObject" => ("keda.sh/v1alpha1", "scaledobjects"),
                 _ => ("serving.kserve.io/v1beta1", "inferenceservices"),
             };
             let object = serde_json::from_value(object).expect("demo objects are valid");

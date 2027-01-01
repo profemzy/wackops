@@ -34,6 +34,7 @@ function workload(name: string, changes: Partial<GpuWorkload> = {}): GpuWorkload
     server: 'vLLM',
     loadFailure: null,
     gitopsOwner: null,
+    scaler: null,
     pods: { total: 1, ready: 1, gpus: 1, nodes: ['gpu-1'], runtimeClass: null, start: [] },
     ...changes,
   };
@@ -161,6 +162,29 @@ describe('GPU & AI view', () => {
     expect(owned).toHaveTextContent('Managed by Argo CD: models');
     expect(within(owned).getByTitle(/^Managed by Argo CD: models\. Argo CD can undo a live change/)).toBeInTheDocument();
     expect(screen.getByText('embeddings').closest('tr')).not.toHaveTextContent('Managed by');
+  });
+
+  it('shows what KEDA does with a workload', async () => {
+    const scaler = { name: 'chat-scaler', min: 0, max: 4, pausedAt: null, problem: null, triggers: ['prometheus', 'cron'] };
+    const none = { total: 0, ready: 0, gpus: 0, nodes: [], runtimeClass: null, start: [] };
+    show({
+      ...empty,
+      workloads: [
+        workload('chat', { scaler: { ...scaler, state: 'idle' }, pods: none }),
+        workload('held', { scaler: { ...scaler, state: 'paused', pausedAt: 1 } }),
+        workload('broken', { scaler: { ...scaler, state: 'notReady', problem: 'no such target' }, pods: null }),
+        workload('by-hand'),
+      ],
+    });
+    const row = async (name: string) => (await screen.findByText(name)).closest('tr')!;
+    expect(await row('chat')).toHaveTextContent('0 / 0KEDA idle, 0-4No Pods');
+    const detail = 'ScaledObject chat-scaler keeps 0 to 4 Pods, with prometheus, cron. No trigger asks for Pods now.';
+    expect(screen.getByTitle(detail)).toBeInTheDocument();
+    expect(await row('held')).toHaveTextContent('KEDA paused, 0-4');
+    expect(screen.getByTitle(/It is paused and keeps 1 Pod\.$/)).toBeInTheDocument();
+    expect(await row('broken')).toHaveTextContent('KEDA not ready, 0-4');
+    expect(screen.getByTitle(/It is not ready, so it may not scale\. no such target$/)).toBeInTheDocument();
+    expect(await row('by-hand')).not.toHaveTextContent('KEDA');
   });
 
   it('does not offer free GPUs of a node that takes no new Pods', async () => {

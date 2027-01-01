@@ -26,6 +26,49 @@ pub enum GpuFacts {
         /// It works on a change, so it does not say yet whether it is ready.
         is_undecided: bool,
     },
+    /// What the Pods of a Deployment or StatefulSet will ask for.
+    Template {
+        requests: GpuCounts,
+        server: Option<String>,
+    },
+    Scaler(ScalerFacts),
+}
+
+/// What a KEDA ScaledObject does now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ScalerState {
+    /// At least one trigger asks for Pods.
+    Active,
+    Idle,
+    /// Someone stopped it on purpose.
+    Paused,
+    /// Its triggers cannot be read, so it keeps a fixed number of Pods.
+    Fallback,
+    NotReady,
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScalerFacts {
+    pub min: i64,
+    pub max: i64,
+    pub state: ScalerState,
+    /// The number of Pods that it keeps while it is paused, if someone set one.
+    pub paused_at: Option<i64>,
+    /// Why it is not ready, as KEDA reports it.
+    pub problem: Option<String>,
+    /// Types of its triggers, such as `prometheus`.
+    pub triggers: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkloadScaler {
+    pub name: String,
+    #[serde(flatten)]
+    pub facts: ScalerFacts,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -177,7 +220,8 @@ pub struct WorkloadPods {
     pub start: Vec<StartStep>,
 }
 
-/// An AI service, or a Pod without one that uses GPUs or runs an AI server.
+/// An AI service, a Pod without one that uses GPUs or runs an AI server, or a Deployment or
+/// StatefulSet for such Pods that KEDA scaled to 0.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GpuWorkload {
@@ -187,6 +231,8 @@ pub struct GpuWorkload {
     pub server: Option<String>,
     pub load_failure: Option<String>,
     pub gitops_owner: Option<GitOpsOwner>,
+    /// The KEDA object that sets its number of Pods.
+    pub scaler: Option<WorkloadScaler>,
     /// `None` if the Pods could not be read.
     pub pods: Option<WorkloadPods>,
 }

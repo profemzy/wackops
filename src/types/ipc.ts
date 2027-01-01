@@ -628,6 +628,17 @@ export interface WorkloadPods {
 }
 
 /** An AI service, or a Pod without one that uses GPUs or runs an AI server. */
+export interface WorkloadScaler {
+  name: string;
+  min: number;
+  max: number;
+  state: 'active' | 'idle' | 'paused' | 'fallback' | 'notReady' | 'unknown';
+  /** The number of Pods that it keeps while it is paused, if someone set one. */
+  pausedAt: number | null;
+  problem: string | null;
+  triggers: string[];
+}
+
 export interface GpuWorkload {
   target: ResourceRef;
   health: HealthStatus;
@@ -635,6 +646,8 @@ export interface GpuWorkload {
   server: string | null;
   loadFailure: string | null;
   gitopsOwner: GitOpsOwner | null;
+  /** The KEDA object that sets its number of Pods. */
+  scaler: WorkloadScaler | null;
   /** `null` if the Pods could not be read. */
   pods: WorkloadPods | null;
 }

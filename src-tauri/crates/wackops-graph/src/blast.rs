@@ -6,7 +6,7 @@ use crate::gpu_room::GpuNeed;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use wackops_domain::{
     AffectedObject, BlastRadius, GpuCounts, GpuFacts, HealthStatus, OwnerRefSummary, ResourceRef,
-    ResourceSummary, Rollout, UseKind,
+    ResourceSummary, Rollout, ScalerState, UseKind,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -599,6 +599,17 @@ impl<'a> Radius<'a> {
             _ => return,
         };
         for scaler in self.all.iter().filter(|r| scales(r, self.target)) {
+            // KEDA also starts Pods from 0, and a paused one leaves the number as it is
+            let effect = match (&scaler.gpu, self.change) {
+                (Some(GpuFacts::Scaler(facts)), Change::Pods { .. }) => {
+                    let is_off = facts.state == ScalerState::Paused && facts.paused_at.is_none();
+                    match is_off {
+                        true => "Is paused, so it does not change the number of Pods now.",
+                        false => "Sets the number of Pods itself, so it can undo this change.",
+                    }
+                }
+                _ => effect,
+            };
             self.add(scaler, effect, false);
         }
     }
@@ -714,7 +725,7 @@ mod tests {
     use super::*;
     use crate::gpu_warning;
     use crate::tests::make_resource;
-    use wackops_domain::{PodGpuFacts, Use};
+    use wackops_domain::{PodGpuFacts, ScalerFacts, Use};
 
     const RESTART: Change = Change::Pods {
         scale_to: None,
@@ -860,6 +871,31 @@ mod tests {
         );
         let (_, effects) = run(&all, "Deployment", "api", scale(1));
         assert!(effect_on(&effects, "HorizontalPodAutoscaler/api").contains("can undo this"));
+        let (_, effects) = run(&all, "Deployment", "api", scale(0));
+        assert!(effect_on(&effects, "HorizontalPodAutoscaler/api").contains("Stops scaling"));
+
+        // KEDA starts Pods again, unless it is paused
+        for (state, paused_at, expected) in [
+            (ScalerState::Idle, None, "can undo this"),
+            (ScalerState::Paused, Some(2), "can undo this"),
+            (ScalerState::Paused, None, "Is paused"),
+        ] {
+            let scaler = find(&mut all, "HorizontalPodAutoscaler");
+            scaler.gpu = Some(GpuFacts::Scaler(ScalerFacts {
+                min: 0,
+                max: 4,
+                state,
+                paused_at,
+                problem: None,
+                triggers: Vec::new(),
+            }));
+            let (_, effects) = run(&all, "Deployment", "api", scale(0));
+            let effect = effect_on(&effects, "HorizontalPodAutoscaler/api");
+            assert!(effect.contains(expected), "{effect}");
+            let (_, effects) = run(&all, "Deployment", "api", Change::Delete);
+            let effect = effect_on(&effects, "HorizontalPodAutoscaler/api");
+            assert!(effect.contains("nothing left to scale"), "{effect}");
+        }
     }
 
     #[test]

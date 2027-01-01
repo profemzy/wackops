@@ -1,5 +1,6 @@
 //! Works out who holds the GPUs, who waits for them and which AI services run on them.
 
+use crate::gpu_incidents::deployment_of;
 use std::collections::{BTreeMap, BTreeSet};
 use wackops_domain::{
     AI_SERVICE_KINDS, AiServiceCount, AiServiceKind, ContextId, FindingCategory, FindingEvidence,
@@ -7,6 +8,7 @@ use wackops_domain::{
     GpuPlatformPod, GpuPod, GpuPodDetails, GpuSharing, GpuSlots, GpuSummary, GpuTotals, GpuUnit,
     GpuWorkload, HealthStatus, IncidentFinding, LONGEST_PLAUSIBLE_LOAD_SECONDS, PodGpuFacts,
     ResourceRef, ResourceSummary, StartStep, StartStepState, WaitingGpuPods, WorkloadPods,
+    WorkloadScaler,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -258,6 +260,81 @@ pub fn build_gpu_overview(
     }
 }
 
+/// Names the KEDA object of each workload, and adds the workloads that it scaled to 0. `workloads`
+/// are the Deployments and StatefulSets in scope.
+pub fn add_scaling(
+    overview: &mut GpuOverview,
+    pods: PodsRead<'_>,
+    services: &[ResourceSummary],
+    scalers: &[ResourceSummary],
+    workloads: &[ResourceSummary],
+) {
+    let pods = pods.items().unwrap_or_default();
+    let scaler_of = |object: &ResourceSummary, kind: &str, name: &str| {
+        scalers.iter().find(|scaler| {
+            let target = scaler.relations.scale_target.as_ref();
+            scaler.resource_ref.namespace == object.resource_ref.namespace
+                && target.is_some_and(|(k, n)| k == kind && n == name)
+        })
+    };
+    let of_itself = |o: &ResourceSummary| scaler_of(o, &o.resource_ref.kind, &o.resource_ref.name);
+    let of_pod = |pod: &ResourceSummary| {
+        let (kind, name) = match deployment_of(pod) {
+            Some((name, _)) => ("Deployment", name),
+            None => {
+                let mut owners = pod.owner_refs.iter();
+                let set = owners.find(|o| o.kind == "StatefulSet")?;
+                ("StatefulSet", set.name.as_str())
+            }
+        };
+        scaler_of(pod, kind, name)
+    };
+    for row in &mut overview.workloads {
+        let is_row = |o: &&ResourceSummary| o.resource_ref.uid == row.target.uid;
+        let found = match services.iter().find(is_row) {
+            Some(service) => {
+                let own_pods = pods.iter().filter(|p| belongs_to(p, service));
+                let own_workloads = workloads.iter().filter(|w| belongs_to(w, service));
+                let of_pods = own_pods.filter_map(of_pod).next();
+                of_itself(service)
+                    .or(of_pods)
+                    .or_else(|| own_workloads.filter_map(of_itself).next())
+            }
+            None => pods.iter().find(is_row).and_then(of_pod),
+        };
+        row.scaler = found.and_then(workload_scaler);
+    }
+    let at_zero = workloads.iter().filter(|w| {
+        w.replicas_desired == Some(0) && !services.iter().any(|service| belongs_to(w, service))
+    });
+    overview.workloads.extend(at_zero.filter_map(|workload| {
+        let Some(GpuFacts::Template { requests, server }) = &workload.gpu else {
+            return None;
+        };
+        let scaler = workload_scaler(of_itself(workload)?)?;
+        (!requests.is_empty() || server.is_some()).then(|| GpuWorkload {
+            target: workload.resource_ref.clone(),
+            health: HealthStatus::Info,
+            status_label: "Scaled to 0".into(),
+            server: server.clone(),
+            load_failure: None,
+            gitops_owner: workload.gitops_owner(),
+            scaler: Some(scaler),
+            pods: Some(summarize_pods(&[])),
+        })
+    }));
+}
+
+fn workload_scaler(scaler: &ResourceSummary) -> Option<WorkloadScaler> {
+    let Some(GpuFacts::Scaler(facts)) = &scaler.gpu else {
+        return None;
+    };
+    Some(WorkloadScaler {
+        name: scaler.resource_ref.name.clone(),
+        facts: facts.clone(),
+    })
+}
+
 fn gpu_pod(pod: &ResourceSummary, facts: &PodGpuFacts, service: Option<String>) -> GpuPod {
     GpuPod {
         target: pod.resource_ref.clone(),
@@ -488,6 +565,7 @@ fn service_row(service: &ResourceSummary, pods: Option<&[ResourceSummary]>) -> G
             .find_map(|(_, facts)| facts.server.clone()),
         load_failure,
         gitops_owner: service.gitops_owner(),
+        scaler: None,
         pods: own.map(|own| summarize_pods(&own)),
     }
 }
@@ -535,6 +613,7 @@ fn pod_row(pod: &ResourceSummary, facts: &PodGpuFacts) -> GpuWorkload {
         server: facts.server.clone(),
         load_failure: None,
         gitops_owner: pod.gitops_owner(),
+        scaler: None,
         pods: Some(summarize_pods(&[(pod, facts)])),
     }
 }

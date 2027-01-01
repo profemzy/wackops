@@ -6,7 +6,9 @@ use wackops_domain::{
     GpuOverview, NamespaceScope, RequestState, ResourceRef, ResourceSummary, ScopedResponse,
     UnreadSource,
 };
-use wackops_graph::{PodsRead, build_gpu_overview, describe_gpu_node, describe_gpu_pod};
+use wackops_graph::{
+    PodsRead, add_scaling, build_gpu_overview, describe_gpu_node, describe_gpu_pod,
+};
 use wackops_kube::KubeError;
 use wackops_kube::client::{get_resource_summary, list_pods_on_node};
 
@@ -24,6 +26,14 @@ fn is_ai_service(kind: &ApiResourceDescriptor) -> bool {
     known.any(|known| known.group == kind.group && known.kind == kind.kind)
 }
 
+fn is_scaler(kind: &ApiResourceDescriptor) -> bool {
+    (kind.group.as_str(), kind.kind.as_str()) == ("keda.sh", "ScaledObject")
+}
+
+fn is_scaled(kind: &ApiResourceDescriptor) -> bool {
+    kind.group == "apps" && matches!(kind.kind.as_str(), "Deployment" | "StatefulSet")
+}
+
 impl WackOpsEngine {
     pub async fn get_gpu_overview(
         &self,
@@ -33,7 +43,7 @@ impl WackOpsEngine {
     ) -> ScopedResponse<GpuOverview> {
         let start = Instant::now();
         let all = NamespaceScope::AllNamespaces;
-        let (nodes, pods, (services, unread_services)) = tokio::join!(
+        let (nodes, pods, (services, unread_services, (scalers, workloads, unread_scaling))) = tokio::join!(
             self.list_resources(
                 context_id,
                 generation,
@@ -45,13 +55,26 @@ impl WackOpsEngine {
             self.list_resources(context_id, generation, "pods", Some("v1"), &all),
             async {
                 let kinds = self.list_api_resources(context_id, generation).await;
-                match kinds.data {
-                    Some(kinds) => {
-                        self.list_ai_services(&kinds, context_id, generation, scope)
-                            .await
+                let Some(kinds) = kinds.data else {
+                    let unread = vec![unread("AI services", kinds.error)];
+                    return (Vec::new(), unread, Default::default());
+                };
+                let list = async |is_wanted: fn(&ApiResourceDescriptor) -> bool| {
+                    let wanted = kinds.iter().filter(|d| is_wanted(d));
+                    self.list_installed(wanted, context_id, generation, scope)
+                        .await
+                };
+                let scaling = async {
+                    let (scalers, mut failed) = list(is_scaler).await;
+                    if scalers.is_empty() {
+                        return (scalers, Vec::new(), failed);
                     }
-                    None => (Vec::new(), vec![unread("AI services", kinds.error)]),
-                }
+                    let (workloads, unread) = list(is_scaled).await;
+                    failed.extend(unread);
+                    (scalers, workloads, failed)
+                };
+                let ((services, failed), scaling) = tokio::join!(list(is_ai_service), scaling);
+                (services, failed, scaling)
             },
         );
         // Without access to all namespaces, the one in scope still shows its own workloads
@@ -71,6 +94,7 @@ impl WackOpsEngine {
         let mut overview = build_gpu_overview(nodes.data.as_deref(), read, &services, |pod| {
             scope.matches_namespace(pod.resource_ref.namespace.as_deref())
         });
+        add_scaling(&mut overview, read, &services, &scalers, &workloads);
         if !is_current(nodes.state) {
             overview.unread.push(unread("Nodes", nodes.error.clone()));
         }
@@ -84,6 +108,7 @@ impl WackOpsEngine {
         }
         overview.services_complete = unread_services.is_empty();
         overview.unread.extend(unread_services);
+        overview.unread.extend(unread_scaling);
 
         let duration_ms = start.elapsed().as_millis() as u64;
         let pods: &Listed = scoped_pods.as_ref().unwrap_or(&pods);
@@ -261,15 +286,14 @@ impl WackOpsEngine {
     }
 
     /// Reads only kinds that the cluster has, so clusters without them get no failing request.
-    async fn list_ai_services(
+    async fn list_installed(
         &self,
-        kinds: &[ApiResourceDescriptor],
+        kinds: impl Iterator<Item = &ApiResourceDescriptor>,
         context_id: &ContextId,
         generation: Generation,
         scope: &NamespaceScope,
     ) -> (Vec<ResourceSummary>, Vec<UnreadSource>) {
-        let installed = kinds.iter().filter(|d| is_ai_service(d));
-        let lists = join_all(installed.map(async |d| {
+        let lists = join_all(kinds.map(async |d| {
             let list = self
                 .list_resources(
                     context_id,
@@ -283,15 +307,15 @@ impl WackOpsEngine {
         }))
         .await;
 
-        let mut services = Vec::new();
+        let mut objects = Vec::new();
         let mut failed = Vec::new();
         for (kind, list) in lists {
             if !is_current(list.state) {
                 failed.push(unread(kind, list.error));
             }
-            services.extend(list.data.unwrap_or_default());
+            objects.extend(list.data.unwrap_or_default());
         }
-        (services, failed)
+        (objects, failed)
     }
 }
 
@@ -307,7 +331,8 @@ mod tests {
     use wackops_domain::{
         AiServiceCount, FindingCategory, FindingSeverity, GpuLive, GpuNode, GpuSharing, GpuSummary,
         GpuTotals, GpuUnit, GpuWorkload, HealthStatus, IncidentFinding, MutationKind,
-        MutationRequest, StartStep, StartStepKind, StartStepState, WaitingGpuPods,
+        MutationRequest, ScalerState, SimulatedChange, StartStep, StartStepKind, StartStepState,
+        WaitingGpuPods,
     };
 
     /// An API server with these objects. Any other path is not found, except that `denied` ones
@@ -322,6 +347,7 @@ mod tests {
         /// In the namespace `ai`.
         deployments: Option<Vec<Value>>,
         replica_sets: Option<Vec<Value>>,
+        scalers: Option<Vec<Value>>,
         denied: Vec<&'static str>,
         /// What the exporter in each of these Pods answers. It never answers if this is empty.
         metrics: HashMap<&'static str, String>,
@@ -366,6 +392,13 @@ mod tests {
                     "nimservices",
                     "NIMService",
                     &self.nim_services,
+                ),
+                (
+                    "keda.sh",
+                    "v1alpha1",
+                    "scaledobjects",
+                    "ScaledObject",
+                    &self.scalers,
                 ),
                 ("apps", "v1", "deployments", "Deployment", &self.deployments),
                 (
@@ -416,8 +449,11 @@ mod tests {
                 if let Some(items) = items {
                     answers.insert(format!("/apis/{group}/{version}/{plural}"), list(items));
                 }
-                if let Some(items) = items.as_ref().filter(|_| *group == "apps") {
-                    let path = format!("/apis/apps/v1/namespaces/ai/{plural}");
+                if let Some(items) = items
+                    .as_ref()
+                    .filter(|_| matches!(*group, "apps" | "keda.sh"))
+                {
+                    let path = format!("/apis/{group}/{version}/namespaces/ai/{plural}");
                     for item in items {
                         let name = item["metadata"]["name"].as_str().unwrap();
                         answers.insert(format!("{path}/{name}"), item.clone());
@@ -713,6 +749,149 @@ mod tests {
         let source = Some("StatefulSet ai/notebook");
         assert_eq!(owner("notebook-0"), argo("lab", source));
         assert_eq!(owner("by-hand"), None);
+    }
+
+    #[tokio::test]
+    async fn shows_what_keda_scales() {
+        let deployment = |name: &str, replicas: i64, container: Value| {
+            json!({
+                "metadata": { "name": name, "namespace": "ai", "uid": format!("deploy-{name}") },
+                "spec": { "replicas": replicas, "template": { "spec": { "containers": [container] } } }
+            })
+        };
+        let scaler = |name: &str, target: &str, active: &str| {
+            json!({
+                "metadata": { "name": name, "namespace": "ai", "uid": format!("scaler-{name}") },
+                "spec": {
+                    "scaleTargetRef": { "name": target }, "maxReplicaCount": 4,
+                    "triggers": [{ "type": "prometheus" }]
+                },
+                "status": { "conditions": [
+                    { "type": "Ready", "status": "True" }, { "type": "Active", "status": active }
+                ] }
+            })
+        };
+        let gpu = json!({ "name": "main", "image": "example/app:1", "resources": { "limits": gpus("2") } });
+        let server = json!({ "name": "main", "image": "ghcr.io/ggml-org/llama.cpp:server" });
+        let web = json!({ "name": "main", "image": "example/web:1" });
+        let mut served = deployment("chat-predictor", 0, gpu.clone());
+        served["metadata"]["labels"] = json!({ "serving.kserve.io/inferenceservice": "chat" });
+        let mut managed = deployment("whisper", 0, gpu.clone());
+        managed["metadata"]["annotations"] =
+            json!({ "argocd.argoproj.io/tracking-id": "models:apps/Deployment:ai/whisper" });
+        let mut of_set = pod("ai", "rank-0", "gpu-1", gpus("1"));
+        of_set["metadata"]["ownerReferences"] = json!([{
+            "apiVersion": "apps/v1", "kind": "StatefulSet", "controller": true, "name": "rank", "uid": "set-rank"
+        }]);
+        let of_kind = |kind: &str, mut scaler: Value| {
+            scaler["spec"]["scaleTargetRef"]["kind"] = json!(kind);
+            scaler
+        };
+        let cluster = |denied| Cluster {
+            services: Some(vec![
+                service("busy", json!({})),
+                service("chat", json!({})),
+                service("direct", json!({})),
+                service("other", json!({})),
+            ]),
+            deployments: Some(vec![
+                served.clone(),
+                managed.clone(),
+                deployment("llama", 0, server.clone()),
+                deployment("web", 0, web.clone()),
+                deployment("unscaled", 0, gpu.clone()),
+                deployment("embed", 1, gpu.clone()),
+            ]),
+            scalers: Some(vec![
+                scaler("for-chat", "chat-predictor", "False"),
+                scaler("for-whisper", "whisper", "False"),
+                scaler("for-llama", "llama", "False"),
+                scaler("for-web", "web", "False"),
+                scaler("for-embed", "embed", "True"),
+                scaler("for-busy", "busy-predictor", "True"),
+                of_kind("StatefulSet", scaler("for-set", "rank", "True")),
+                of_kind("InferenceService", scaler("for-direct", "direct", "True")),
+            ]),
+            denied,
+            ..gpu_cluster(vec![
+                of_deployment(pod("ai", "embed-v1-x", "gpu-1", gpus("1")), "embed", "v1"),
+                of_deployment(
+                    pod("payments", "embed-v2-x", "gpu-1", gpus("1")),
+                    "embed",
+                    "v2",
+                ),
+                of_deployment(pod("ai", "rank-v3-x", "gpu-1", gpus("1")), "rank", "v3"),
+                of_deployment(predictor("busy", "gpu-1"), "busy-predictor", "v4"),
+                of_set.clone(),
+            ])
+        };
+        let connected = cluster(vec![]).connect().await;
+        let overview = connected.overview(&NamespaceScope::AllNamespaces).await;
+        let mut shown: Vec<_> = overview.workloads.iter().collect();
+        shown.sort_by_key(|w| &w.target.name);
+        let shown: Vec<_> = shown
+            .iter()
+            .map(|w| {
+                let scaler = w.scaler.as_ref().map(|s| (s.name.as_str(), s.facts.state));
+                (w.target.name.as_str(), scaler)
+            })
+            .collect();
+        let idle = |name| Some((name, ScalerState::Idle));
+        let active = |name| Some((name, ScalerState::Active));
+        assert_eq!(
+            shown,
+            [
+                ("busy", active("for-busy")),
+                ("chat", idle("for-chat")),
+                ("direct", active("for-direct")),
+                ("embed-v1-x", active("for-embed")),
+                ("embed-v2-x", None),
+                ("llama", idle("for-llama")),
+                ("other", None),
+                ("rank-0", active("for-set")),
+                ("rank-v3-x", None),
+                ("whisper", idle("for-whisper")),
+            ]
+        );
+        let whisper = workload(&overview, "whisper");
+        assert_eq!(whisper.status_label, "Scaled to 0");
+        assert_eq!(whisper.pods.as_ref().unwrap().total, 0);
+        let owner = whisper.gitops_owner.as_ref().unwrap();
+        assert_eq!(owner.app.as_deref(), Some("models"));
+        let facts = &whisper.scaler.as_ref().unwrap().facts;
+        assert_eq!((facts.min, facts.max), (0, 4));
+        assert!(overview.unread.is_empty() && overview.services_complete);
+
+        let change = SimulatedChange::ScaleToZero;
+        let radius = connected
+            .engine
+            .simulate_change(&whisper.target, change)
+            .await
+            .unwrap();
+        let affected = radius.affected.iter();
+        let affected: Vec<_> = affected.map(|a| a.resource.name.as_str()).collect();
+        assert_eq!(affected, ["for-whisper"]);
+
+        // Without KEDA, no Deployments are read
+        let deployments = "/apis/apps/v1/deployments".to_string();
+        assert!(connected.requests.lock().unwrap().contains(&deployments));
+        let mut without = cluster(vec![]);
+        without.scalers = None;
+        let connected = without.connect().await;
+        let overview = connected.overview(&NamespaceScope::AllNamespaces).await;
+        assert!(overview.workloads.iter().all(|w| w.scaler.is_none()));
+        assert!(!connected.requests.lock().unwrap().contains(&deployments));
+
+        for (path, kind) in [
+            ("/apis/keda.sh/v1alpha1/scaledobjects", "ScaledObject"),
+            ("/apis/apps/v1/deployments", "Deployment"),
+        ] {
+            let connected = cluster(vec![path]).connect().await;
+            let overview = connected.overview(&NamespaceScope::AllNamespaces).await;
+            let unread: Vec<_> = overview.unread.iter().map(|u| &u.resource).collect();
+            assert_eq!(unread, [kind]);
+            assert!(overview.services_complete, "{kind}");
+        }
     }
 
     #[tokio::test]

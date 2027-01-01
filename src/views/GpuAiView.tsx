@@ -11,6 +11,7 @@ import { useGpuLive, type GpuLiveState } from '@/components/useGpuLive';
 import {
   describeFree,
   describeNode,
+  describeScaler,
   describeWaiting,
   listRequests,
   partNoun,
@@ -28,6 +29,7 @@ import type {
   NamespaceScope,
   RequestState,
   ResourceRef,
+  WorkloadScaler,
 } from '@/types/ipc';
 import { allowsNumericCount, gitOpsDriftWarning, gitOpsOwnerName, scopeLabel } from '@/types/ipc';
 
@@ -104,6 +106,15 @@ function NodeCard({
   );
 }
 
+function Scaler({ scaler }: { scaler: WorkloadScaler }) {
+  const { text, detail } = describeScaler(scaler);
+  return (
+    <div className={`gpu-cell-sub${scaler.state === 'notReady' ? ' danger' : ''}`} title={detail}>
+      {text}
+    </div>
+  );
+}
+
 const WORKLOAD_COLUMNS: ColumnDef<GpuWorkload>[] = [
   {
     id: 'name',
@@ -167,16 +178,20 @@ const WORKLOAD_COLUMNS: ColumnDef<GpuWorkload>[] = [
           <div className="gpu-cell-sub mono" title={w.pods.nodes.join(', ')}>
             {w.pods.nodes.length > 1 ? plural(w.pods.nodes.length, 'node') : w.pods.nodes[0]}
           </div>
+          {w.scaler && <Scaler scaler={w.scaler} />}
         </>
       ) : (
-        '--'
+        <>--{w.scaler && <Scaler scaler={w.scaler} />}</>
       ),
   },
   {
     id: 'start',
     header: 'Last start',
     width: '26%',
-    render: (w) => (w.pods ? <StartTimeline start={w.pods.start} /> : '--'),
+    render: (w) => {
+      if (!w.pods) return '--';
+      return w.pods.total > 0 ? <StartTimeline start={w.pods.start} /> : 'No Pods';
+    },
   },
 ];
 
