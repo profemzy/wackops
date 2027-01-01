@@ -1,9 +1,15 @@
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, Transaction, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OpenFlags, Transaction, TransactionBehavior,
+    backup::{Backup, StepResult},
+    params,
+};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Duration;
 use thiserror::Error;
+use uuid::Uuid;
 use wackops_diagnostics::redact_text;
 use wackops_domain::{
     ActivityEntry, AiAuthMode, AiContextEgressPolicy, AiContextPolicyEntry, AiEndpointClass,
@@ -14,6 +20,10 @@ use wackops_domain::{
 
 const SCHEMA_VERSION: i32 = 4;
 const MAX_ACTIVITY_ROWS: usize = 2000;
+const DB_FILE: &str = "wackops.db";
+/// Used before the product was renamed.
+const LEGACY_DB_FILE: &str = "isakoso.db";
+const IMPORT_PREFIX: &str = "wackops.import-";
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -23,6 +33,12 @@ pub enum StorageError {
     Io(#[from] std::io::Error),
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("The database from before the rename is locked by another program")]
+    LegacyLocked,
+    #[error("The AI profiles were changed in the old app while they were copied")]
+    LegacyChanged,
+    #[error("Could not copy an AI key: {0}")]
+    KeyImport(String),
     #[error("Storage lock poisoned")]
     LockPoisoned,
 }
@@ -33,9 +49,109 @@ pub struct AppStorage {
 }
 
 impl AppStorage {
+    /// Starts from a copy of the database from before the rename, if there is one and no newer
+    /// database exists. Returns whether it was copied. A failed copy is an error, because an empty
+    /// database would stop every later start from trying again.
+    ///
+    /// `import_key` takes over the API key of a copied AI profile. It runs before the copy counts
+    /// as done, so a profile never ends up with a key for another server.
+    pub fn open_or_import(
+        data_dir: &Path,
+        legacy_data_dir: &Path,
+        import_key: &dyn Fn(&str) -> Result<(), String>,
+    ) -> Result<(Self, bool), StorageError> {
+        fs::create_dir_all(data_dir)?;
+        let imported = Self::import(
+            &legacy_data_dir.join(LEGACY_DB_FILE),
+            &data_dir.join(DB_FILE),
+            import_key,
+        )?;
+        Ok((Self::open(data_dir)?, imported))
+    }
+
+    fn import(
+        legacy: &Path,
+        db_path: &Path,
+        import_key: &dyn Fn(&str) -> Result<(), String>,
+    ) -> Result<bool, StorageError> {
+        if db_path.exists() {
+            Self::remove_unfinished_imports(db_path);
+            return Ok(false);
+        }
+        if !legacy.exists() {
+            return Ok(false);
+        }
+        // Built next to the final file and then renamed, so a crash cannot leave half a database
+        let partial = db_path.with_file_name(format!("{IMPORT_PREFIX}{}", Uuid::new_v4()));
+        let result = Self::copy_database(legacy, &partial, import_key)
+            .and_then(|()| fs::rename(&partial, db_path).map_err(Into::into));
+        if let Err(err) = result {
+            let _ = fs::remove_file(&partial);
+            // Another window may have imported it in the meantime
+            return if db_path.exists() {
+                Ok(false)
+            } else {
+                Err(err)
+            };
+        }
+        Ok(true)
+    }
+
+    /// A crash can leave one behind, and it may hold output that later schema versions erase.
+    fn remove_unfinished_imports(db_path: &Path) {
+        let Some(files) = db_path.parent().and_then(|dir| fs::read_dir(dir).ok()) else {
+            return;
+        };
+        for file in files.flatten() {
+            if file
+                .file_name()
+                .to_string_lossy()
+                .starts_with(IMPORT_PREFIX)
+            {
+                let _ = fs::remove_file(file.path());
+            }
+        }
+    }
+
+    fn profiles_with_key(conn: &Connection) -> rusqlite::Result<Vec<(String, String)>> {
+        if !conn.table_exists(None, "ai_profiles")? {
+            return Ok(Vec::new());
+        }
+        conn.prepare("SELECT id, base_url FROM ai_profiles WHERE has_api_key = 1 ORDER BY id")?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect()
+    }
+
+    fn copy_database(
+        from: &Path,
+        to: &Path,
+        import_key: &dyn Fn(&str) -> Result<(), String>,
+    ) -> Result<(), StorageError> {
+        let source = Connection::open_with_flags(
+            from,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        source.busy_timeout(Duration::from_secs(2))?;
+        let mut target = Connection::open(to)?;
+        // All in one step, because retrying a locked source has no time limit
+        if Backup::new(&source, &mut target)?.step(-1)? != StepResult::Done {
+            return Err(StorageError::LegacyLocked);
+        }
+        let profiles = Self::profiles_with_key(&target)?;
+        target.close().map_err(|(_, err)| err)?;
+        for (id, _) in &profiles {
+            import_key(id).map_err(StorageError::KeyImport)?;
+        }
+        // The old app may be open and have moved a profile to another server in the meantime
+        if Self::profiles_with_key(&source)? != profiles {
+            return Err(StorageError::LegacyChanged);
+        }
+        Ok(())
+    }
+
     pub fn open(data_dir: &Path) -> Result<Self, StorageError> {
         fs::create_dir_all(data_dir)?;
-        let db_path = data_dir.join("isakoso.db");
+        let db_path = data_dir.join(DB_FILE);
         let conn = Connection::open(&db_path)?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
@@ -627,7 +743,143 @@ fn row_to_activity(row: &rusqlite::Row<'_>) -> Result<ActivityEntry, rusqlite::E
 #[cfg(test)]
 mod tests {
     use super::*;
-    use uuid::Uuid;
+
+    #[test]
+    fn data_from_before_the_rename_is_copied_once_and_left_in_place() {
+        let root = std::env::temp_dir().join(format!("wackops-import-{}", Uuid::new_v4()));
+        let (old_dir, new_dir) = (root.join("old"), root.join("new"));
+        fs::create_dir_all(&old_dir).unwrap();
+        let legacy = old_dir.join(LEGACY_DB_FILE);
+        let with_zoom = |zoom_percent| UserPreferences {
+            zoom_percent,
+            ..Default::default()
+        };
+
+        // The old app is still open, so its last changes are only in the write-ahead log
+        let old_app = AppStorage::open(&root.join("made-by-old-app")).unwrap();
+        old_app.save_preferences(&with_zoom(130)).unwrap();
+        old_app
+            .conn
+            .lock()
+            .unwrap()
+            .execute("VACUUM INTO ?1", [legacy.to_str().unwrap()])
+            .unwrap();
+        let old_app = Connection::open(&legacy).unwrap();
+        old_app
+            .execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 UPDATE preferences SET value_json = replace(value_json, '130', '140');",
+            )
+            .unwrap();
+        assert!(old_dir.join("isakoso.db-wal").metadata().unwrap().len() > 0);
+
+        let (store, imported) =
+            AppStorage::open_or_import(&new_dir, &old_dir, &|_| Ok(())).unwrap();
+        assert!(imported);
+        assert_eq!(store.load_preferences().unwrap().zoom_percent, 140);
+        store.save_preferences(&with_zoom(90)).unwrap();
+        drop(store);
+
+        let (store, imported) =
+            AppStorage::open_or_import(&new_dir, &old_dir, &|_| Ok(())).unwrap();
+        assert!(!imported, "newer data must not be replaced");
+        assert_eq!(store.load_preferences().unwrap().zoom_percent, 90);
+        drop(store);
+
+        let kept: String = old_app
+            .query_row("SELECT value_json FROM preferences", [], |row| row.get(0))
+            .unwrap();
+        assert!(kept.contains("140"), "{kept}");
+        let leftovers = fs::read_dir(&new_dir)
+            .unwrap()
+            .filter(|f| {
+                let name = f.as_ref().unwrap().file_name();
+                name.to_string_lossy().contains("import-")
+            })
+            .count();
+        assert_eq!(leftovers, 0);
+        drop(old_app);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_copy_only_counts_with_the_right_keys() {
+        let root = std::env::temp_dir().join(format!("wackops-import-{}", Uuid::new_v4()));
+        let (old_dir, new_dir) = (root.join("old"), root.join("new"));
+        drop(AppStorage::open(&old_dir).unwrap());
+        let legacy = old_dir.join(LEGACY_DB_FILE);
+        fs::rename(old_dir.join(DB_FILE), &legacy).unwrap();
+        let old_app = Connection::open(&legacy).unwrap();
+        old_app
+            .execute_batch(
+                "INSERT INTO ai_profiles (id, name, preset, base_url, endpoint_class, model,
+                    auth_mode_json, proxy_mode_json, structured_output_mode, has_api_key,
+                    created_at, updated_at)
+                 VALUES ('keyed', '', '', 'https://a', '', '', '', '', '', 1, '', ''),
+                        ('no-key', '', '', 'https://a', '', '', '', '', '', 0, '', '');",
+            )
+            .unwrap();
+        let files = || fs::read_dir(&new_dir).unwrap().count();
+
+        let fails = |_: &str| Err("locked".to_string());
+        assert!(AppStorage::open_or_import(&new_dir, &old_dir, &fails).is_err());
+        assert_eq!(files(), 0, "the next start must try again");
+
+        let moved_meanwhile = |_: &str| {
+            old_app
+                .execute("UPDATE ai_profiles SET base_url = 'https://b'", [])
+                .unwrap();
+            Ok(())
+        };
+        assert!(AppStorage::open_or_import(&new_dir, &old_dir, &moved_meanwhile).is_err());
+        assert_eq!(files(), 0);
+
+        let keys = Mutex::new(Vec::new());
+        let import = |id: &str| {
+            assert!(!new_dir.join(DB_FILE).exists(), "keys come first");
+            keys.lock().unwrap().push(id.to_string());
+            Ok(())
+        };
+        for _ in 0..2 {
+            AppStorage::open_or_import(&new_dir, &old_dir, &import).unwrap();
+        }
+        assert_eq!(*keys.lock().unwrap(), ["keyed"]);
+        drop(old_app);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_failed_copy_is_tried_again_at_the_next_start() {
+        let root = std::env::temp_dir().join(format!("wackops-import-{}", Uuid::new_v4()));
+        let (old_dir, new_dir) = (root.join("old"), root.join("new"));
+        fs::create_dir_all(&old_dir).unwrap();
+        let files = || fs::read_dir(&new_dir).unwrap().count();
+        let legacy = Connection::open(old_dir.join(LEGACY_DB_FILE)).unwrap();
+        legacy
+            .execute_batch("CREATE TABLE t (x); BEGIN EXCLUSIVE;")
+            .unwrap();
+        // Another program keeps it locked: this must end, because there is no window yet
+        assert!(AppStorage::open_or_import(&new_dir, &old_dir, &|_| Ok(())).is_err());
+        assert_eq!(files(), 0);
+
+        legacy.execute_batch("COMMIT").unwrap();
+        assert!(
+            AppStorage::open_or_import(&new_dir, &old_dir, &|_| Ok(()))
+                .unwrap()
+                .1
+        );
+
+        // Left behind by a crash
+        let partial = new_dir.join(format!("{IMPORT_PREFIX}1"));
+        fs::write(&partial, "x").unwrap();
+        assert!(
+            !AppStorage::open_or_import(&new_dir, &old_dir, &|_| Ok(()))
+                .unwrap()
+                .1
+        );
+        assert!(!partial.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn activity_redacts_secrets_before_persisting() {
@@ -739,7 +991,7 @@ mod tests {
     fn migrates_v1_database_idempotently_with_no_api_key_column() {
         let tmp = std::env::temp_dir().join(format!("wackops-sqlv2-{}", Uuid::new_v4()));
         fs::create_dir_all(&tmp).unwrap();
-        let db_path = tmp.join("isakoso.db");
+        let db_path = tmp.join(DB_FILE);
         {
             let conn = Connection::open(&db_path).unwrap();
             conn.execute_batch(

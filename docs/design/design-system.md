@@ -1,9 +1,8 @@
-# Ìṣàkóso Design System, UX Information Architecture, and Accessibility Specification
+# WackOps Design System, UX Information Architecture, and Accessibility Specification
 
 ## 1. Product Identity and Visual Direction
 
-Ìṣàkóso is a Windows desktop Kubernetes operations console whose official display title string is `Ìṣàkóso — Management / Operations`.
-The Yoruba word Ìṣàkóso carries the meaning of governance, management, and disciplined operational stewardship.
+WackOps is a Windows desktop Kubernetes operations console whose official display title string is `WackOps - Kubernetes & AI Operations`.
 The visual language is named **Warm Precision**.
 Warm Precision pairs tactile architectural calm with high-density engineering clarity so on-call operators can inspect complex clusters for hours without glare, visual fatigue, or ambiguous state signals.
 
@@ -16,7 +15,7 @@ Core visual principles govern every screen and component:
 
 ## 2. Brand Mark Specification
 
-The canonical geometric brand mark lives at `assets/brand/isakoso-mark.svg` using a `512x512` `viewBox`.
+The canonical geometric brand mark lives at `assets/brand/wackops-mark.svg` using a `512x512` `viewBox`.
 The mark depicts a precision operations dial and compass encircled by four structured cardinal control nodes inside a rounded deep teal-navy (`#122630`) instrument housing framed by a warm copper-brass (`#E09A60` to `#B86B35`) bezel.
 The North control node is anchored in warm brass (`#D68C50`) with a warm porcelain center, while the East, South, and West control nodes use crisp warm porcelain (`#F7F5F0`) squares with recessed sockets.
 A faceted compass pointer aligns to the 45-degree North-East calibration index to signify active directional stewardship rather than passive monitoring.
@@ -24,7 +23,7 @@ A faceted compass pointer aligns to the 45-degree North-East calibration index t
 | Usage Context | Minimum Size | Silhouette Contrast Check | Notes |
 | --- | --- | --- | --- |
 | Windows Taskbar / Titlebar Icon | 16px x 16px | `#122630` housing on `#F3F3F3` light taskbar = 14.06:1; `#D68C50` rim on `#202020` dark taskbar = 5.99:1 | Export clean `.ico` mipmaps at 16, 24, 32, 48, 64, 128, and 256px |
-| Left Navigation Rail Lockup | 28px x 28px | `#D68C50` rim on `#10232C` rail = 5.95:1 | Pair with `Ìṣàkóso` wordmark in `#F2EFE9` with 10px gap |
+| Left Navigation Rail Lockup | 28px x 28px | `#D68C50` rim on `#10232C` rail = 5.95:1 | Pair with `WackOps` wordmark in `#F2EFE9` with 10px gap |
 | Start Menu / Installer / About | 64px to 256px | `#122630` on `#F7F5F0` canvas = 14.32:1; `#D68C50` on `#0E1518` canvas = 6.78:1 | Maintain minimum clearspace equal to 12.5% of mark width on all sides |
 
 Do not apply drop shadows, neon outer glows, perspective skews, or text overlays on top of the brand mark.
@@ -101,13 +100,13 @@ The Read-Only and Write Mode switch in the top command bar is a primary operatio
 | `Read-Only` (default) | Closed padlock (`Lock`) | `#1D4454` text on `#E4EEF2` pill (8.87:1) with `#1D4454` 1px border | `#B5D5E2` text on `#162A33` pill (9.61:1) with `#469EC7` 1px border | Neutral command bar top border; mutating actions visibly disabled with reason tooltip |
 | `Write Mode` (armed) | Unlocked shield (`ShieldAlert`) | `#FCFBF8` text on `#9E3B16` filled pill (6.57:1) | `#14100C` text on `#E88B52` filled pill (7.43:1) | 2px continuous copper-rust accent rule along the bottom edge of the top command bar while armed, plus explicit confirmation modal on entry |
 
-## 4. Typography and Yoruba Diacritic Fidelity
+## 4. Typography and Unicode Fidelity
 
 All fonts are bundled locally inside the Windows desktop application using `@fontsource` packages licensed under the SIL Open Font License 1.1 so the interface renders identically on air-gapped networks with zero remote CDN fetches.
 
-- UI Sans: `@fontsource/ibm-plex-sans` paired with `@fontsource/noto-sans` fallback for complete precomposed NFC Yoruba glyph coverage (`Ì`, `à`, `ó`, `ṣ`, `Ṣ`, `ọ`, `ẹ`, combining dot below `U+0323`).
+- UI Sans: `@fontsource/ibm-plex-sans` paired with `@fontsource/noto-sans` fallback so that names from a cluster with accents and other diacritics render correctly.
 - Monospace: `@fontsource/jetbrains-mono` for YAML manifests, container logs, names, and digests.
-- Normalize Yoruba strings to Unicode NFC (`Ìṣàkóso`), enforce `line-height >= 1.35`, and apply `font-variant-numeric: tabular-nums` on counts, ages, and numeric columns.
+- Enforce `line-height >= 1.35`, and apply `font-variant-numeric: tabular-nums` on counts, ages, and numeric columns.
 
 ## 5. Desktop Shell Information Architecture (IA)
 

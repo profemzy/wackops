@@ -76,6 +76,7 @@ import type {
   WriteModeState,
 } from '@/types/ipc';
 import { allowsNumericCount, scopeLabel } from '@/types/ipc';
+import { readLayoutSetting } from './layoutStorage';
 
 const NAV_GROUPS: Array<{
   title: string;
@@ -135,36 +136,14 @@ function normalizeZoom(value: number | undefined | null): number {
   return Math.max(80, Math.min(200, Math.round(n / 10) * 10));
 }
 
-function readStoredNumber(key: string, fallback: number, min: number, max: number): number {
-  try {
-    const raw = window.localStorage?.getItem(key);
-    const num = raw ? Number(raw) : NaN;
-    if (Number.isFinite(num)) return Math.max(min, Math.min(max, Math.round(num)));
-  } catch {
-    // ignore storage errors
-  }
-  return fallback;
-}
-
-function readStoredBool(key: string, fallback: boolean): boolean {
-  try {
-    const raw = window.localStorage?.getItem(key);
-    if (raw === 'true') return true;
-    if (raw === 'false') return false;
-  } catch {
-    // ignore storage errors
-  }
-  return fallback;
+function readStoredNumber(name: string, fallback: number, min: number, max: number): number {
+  const raw = readLayoutSetting(name);
+  const num = raw ? Number(raw) : NaN;
+  return Number.isFinite(num) ? Math.max(min, Math.min(max, Math.round(num))) : fallback;
 }
 
 function readStoredDock(): InspectorDock {
-  try {
-    const raw = window.localStorage?.getItem('isakoso.inspectorDock');
-    if (raw === 'bottom' || raw === 'right') return raw;
-  } catch {
-    // ignore
-  }
-  return 'right';
+  return readLayoutSetting('inspectorDock') === 'bottom' ? 'bottom' : 'right';
 }
 
 function normalizeTheme(value: unknown): UserPreferences['theme'] {
@@ -199,7 +178,7 @@ export function App() {
 
   // Workbench layout & inspector state
   const [railCollapsed, setRailCollapsed] = useState<boolean>(() =>
-    readStoredBool('isakoso.railCollapsed', false),
+    readLayoutSetting('railCollapsed') === 'true',
   );
   const [isNarrowViewport, setIsNarrowViewport] = useState<boolean>(() =>
     Boolean(window.matchMedia?.('(max-width: 1120px)').matches),
@@ -212,10 +191,10 @@ export function App() {
   const [inspectorDock, setInspectorDock] = useState<InspectorDock>(() => readStoredDock());
   const [inspectorMaximized, setInspectorMaximized] = useState(false);
   const [inspectorWidth, setInspectorWidth] = useState<number>(() =>
-    readStoredNumber('isakoso.inspectorWidth', 540, 360, 1400),
+    readStoredNumber('inspectorWidth', 540, 360, 1400),
   );
   const [inspectorHeight, setInspectorHeight] = useState<number>(() =>
-    readStoredNumber('isakoso.inspectorHeight', 380, 220, 900),
+    readStoredNumber('inspectorHeight', 380, 220, 900),
   );
   const [systemTheme, setSystemTheme] = useState<'light' | 'dark'>(() => resolveBrowserSystemTheme());
   const [liveAnnouncement, setLiveAnnouncement] = useState('');
@@ -464,7 +443,7 @@ export function App() {
     root.dataset.density = preferences.density;
     root.dataset.reducedMotion = String(preferences.reducedMotion);
     try {
-      window.localStorage?.setItem('isakoso.cachedTheme', effectiveTheme);
+      window.localStorage?.setItem('wackops.cachedTheme', effectiveTheme);
     } catch {
       // ignore
     }
@@ -475,7 +454,7 @@ export function App() {
     setRailCollapsed((prev) => {
       const next = !prev;
       try {
-        window.localStorage?.setItem('isakoso.railCollapsed', String(next));
+        window.localStorage?.setItem('wackops.railCollapsed', String(next));
       } catch {
         // ignore
       }
@@ -489,7 +468,7 @@ export function App() {
     setInspectorDock((prev) => {
       const next: InspectorDock = prev === 'right' ? 'bottom' : 'right';
       try {
-        window.localStorage?.setItem('isakoso.inspectorDock', next);
+        window.localStorage?.setItem('wackops.inspectorDock', next);
       } catch {
         // ignore
       }
@@ -502,7 +481,7 @@ export function App() {
     setInspectorWidth(nextWidth);
     if (commit) {
       try {
-        window.localStorage?.setItem('isakoso.inspectorWidth', String(nextWidth));
+        window.localStorage?.setItem('wackops.inspectorWidth', String(nextWidth));
       } catch {
         // ignore
       }
@@ -513,7 +492,7 @@ export function App() {
     setInspectorHeight(nextHeight);
     if (commit) {
       try {
-        window.localStorage?.setItem('isakoso.inspectorHeight', String(nextHeight));
+        window.localStorage?.setItem('wackops.inspectorHeight', String(nextHeight));
       } catch {
         // ignore
       }

@@ -681,7 +681,7 @@ pub async fn preview_mutation(
             } else {
                 api.patch(
                     &req.target.name,
-                    &PatchParams::apply("isakoso").dry_run(),
+                    &PatchParams::apply(FIELD_MANAGER).dry_run(),
                     &Patch::Merge(&patch),
                 )
                 .await
@@ -717,7 +717,7 @@ pub async fn preview_mutation(
             });
             api.patch(
                 &req.target.name,
-                &PatchParams::apply("isakoso").dry_run(),
+                &PatchParams::apply(FIELD_MANAGER).dry_run(),
                 &Patch::Merge(&patch),
             )
             .await
@@ -764,7 +764,7 @@ pub async fn preview_mutation(
             } else {
                 api.patch(
                     &req.target.name,
-                    &PatchParams::apply("isakoso").dry_run(),
+                    &PatchParams::apply(FIELD_MANAGER).dry_run(),
                     &Patch::Merge(&patch),
                 )
                 .await
@@ -836,7 +836,7 @@ pub async fn preview_mutation(
             } else {
                 api.patch(
                     &req.target.name,
-                    &PatchParams::apply("isakoso").dry_run(),
+                    &PatchParams::apply(FIELD_MANAGER).dry_run(),
                     &Patch::Merge(&patch),
                 )
                 .await
@@ -893,7 +893,7 @@ pub async fn preview_mutation(
                 } else {
                     api.patch(
                         &req.target.name,
-                        &PatchParams::apply("isakoso").dry_run(),
+                        &PatchParams::apply(apply_manager(&current_obj)).dry_run(),
                         &Patch::Apply(&parsed),
                     )
                     .await
@@ -1093,10 +1093,14 @@ pub async fn execute_mutation(
                 .ok_or_else(|| KubeError::InvalidInput("YAML payload is required".into()))?;
             let parsed = parse_single_yaml_document(yaml_str)?;
             validate_manifest_target_identity(&parsed, &req.target, namespaced)?;
+            let current_obj = api
+                .get(&req.target.name)
+                .await
+                .map_err(KubeError::from_kube)?;
             let res = api
                 .patch(
                     &req.target.name,
-                    &PatchParams::apply("isakoso"),
+                    &PatchParams::apply(apply_manager(&current_obj)),
                     &Patch::Apply(&parsed),
                 )
                 .await
@@ -1272,6 +1276,24 @@ fn is_ignored_k8s_diff_field(path: &str) -> bool {
             | "metadata.creationTimestamp"
             | "metadata.selfLink"
     )
+}
+
+const FIELD_MANAGER: &str = "wackops";
+/// Used before the product was renamed.
+const LEGACY_FIELD_MANAGER: &str = "isakoso";
+
+/// Objects that were applied before the rename keep their manager. Under a new name, editing the
+/// same fields would be a conflict, and fields left out of the YAML would stay in the cluster.
+fn apply_manager(current: &DynamicObject) -> &'static str {
+    let applied_before_rename = current.metadata.managed_fields.iter().flatten().any(|f| {
+        f.manager.as_deref() == Some(LEGACY_FIELD_MANAGER)
+            && f.operation.as_deref() == Some("Apply")
+    });
+    if applied_before_rename {
+        LEGACY_FIELD_MANAGER
+    } else {
+        FIELD_MANAGER
+    }
 }
 
 /// Secret fields whose values are safe to show in a diff. All others are masked.
@@ -1833,6 +1855,63 @@ mod tests {
             name: name.into(),
             uid: "uid-1".into(),
             resource_version: Some("10".into()),
+        }
+    }
+
+    #[tokio::test]
+    async fn objects_applied_before_the_rename_keep_their_field_manager() {
+        // Updates count as a separate manager even under the same name
+        for (entry, expected) in [
+            (
+                json!({ "manager": "isakoso", "operation": "Apply" }),
+                "isakoso",
+            ),
+            (
+                json!({ "manager": "isakoso", "operation": "Update" }),
+                "wackops",
+            ),
+            (
+                json!({ "manager": "kubectl", "operation": "Apply" }),
+                "wackops",
+            ),
+        ] {
+            let live = json!({
+                "apiVersion": "apps/v1",
+                "kind": "Deployment",
+                "metadata": { "name": "app", "namespace": "default", "managedFields": [entry] },
+                "spec": { "replicas": 1 }
+            });
+            let patches = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen = patches.clone();
+            let service = tower::service_fn(move |req: http::Request<kube::client::Body>| {
+                if req.method() == http::Method::PATCH {
+                    let query = req.uri().query().unwrap_or_default().to_string();
+                    seen.lock().unwrap().push(query);
+                }
+                let body = kube::client::Body::from(live.to_string().into_bytes());
+                async move { Ok::<_, std::convert::Infallible>(http::Response::new(body)) }
+            });
+            let client = Client::new(service, "default");
+            let req = MutationRequest {
+                context_id: ContextId::new("ctx-1"),
+                target: sample_ref("Deployment", "apps/v1", Some("default"), "app"),
+                mutation_kind: MutationKind::ApplyYaml,
+                desired_replicas: None,
+                yaml_content: Some(
+                    "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: app\n  namespace: default\nspec:\n  replicas: 2\n"
+                        .into(),
+                ),
+                config_map_data: None,
+                target_revision: None,
+                preview_id: None,
+                ai_attribution: None,
+            };
+            preview_mutation(&client, &req, true, true).await.unwrap();
+            execute_mutation(&client, &req, true).await.unwrap();
+            let patches = patches.lock().unwrap();
+            assert_eq!(patches.len(), 2, "{patches:?}");
+            let manager = format!("fieldManager={expected}");
+            assert!(patches.iter().all(|q| q.contains(&manager)), "{patches:?}");
         }
     }
 

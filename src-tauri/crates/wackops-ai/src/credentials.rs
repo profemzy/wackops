@@ -5,7 +5,11 @@ use std::sync::Mutex;
 use zeroize::Zeroizing;
 
 pub const MAX_API_KEY_BYTES: usize = 2048;
-const CRED_TARGET_PREFIX: &str = "app.isakoso.desktop/ai-profile/";
+#[cfg(any(windows, test))]
+const TARGET_PREFIX: &str = "com.wackops.desktop/ai-profile/";
+/// Used before the product was renamed.
+#[cfg(any(windows, test))]
+const LEGACY_TARGET_PREFIX: &str = "app.isakoso.desktop/ai-profile/";
 
 /// Secret wrapper backed by `Zeroizing<String>`.
 /// Intentionally does NOT implement `Serialize` and always redacts `Debug`.
@@ -57,6 +61,11 @@ pub trait SecretStore: Send + Sync {
     fn store_secret(&self, profile_id: &str, secret: &ApiKeySecret) -> Result<(), AiError>;
     fn load_secret(&self, profile_id: &str) -> Result<Option<ApiKeySecret>, AiError>;
     fn delete_secret(&self, profile_id: &str) -> Result<(), AiError>;
+    /// Takes over the key that was saved before the product was renamed. Only for a profile that
+    /// was copied at the same moment: later on, the old key may belong to another server.
+    fn import_legacy_secret(&self, _profile_id: &str) -> Result<(), AiError> {
+        Ok(())
+    }
 }
 
 pub async fn store_secret_async(
@@ -126,7 +135,8 @@ impl SecretStore for InMemorySecretStore {
     }
 }
 
-fn target_name(profile_id: &str) -> Result<String, AiError> {
+#[cfg(any(windows, test))]
+fn target_names(profile_id: &str) -> Result<(String, String), AiError> {
     let trimmed = profile_id.trim();
     if trimmed.is_empty()
         || trimmed.len() > 128
@@ -138,25 +148,54 @@ fn target_name(profile_id: &str) -> Result<String, AiError> {
             "Invalid AI profile identifier for Credential Manager.".into(),
         ));
     }
-    Ok(format!("{CRED_TARGET_PREFIX}{trimmed}"))
+    Ok((
+        format!("{TARGET_PREFIX}{trimmed}"),
+        format!("{LEGACY_TARGET_PREFIX}{trimmed}"),
+    ))
 }
 
-#[cfg(windows)]
-pub struct WindowsCredentialStore;
+/// The system's own storage for secrets, addressed by full target name.
+#[cfg(any(windows, test))]
+trait CredentialVault: Send + Sync {
+    fn write(&self, target: &str, secret: &ApiKeySecret) -> Result<(), AiError>;
+    fn read(&self, target: &str) -> Result<Option<ApiKeySecret>, AiError>;
+    /// Succeeds if there is nothing to delete.
+    fn delete(&self, target: &str) -> Result<(), AiError>;
+}
 
-#[cfg(windows)]
-impl WindowsCredentialStore {
-    pub fn new() -> Self {
-        Self
+#[cfg(any(windows, test))]
+struct VaultSecretStore<V>(V);
+
+#[cfg(any(windows, test))]
+impl<V: CredentialVault> SecretStore for VaultSecretStore<V> {
+    fn store_secret(&self, profile_id: &str, secret: &ApiKeySecret) -> Result<(), AiError> {
+        let (target, _) = target_names(profile_id)?;
+        self.0.write(&target, secret)
+    }
+
+    fn load_secret(&self, profile_id: &str) -> Result<Option<ApiKeySecret>, AiError> {
+        let (target, _) = target_names(profile_id)?;
+        self.0.read(&target)
+    }
+
+    fn delete_secret(&self, profile_id: &str) -> Result<(), AiError> {
+        let (target, legacy) = target_names(profile_id)?;
+        self.0.delete(&legacy)?;
+        self.0.delete(&target)
+    }
+
+    fn import_legacy_secret(&self, profile_id: &str) -> Result<(), AiError> {
+        let (target, legacy) = target_names(profile_id)?;
+        // A key that is already here belongs to an earlier copy of the profile, so it must go
+        match self.0.read(&legacy)? {
+            Some(secret) => self.0.write(&target, &secret),
+            None => self.0.delete(&target),
+        }
     }
 }
 
 #[cfg(windows)]
-impl Default for WindowsCredentialStore {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+struct WindowsCredentialManager;
 
 #[cfg(windows)]
 struct CredPtrGuard(*mut windows_sys::Win32::Security::Credentials::CREDENTIALW);
@@ -182,16 +221,15 @@ fn to_wide_null(s: &str) -> Vec<u16> {
 }
 
 #[cfg(windows)]
-impl SecretStore for WindowsCredentialStore {
-    fn store_secret(&self, profile_id: &str, secret: &ApiKeySecret) -> Result<(), AiError> {
+impl CredentialVault for WindowsCredentialManager {
+    fn write(&self, target: &str, secret: &ApiKeySecret) -> Result<(), AiError> {
         use windows_sys::Win32::Foundation::GetLastError;
         use windows_sys::Win32::Security::Credentials::{
             CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredWriteW,
         };
 
-        let target = target_name(profile_id)?;
-        let mut target_w = to_wide_null(&target);
-        let mut user_w = to_wide_null("isakoso-ai");
+        let mut target_w = to_wide_null(target);
+        let mut user_w = to_wide_null("wackops-ai");
         let mut blob = Zeroizing::new(secret.expose_secret().as_bytes().to_vec());
 
         let cred = CREDENTIALW {
@@ -222,14 +260,13 @@ impl SecretStore for WindowsCredentialStore {
         Ok(())
     }
 
-    fn load_secret(&self, profile_id: &str) -> Result<Option<ApiKeySecret>, AiError> {
+    fn read(&self, target: &str) -> Result<Option<ApiKeySecret>, AiError> {
         use windows_sys::Win32::Foundation::{ERROR_NOT_FOUND, GetLastError};
         use windows_sys::Win32::Security::Credentials::{
             CRED_TYPE_GENERIC, CREDENTIALW, CredReadW,
         };
 
-        let target = target_name(profile_id)?;
-        let target_w = to_wide_null(&target);
+        let target_w = to_wide_null(target);
         let mut cred_ptr: *mut CREDENTIALW = std::ptr::null_mut();
 
         let ok = unsafe { CredReadW(target_w.as_ptr(), CRED_TYPE_GENERIC, 0, &mut cred_ptr) };
@@ -262,12 +299,11 @@ impl SecretStore for WindowsCredentialStore {
         Ok(Some(ApiKeySecret::new(decoded.as_str().to_string())?))
     }
 
-    fn delete_secret(&self, profile_id: &str) -> Result<(), AiError> {
+    fn delete(&self, target: &str) -> Result<(), AiError> {
         use windows_sys::Win32::Foundation::{ERROR_NOT_FOUND, GetLastError};
         use windows_sys::Win32::Security::Credentials::{CRED_TYPE_GENERIC, CredDeleteW};
 
-        let target = target_name(profile_id)?;
-        let target_w = to_wide_null(&target);
+        let target_w = to_wide_null(target);
         let ok = unsafe { CredDeleteW(target_w.as_ptr(), CRED_TYPE_GENERIC, 0) };
         if ok == 0 {
             let code = unsafe { GetLastError() };
@@ -285,7 +321,7 @@ impl SecretStore for WindowsCredentialStore {
 pub fn default_secret_store() -> std::sync::Arc<dyn SecretStore> {
     #[cfg(windows)]
     {
-        std::sync::Arc::new(WindowsCredentialStore::new())
+        std::sync::Arc::new(VaultSecretStore(WindowsCredentialManager))
     }
     #[cfg(not(windows))]
     {
@@ -311,10 +347,96 @@ mod tests {
         assert!(ApiKeySecret::new("a".repeat(MAX_API_KEY_BYTES + 1)).is_err());
     }
 
+    #[derive(Default)]
+    struct FakeVault {
+        entries: Mutex<HashMap<String, ApiKeySecret>>,
+        fail_delete_of: Option<&'static str>,
+    }
+
+    impl CredentialVault for FakeVault {
+        fn write(&self, target: &str, secret: &ApiKeySecret) -> Result<(), AiError> {
+            self.entries
+                .lock()
+                .unwrap()
+                .insert(target.into(), secret.clone());
+            Ok(())
+        }
+        fn read(&self, target: &str) -> Result<Option<ApiKeySecret>, AiError> {
+            Ok(self.entries.lock().unwrap().get(target).cloned())
+        }
+        fn delete(&self, target: &str) -> Result<(), AiError> {
+            if self.fail_delete_of == Some(target) {
+                return Err(AiError::Credential("locked".into()));
+            }
+            self.entries.lock().unwrap().remove(target);
+            Ok(())
+        }
+    }
+
+    const NEW: &str = "com.wackops.desktop/ai-profile/p";
+    const OLD: &str = "app.isakoso.desktop/ai-profile/p";
+
+    fn key(raw: &str) -> ApiKeySecret {
+        ApiKeySecret::new(raw.into()).unwrap()
+    }
+
+    fn loaded(store: &impl SecretStore) -> Option<String> {
+        let secret = store.load_secret("p").unwrap();
+        secret.map(|s| s.expose_secret().to_string())
+    }
+
+    #[test]
+    fn a_key_from_before_the_rename_is_only_taken_over_together_with_its_profile() {
+        let store = VaultSecretStore(FakeVault::default());
+        store.0.write(OLD, &key("key-for-server-a")).unwrap();
+        assert_eq!(loaded(&store), None, "not without an import");
+        store.import_legacy_secret("p").unwrap();
+        assert_eq!(loaded(&store).as_deref(), Some("key-for-server-a"));
+
+        // The old app is still used, and moves its own profile to another server
+        store.0.write(OLD, &key("key-for-server-b")).unwrap();
+        assert_eq!(loaded(&store).as_deref(), Some("key-for-server-a"));
+        store.0.delete(NEW).unwrap();
+        assert_eq!(loaded(&store), None);
+    }
+
+    #[test]
+    fn importing_again_replaces_what_an_earlier_import_left() {
+        let store = VaultSecretStore(FakeVault::default());
+        store.store_secret("p", &key("key-for-server-c")).unwrap();
+        store.import_legacy_secret("p").unwrap();
+        assert_eq!(loaded(&store), None, "there is no key to import");
+
+        let stuck = VaultSecretStore(FakeVault {
+            fail_delete_of: Some(NEW),
+            ..Default::default()
+        });
+        stuck.store_secret("p", &key("key-for-server-c")).unwrap();
+        assert!(stuck.import_legacy_secret("p").is_err());
+    }
+
+    #[test]
+    fn deleting_a_key_also_deletes_the_copy_from_before_the_rename() {
+        let store = VaultSecretStore(FakeVault::default());
+        store.0.write(OLD, &key("old-key")).unwrap();
+        store.import_legacy_secret("p").unwrap();
+        store.delete_secret("p").unwrap();
+        assert_eq!(loaded(&store), None);
+        assert!(store.0.read(OLD).unwrap().is_none());
+        store.delete_secret("p").unwrap();
+
+        let stuck = VaultSecretStore(FakeVault {
+            fail_delete_of: Some(OLD),
+            ..Default::default()
+        });
+        stuck.0.write(OLD, &key("old-key")).unwrap();
+        assert!(stuck.delete_secret("p").is_err());
+    }
+
     #[cfg(windows)]
     #[test]
     fn windows_credential_manager_round_trip_and_cleanup() {
-        let store = WindowsCredentialStore::new();
+        let store = VaultSecretStore(WindowsCredentialManager);
         let test_profile = format!("test-unit-{}", uuid::Uuid::new_v4());
         let secret = ApiKeySecret::new("sk-wackops-credman-roundtrip-9876".into()).unwrap();
 

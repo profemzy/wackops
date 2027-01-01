@@ -130,14 +130,41 @@ impl WackOpsEngine {
         paths: AppPaths,
         ai_secrets: Arc<dyn SecretStore>,
     ) -> Self {
-        let storage = AppStorage::open(&paths.data_dir)
-            .unwrap_or_else(|_| AppStorage::open_in_memory().expect("in-memory SQLite"));
+        let import_key = |id: &str| {
+            ai_secrets
+                .import_legacy_secret(id)
+                .map_err(|e| e.to_string())
+        };
+        let opened =
+            AppStorage::open_or_import(&paths.data_dir, &paths.legacy_data_dir, &import_key);
         let diagnostics = DiagnosticsStore::new(paths);
         diagnostics.record(
             "INFO",
             "engine",
-            "Initialized Ìṣàkóso engine (read-only default).",
+            "Initialized WackOps engine (read-only default).",
         );
+        let storage = match opened {
+            Ok((storage, imported)) => {
+                if imported {
+                    diagnostics.record(
+                        "INFO",
+                        "storage",
+                        "Copied settings, Projects and Session Activity from Isakoso.",
+                    );
+                }
+                storage
+            }
+            Err(err) => {
+                diagnostics.record(
+                    "ERROR",
+                    "storage",
+                    &format!(
+                        "Could not open the database, so nothing is saved in this session: {err}"
+                    ),
+                );
+                AppStorage::open_in_memory().expect("in-memory SQLite")
+            }
+        };
         Self {
             app_version: app_version.into(),
             storage: Arc::new(storage),
@@ -156,6 +183,10 @@ impl WackOpsEngine {
             staged_manifests: RwLock::new(HashMap::new()),
             ai_streams: Arc::new(RwLock::new(HashMap::new())),
         }
+    }
+
+    pub fn log_warning(&self, component: &str, message: &str) {
+        self.diagnostics.record("WARN", component, message);
     }
 
     pub fn new_for_test() -> Self {
@@ -3406,7 +3437,7 @@ impl WackOpsEngine {
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| self.diagnostics.paths().cache_dir.clone());
         let file = out_dir.join(format!(
-            "isakoso-diagnostics-{}.zip",
+            "wackops-diagnostics-{}.zip",
             Utc::now().format("%Y%m%d-%H%M%S")
         ));
         let path = self
@@ -4966,6 +4997,7 @@ mod tests {
         inner: InMemorySecretStore,
         refuses: std::sync::atomic::AtomicBool,
         before_load: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        imported: std::sync::Mutex<Vec<String>>,
     }
 
     impl SecretStore for StubbornStore {
@@ -4990,6 +5022,10 @@ mod tests {
                 return Err(wackops_ai::AiError::Credential("locked".into()));
             }
             self.inner.delete_secret(id)
+        }
+        fn import_legacy_secret(&self, id: &str) -> Result<(), wackops_ai::AiError> {
+            self.imported.lock().unwrap().push(id.into());
+            Ok(())
         }
     }
 
@@ -5024,6 +5060,57 @@ mod tests {
         store.store_secret("p", &old.unwrap()).unwrap();
         engine.save_ai_profile(ai_profile(url)).await.unwrap();
         assert!(!has_key());
+    }
+
+    #[tokio::test]
+    async fn an_ai_key_that_its_profile_does_not_know_is_not_used() {
+        let tmp = std::env::temp_dir().join(format!("wackops-test-{}", Uuid::new_v4()));
+        let store = Arc::new(InMemorySecretStore::new());
+        let engine =
+            WackOpsEngine::new_with_secret_store("test", AppPaths::from_root(&tmp), store.clone());
+        let profile = ai_profile("http://127.0.0.1:11434/v1");
+        engine.save_ai_profile(profile).await.unwrap();
+        let left_behind = wackops_ai::credentials::ApiKeySecret::new("sk-other-server".into());
+        store.store_secret("p", &left_behind.unwrap()).unwrap();
+        assert!(engine.ai_profile_with_key("p").await.unwrap().1.is_none());
+
+        let key = "sk-this-server-1234".to_string();
+        engine.set_ai_profile_secret("p", key).await.unwrap();
+        assert!(engine.ai_profile_with_key("p").await.unwrap().1.is_some());
+    }
+
+    #[tokio::test]
+    async fn only_the_first_start_after_the_rename_copies_data_and_keys() {
+        let root = std::env::temp_dir().join(format!("wackops-test-{}", Uuid::new_v4()));
+        let mut paths = AppPaths::from_root(&root);
+        let new_dir = std::mem::replace(&mut paths.data_dir, paths.legacy_data_dir.clone());
+        let keys = Arc::new(StubbornStore::default());
+        let start = |paths: &AppPaths| {
+            WackOpsEngine::new_with_secret_store("test", paths.clone(), keys.clone())
+        };
+
+        let old = start(&paths);
+        let profile = ai_profile("http://127.0.0.1:11434/v1");
+        old.save_ai_profile(profile).await.unwrap();
+        let key = "sk-first-server-1234".to_string();
+        old.set_ai_profile_secret("p", key).await.unwrap();
+        old.save_preferences(UserPreferences {
+            zoom_percent: 130,
+            ..Default::default()
+        })
+        .unwrap();
+        drop(old);
+        let dir = &paths.legacy_data_dir;
+        std::fs::rename(dir.join("wackops.db"), dir.join("isakoso.db")).unwrap();
+        paths.data_dir = new_dir;
+
+        for _ in 0..2 {
+            let engine = start(&paths);
+            assert_eq!(engine.load_preferences().zoom_percent, 130);
+            assert_eq!(engine.list_ai_profiles().len(), 1);
+            assert_eq!(*keys.imported.lock().unwrap(), ["p"]);
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]

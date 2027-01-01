@@ -86,7 +86,7 @@ impl DemoCluster {
             r.pod_ip = Some(ip.into());
             r.summary_fields.insert("Roles".into(), role.into());
             r.summary_fields
-                .insert("Version".into(), "v1.34.2+isakoso".into());
+                .insert("Version".into(), "v1.34.2+wackops".into());
             r.summary_fields
                 .insert("CPU Capacity".into(), "16 cores".into());
             r.summary_fields
@@ -265,7 +265,7 @@ impl DemoCluster {
         });
         pod1.containers.push(ContainerSummary {
             name: "api".into(),
-            image: "ghcr.io/isakoso-demo/checkout-api:1.14.2".into(),
+            image: "ghcr.io/wackops-demo/checkout-api:1.14.2".into(),
             ready: true,
             state: "Running".into(),
             reason: None,
@@ -309,7 +309,7 @@ impl DemoCluster {
         });
         pod2.containers.push(ContainerSummary {
             name: "worker".into(),
-            image: "ghcr.io/isakoso-demo/ledger-worker:latest".into(),
+            image: "ghcr.io/wackops-demo/ledger-worker:latest".into(),
             ready: false,
             state: "Waiting".into(),
             reason: Some("CrashLoopBackOff".into()),

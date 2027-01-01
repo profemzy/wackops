@@ -193,7 +193,7 @@ export function HomeView({
           <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
             <BrandMark size={38} variant="tile" />
             <div>
-              <h1 className="view-title">Ìṣàkóso - Management / Operations</h1>
+              <h1 className="view-title">WackOps - Kubernetes &amp; AI Operations</h1>
               <p className="view-scope-subtitle">Select a Kubernetes context to begin observing your cluster.</p>
             </div>
           </div>
@@ -201,7 +201,7 @@ export function HomeView({
         <div className="empty-state">
           <h2>No active cluster context</h2>
           <p>
-            Ìṣàkóso reads contexts from <code className="mono">KUBECONFIG</code> or{' '}
+            WackOps reads contexts from <code className="mono">KUBECONFIG</code> or{' '}
             <code className="mono">~/.kube/config</code> directly via its native Rust Kubernetes client
             without requiring <code className="mono">kubectl</code>.
           </p>
@@ -699,7 +699,7 @@ export function HomeView({
             </div>
             {!scopedOverview || scopedOverview.recentActivity.length === 0 ? (
               <p style={{ margin: 0, color: 'var(--wackops-ink-muted)', fontSize: '0.83rem' }}>
-                No write operations recorded in this context yet. Ìṣàkóso defaults to Read-Only mode.
+                No write operations recorded in this context yet. WackOps defaults to Read-Only mode.
               </p>
             ) : (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>

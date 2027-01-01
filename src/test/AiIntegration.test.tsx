@@ -283,7 +283,7 @@ function buildMinimalMockApi(overrides: Partial<WackOpsApi> = {}): WackOpsApi {
     }),
     savePreferences: async (p) => p,
     getDiagnosticsReport: async () => ({
-      appName: 'Ìṣàkóso',
+      appName: 'WackOps',
       appVersion: '0.1.0',
       osInfo: 'windows',
       kubectlDependencyRequired: false,

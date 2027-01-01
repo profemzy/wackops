@@ -1,4 +1,6 @@
-# Ìṣàkóso - Management / Operations
+# WackOps - Kubernetes & AI Operations
+
+By InfoTitans ([wackops.com](https://wackops.com) | [infotitans.com](https://infotitans.com)).
 
 Native Windows desktop Kubernetes operations workbench built with Rust, Tauri 2, and React/TypeScript (WebView2).
 
@@ -10,7 +12,7 @@ Native Windows desktop Kubernetes operations workbench built with Rust, Tauri 2,
 - **Strict context and scope isolation:** Every query and stream carries `(contextId, generation, scope)`.
   Switching contexts immediately resets Write Mode to Read-Only, cancels superseded streams, and clears the resource inspector.
 - **Read-Only default with guarded writes:** Mutations require explicit per-context Write Mode, server-side RBAC preflight, a structured semantic diff preview with server-side dry-run, explicit confirmation (including typed resource-name confirmation for destructive changes), and a redacted Session Activity record.
-- **Warm Precision design and WCAG 2.2 AA accessibility:** Bundled local fonts (`IBM Plex Sans`, `Noto Sans`, `JetBrains Mono`) with full Unicode NFC Yoruba diacritic coverage (`Ìṣàkóso`), high-contrast light and dark themes, icon-plus-text status cues, keyboard-first navigation (`Ctrl+K`, `Ctrl+F`, `?`, `Esc`, arrow keys), reduced motion, and Windows High Contrast support.
+- **Warm Precision design and WCAG 2.2 AA accessibility:** Bundled local fonts (`IBM Plex Sans`, `Noto Sans`, `JetBrains Mono`) with wide Unicode coverage for names from your clusters, high-contrast light and dark themes, icon-plus-text status cues, keyboard-first navigation (`Ctrl+K`, `Ctrl+F`, `?`, `Esc`, arrow keys), reduced motion, and Windows High Contrast support.
 
 ## Workspace Layout
 
@@ -20,9 +22,9 @@ src-tauri/                       Tauri 2 native Windows host and Cargo workspace
   crates/wackops-domain/         Pure domain models, RequestState, IPC DTOs
   crates/wackops-kube/           Multi-file kubeconfig, kube-rs/rustls client, Helm v3, RBAC, mutations
   crates/wackops-engine/         Per-context isolated engine, generation guards, fuzzy search, demo sandbox
-  crates/wackops-storage/        Bundled SQLite (%APPDATA%\Isakoso) for prefs, Projects, redacted Activity
+  crates/wackops-storage/        Bundled SQLite (%APPDATA%\WackOps) for prefs, Projects, redacted Activity
   crates/wackops-graph/          Typed Kubernetes dependency graph with provenance and Incident Lens
-  crates/wackops-diagnostics/    Secret redactor, rolling logs (%LOCALAPPDATA%\Isakoso\logs), zip exporter
+  crates/wackops-diagnostics/    Secret redactor, rolling logs (%LOCALAPPDATA%\WackOps\logs), zip exporter
 docs/adr/                        Architecture Decision Records
 docs/design/                     Warm Precision design system and accessibility specification
 docs/release/                    Performance budgets, Windows packaging spec, release checklist
@@ -58,13 +60,27 @@ pnpm tauri dev
 powershell -ExecutionPolicy Bypass -File scripts/build-windows.ps1
 ```
 
+## Upgrading from Isakoso
+
+WackOps was called Isakoso before.
+It installs next to the old app as a separate program.
+
+- Close the old app before you start WackOps for the first time.
+- On the first start, WackOps copies your settings, Projects, AI profiles with their API keys, and Session Activity from the old app, and the window layout.
+  The old folder, `%APPDATA%\Isakoso`, stays as a backup.
+  Changes that you make in the old app after that are not copied.
+- Deleting an API key in WackOps, or moving its profile to another server, also deletes the old copy in Windows Credential Manager.
+- After you have checked that everything is there, uninstall the old app.
+  Its data folder stays until you delete it.
+  Early versions saved the output of failed Pod commands there, so delete the folder when you no longer need the backup.
+
 ## Release Artifacts and Signing
 
 `scripts/build-windows.ps1` emits:
 
-- `dist/release/Isakoso-Setup-<version>-x64.exe` (per-user NSIS installer, zero UAC prompt, UTF-8 Start Menu shortcut `Ìṣàkóso`, base size budget `<= 25 MB`)
+- `dist/release/WackOps-Setup-<version>-x64.exe` (per-user NSIS installer, zero UAC prompt, Start Menu shortcut `WackOps`, base size budget `<= 25 MB`)
 - `dist/release/SHA256SUMS.txt`
 - `dist/release/release-metadata.json`
 
-Unless Authenticode signing credentials are supplied via CI secrets, release artifacts are explicitly labeled `UNSIGNED`.
+Unless a signing tool is configured with `WACKOPS_SIGN_TOOL`, release artifacts are explicitly labeled `UNSIGNED`.
 Windows Defender SmartScreen may warn on unsigned executables; verify `SHA256SUMS.txt` with `Get-FileHash -Algorithm SHA256` before installation.

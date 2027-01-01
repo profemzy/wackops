@@ -121,13 +121,13 @@ export function TitleBar({
       <div className="titlebar-brand" data-tauri-drag-region="">
         <BrandMark size={22} />
         <span className="titlebar-name" data-tauri-drag-region="">
-          Ìṣàkóso
+          WackOps
         </span>
         <span className="titlebar-sep" aria-hidden="true" data-tauri-drag-region="">
           |
         </span>
         <span className="titlebar-sub" data-tauri-drag-region="">
-          Management / Operations
+          Kubernetes &amp; AI Operations
         </span>
         {contextName && (
           <span

@@ -7,7 +7,7 @@ $ErrorActionPreference = 'Stop'
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 Set-Location $RepoRoot
 
-Write-Host "=== Isakoso Windows x64 Release Build ===" -ForegroundColor Cyan
+Write-Host "=== WackOps Windows x64 Release Build ===" -ForegroundColor Cyan
 
 foreach ($cmd in @('rustc', 'cargo', 'node', 'pnpm')) {
     if (-not (Get-Command $cmd -ErrorAction SilentlyContinue)) {
@@ -57,15 +57,17 @@ if (-not $builtInstaller) {
 
 $releaseDir = Join-Path $RepoRoot 'dist\release'
 New-Item -ItemType Directory -Force -Path $releaseDir | Out-Null
-$finalName = "Isakoso-Setup-$version-x64.exe"
+$finalName = "WackOps-Setup-$version-x64.exe"
 $finalPath = Join-Path $releaseDir $finalName
 Copy-Item -Force $builtInstaller.FullName $finalPath
 
 # Optional Authenticode signing when CI secret hook is provided (never fabricate certs, never Invoke-Expression)
 $signed = $false
-if ($env:ISAKOSO_SIGN_TOOL) {
+# ISAKOSO_SIGN_TOOL is the name from before the rename
+$signTool = if ($env:WACKOPS_SIGN_TOOL) { $env:WACKOPS_SIGN_TOOL } else { $env:ISAKOSO_SIGN_TOOL }
+if ($signTool) {
     Write-Host "Running configured Authenticode signing tool..."
-    & $env:ISAKOSO_SIGN_TOOL $finalPath
+    & $signTool $finalPath
     if ($LASTEXITCODE -ne 0) { throw "Authenticode signing failed" }
     $sig = Get-AuthenticodeSignature $finalPath
     if ($sig.Status -ne 'Valid') {
@@ -73,7 +75,7 @@ if ($env:ISAKOSO_SIGN_TOOL) {
     }
     $signed = $true
 } else {
-    Write-Warning "No Authenticode signing tool configured (ISAKOSO_SIGN_TOOL unset). Labeling artifact UNSIGNED."
+    Write-Warning "No Authenticode signing tool configured (WACKOPS_SIGN_TOOL unset). Labeling artifact UNSIGNED."
 }
 
 $sizeBytes = (Get-Item $finalPath).Length
@@ -94,7 +96,9 @@ $ErrorActionPreference = $prevEap
 if (-not $gitSha -or $LASTEXITCODE -ne 0) { $gitSha = 'uncommitted' }
 
 $meta = [ordered]@{
-    product        = 'Ìṣàkóso - Management / Operations'
+    product        = 'WackOps - Kubernetes & AI Operations'
+    publisher      = 'InfoTitans'
+    website        = 'https://wackops.com'
     version        = $version
     gitSha         = $gitSha
     builtAtUtc     = (Get-Date).ToUniversalTime().ToString('o')

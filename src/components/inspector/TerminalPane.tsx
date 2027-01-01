@@ -323,7 +323,7 @@ export function TerminalPane({
           <code className="mono">
             {contextId}/{namespace}/{podName}
           </code>
-          . Automatically closed when you click Stop, switch contexts, or exit Ìṣàkóso.
+          . Automatically closed when you click Stop, switch contexts, or exit WackOps.
         </p>
 
         <div

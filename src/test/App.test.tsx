@@ -400,14 +400,14 @@ function buildMockApi(options?: { offline?: boolean }): WackOpsApi {
     loadPreferences: async () => prefs,
     savePreferences: async (p) => p,
     getDiagnosticsReport: async () => ({
-      appName: 'Ìṣàkóso - Management / Operations',
+      appName: 'WackOps',
       appVersion: '0.1.0',
       osInfo: 'windows x86_64',
       kubectlDependencyRequired: false,
       kubeconfigSources: ['~/.kube/config'],
       activeContexts: 1,
-      logDir: 'C:\\Users\\test\\AppData\\Local\\Isakoso\\logs',
-      dataDir: 'C:\\Users\\test\\AppData\\Roaming\\Isakoso',
+      logDir: 'C:\\Users\\test\\AppData\\Local\\WackOps\\logs',
+      dataDir: 'C:\\Users\\test\\AppData\\Roaming\\WackOps',
       recentLogs: [],
     }),
     exportDiagnosticsBundle: async () => 'C:\\temp\\diag.zip',
@@ -496,12 +496,12 @@ afterEach(() => {
   resetApiClient();
 });
 
-describe('Ìṣàkóso UI truthfulness and safety invariants', () => {
-  it('renders Yoruba NFC brand name, defaults to Read-Only, and never shows 0 when offline', async () => {
+describe('WackOps UI truthfulness and safety invariants', () => {
+  it('renders the product name, defaults to Read-Only, and never shows 0 when offline', async () => {
     setApiClientForTesting(buildMockApi({ offline: true }));
     render(<App />);
 
-    expect(screen.getAllByText('Ìṣàkóso').length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText('WackOps').length).toBeGreaterThanOrEqual(1);
     expect(screen.getByRole('button', { name: /Minimize window/i })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Maximize window/i })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Close window/i })).toBeInTheDocument();
@@ -512,6 +512,18 @@ describe('Ìṣàkóso UI truthfulness and safety invariants', () => {
     });
     // Offline Home KPIs must show -- instead of misleading 0
     expect(screen.getAllByText('--').length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('keeps the window layout that was saved before the product was renamed', async () => {
+    window.localStorage.setItem('isakoso.railCollapsed', 'true');
+    setApiClientForTesting(buildMockApi({ offline: false }));
+    const { unmount } = render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: /Expand sidebar/i }));
+    unmount();
+
+    // A later choice wins over the old one
+    render(<App />);
+    expect(await screen.findByRole('button', { name: /Fold sidebar/i })).toBeInTheDocument();
   });
 
   it('shows Access denied on Helm 403 instead of a misleading 0 releases', async () => {
