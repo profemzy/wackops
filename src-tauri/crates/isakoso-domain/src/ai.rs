@@ -553,6 +553,17 @@ pub struct AiAnalysisStructuredResult {
     pub structured_mode_used: String,
 }
 
+/// How an AI answer ended. Everything but `Finished` means that it is incomplete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AiAnswerEnd {
+    Finished,
+    TokenLimit,
+    ContentFilter,
+    /// The server gave up, or the connection closed before it said that the answer was done.
+    Interrupted,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AiTokenUsage {
@@ -585,7 +596,7 @@ pub enum AiStreamPayload {
         usage: Option<AiTokenUsage>,
         #[serde(rename = "durationMs")]
         duration_ms: u64,
-        truncated: bool,
+        end: AiAnswerEnd,
     },
     Cancelled {
         #[serde(rename = "partialText")]

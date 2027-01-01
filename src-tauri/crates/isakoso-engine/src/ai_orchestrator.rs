@@ -12,7 +12,7 @@ use isakoso_ai::{
     classify_url_static, enforce_scheme_policy, is_production_context_name, normalize_base_url,
 };
 use isakoso_domain::{
-    ActivityEntry, AiAttachmentSpec, AiConnectionTestResult, AiContextEgressPolicy,
+    ActivityEntry, AiAnswerEnd, AiAttachmentSpec, AiConnectionTestResult, AiContextEgressPolicy,
     AiContextPolicyEntry, AiModelsResult, AiProviderProfile, AiProviderProfileInput, AiSettings,
     AiStreamEnvelope, AiStreamPayload, ContextId, ErrorDetail, PrepareAiPromptRequest,
     PreparedPromptManifest, ResourceRef,
@@ -1159,6 +1159,19 @@ impl IsakosoEngine {
                         bundle.default_target.as_ref(),
                         &manifest.context_id,
                     );
+                    let incomplete = match outcome.end {
+                        AiAnswerEnd::Finished => None,
+                        AiAnswerEnd::TokenLimit => Some(format!(
+                            "The answer stopped at a token limit (the output limit is {}).",
+                            output_token_limit(&profile)
+                        )),
+                        AiAnswerEnd::ContentFilter => {
+                            Some("The AI provider's content filter stopped the answer.".to_string())
+                        }
+                        AiAnswerEnd::Interrupted => {
+                            Some("The AI server stopped before the answer was done.".to_string())
+                        }
+                    };
                     let tok_summary = outcome
                         .usage
                         .as_ref()
@@ -1188,18 +1201,13 @@ impl IsakosoEngine {
                         name: manifest.endpoint_host.clone(),
                         action: manifest.task_kind.label().into(),
                         summary: summary_line,
-                        outcome: if outcome.truncated {
+                        outcome: if incomplete.is_some() {
                             "partial"
                         } else {
                             "succeeded"
                         }
                         .into(),
-                        error_message: outcome.truncated.then(|| {
-                            let limit = output_token_limit(&profile);
-                            format!(
-                                "The answer stopped at a token limit (the output limit is {limit})."
-                            )
-                        }),
+                        error_message: incomplete,
                         correlation_id: corr_id,
                     });
                     emit(AiStreamEnvelope {
@@ -1212,7 +1220,7 @@ impl IsakosoEngine {
                             result: structured,
                             usage: outcome.usage,
                             duration_ms: outcome.duration_ms,
-                            truncated: outcome.truncated,
+                            end: outcome.end,
                         },
                     });
                 }

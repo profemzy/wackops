@@ -331,7 +331,7 @@ export function IncidentLensView({
             errorDetail={aiSession.state.errorDetail}
             usage={aiSession.state.usage}
             durationMs={aiSession.state.durationMs}
-            truncated={aiSession.state.truncated}
+            answerEnd={aiSession.state.answerEnd}
             isStaleGeneration={
               aiSession.state.startedGeneration !== null &&
               aiSession.state.startedGeneration !== effectiveAiGen

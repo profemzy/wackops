@@ -549,7 +549,11 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
     await waitFor(() => expect(saveSpy).toHaveBeenCalledWith(expect.objectContaining({ maxOutputTokens: 16384 })));
   });
 
-  it('never presents an answer cut off at the output limit as complete', () => {
+  it.each([
+    ['tokenLimit', /ran out of tokens/],
+    ['contentFilter', /content filter stopped it/],
+    ['interrupted', /server stopped before it was done/],
+  ] as const)('never presents an answer that ended with %s as complete', (end, reason) => {
     const openSettings = vi.fn();
     const card = (streaming: boolean) => (
       <AiAnalysisCard
@@ -562,7 +566,7 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
         errorDetail={null}
         usage={null}
         durationMs={streaming ? null : 7900}
-        truncated={!streaming}
+        answerEnd={streaming ? null : end}
         isStaleGeneration={false}
         onStop={() => {}}
         onRegenerate={() => {}}
@@ -574,7 +578,8 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
     rerender(card(false));
 
     expect(screen.getByText('This answer is incomplete.')).toBeInTheDocument();
-    expect(screen.getByText(/analysis for Pod\/api-0 is incomplete/i)).toBeInTheDocument();
+    expect(screen.getByText(/analysis for Pod\/api-0 is incomplete/i)).toHaveTextContent(reason);
+    expect(screen.getAllByText(reason)).toHaveLength(2);
     expect(screen.queryByText(/complete for|Completed in/i)).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'AI Settings' }));
     expect(openSettings).toHaveBeenCalled();
@@ -1064,7 +1069,7 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
             },
             usage: null,
             durationMs: 1,
-            truncated: false,
+            end: 'finished',
           },
         } as unknown as AiStreamEnvelope);
         return 's';

@@ -913,6 +913,9 @@ export interface AiAnalysisStructuredResult {
   structuredModeUsed: string;
 }
 
+/** How an AI answer ended. Everything but `finished` means that it is incomplete. */
+export type AiAnswerEnd = 'finished' | 'tokenLimit' | 'contentFilter' | 'interrupted';
+
 export interface AiTokenUsage {
   promptTokens?: number | null;
   completionTokens?: number | null;
@@ -936,7 +939,7 @@ export type AiStreamPayload =
       result: AiAnalysisStructuredResult;
       usage?: AiTokenUsage | null;
       durationMs: number;
-      truncated: boolean;
+      end: AiAnswerEnd;
     }
   | {
       type: 'cancelled';
