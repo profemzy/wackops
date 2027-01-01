@@ -1,11 +1,12 @@
 import { describe, expect, it, afterEach, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { App } from '@/App';
 import { resetApiClient, setApiClientForTesting, type WackOpsApi } from '@/api/client';
 import type {
   ContextInfo,
   HomeOverview,
   IncidentFinding,
+  LogLine,
   NamespaceScope,
   ResourceDetail,
   ResourceSummary,
@@ -816,6 +817,88 @@ describe('WackOps UI truthfulness and safety invariants', () => {
     expect(await screen.findByText('pods/log is forbidden')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /^Follow$/ })).toBeInTheDocument();
     expect(screen.queryByText(/Log stream ended/i)).not.toBeInTheDocument();
+  });
+
+  it('keeps the followed log lines when the first logs arrive late', async () => {
+    const api = buildMockApi({ offline: false });
+    const line = (seq: number, text: string) => ({ seq, timestamp: null, text });
+    let answerFirstLoad: (lines: LogLine[]) => void = () => {};
+    api.fetchPodLogs = () => new Promise((resolve) => (answerFirstLoad = resolve));
+    api.startLogStream = async (contextId, generation, _ns, podName, _c, _p, _t, _tail, onBatch) => {
+      onBatch({
+        streamId: 's1',
+        contextId,
+        generation,
+        podName,
+        containerName: 'api',
+        lines: [line(1, 'followed line')],
+        droppedCount: 0,
+        ended: false,
+        error: null,
+      });
+      return 's1';
+    };
+    setApiClientForTesting(api);
+    render(<App />);
+    const nav = within(await screen.findByRole('navigation', { name: 'Primary' }));
+    fireEvent.click(nav.getByRole('button', { name: /^Pods\b/i }));
+    fireEvent.click(await screen.findByRole('button', { name: /Open logs for checkout-api-0/i }));
+    await screen.findByText(/Loading container logs/i);
+    fireEvent.click(screen.getByRole('button', { name: /^Follow$/ }));
+    await screen.findByRole('button', { name: 'Pause' });
+
+    await act(async () => answerFirstLoad([line(1, 'late line')]));
+    expect(screen.getByText('followed line')).toBeInTheDocument();
+    expect(screen.queryByText('late line')).not.toBeInTheDocument();
+    expect(screen.queryByText(/Loading container logs/i)).not.toBeInTheDocument();
+  });
+
+  it('keeps the reason why following failed when the first logs arrive late', async () => {
+    const api = buildMockApi({ offline: false });
+    let answerFirstLoad: (lines: LogLine[]) => void = () => {};
+    let failStart: (error: Error) => void = () => {};
+    api.fetchPodLogs = () => new Promise((resolve) => (answerFirstLoad = resolve));
+    api.startLogStream = () => new Promise((_, reject) => (failStart = reject));
+    setApiClientForTesting(api);
+    render(<App />);
+    const nav = within(await screen.findByRole('navigation', { name: 'Primary' }));
+    fireEvent.click(nav.getByRole('button', { name: /^Pods\b/i }));
+    fireEvent.click(await screen.findByRole('button', { name: /Open logs for checkout-api-0/i }));
+    await screen.findByText(/Loading container logs/i);
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: /^Follow$/ })));
+    expect(screen.getByText(/Loading container logs/i)).toBeInTheDocument();
+
+    await act(async () => failStart(new Error('pods/log is forbidden')));
+    await act(async () => answerFirstLoad([{ seq: 1, timestamp: null, text: 'late line' }]));
+    expect(screen.getByText(/pods\/log is forbidden/)).toBeInTheDocument();
+    expect(screen.queryByText('late line')).not.toBeInTheDocument();
+    expect(screen.queryByText(/Loading container logs/i)).not.toBeInTheDocument();
+  });
+
+  it('starts one stream when Follow is clicked twice', async () => {
+    const api = buildMockApi({ offline: false });
+    const open = new Set<string>();
+    let started = 0;
+    api.startLogStream = async () => {
+      const id = `s${++started}`;
+      open.add(id);
+      return id;
+    };
+    api.stopLogStream = async (id) => {
+      open.delete(id);
+    };
+    setApiClientForTesting(api);
+    render(<App />);
+    const nav = within(await screen.findByRole('navigation', { name: 'Primary' }));
+    fireEvent.click(nav.getByRole('button', { name: /^Pods\b/i }));
+    fireEvent.click(await screen.findByRole('button', { name: /Open logs for checkout-api-0/i }));
+    const follow = await screen.findByRole('button', { name: /^Follow$/ });
+    await act(async () => {
+      fireEvent.click(follow);
+      fireEvent.click(follow);
+    });
+    expect(await screen.findByRole('button', { name: 'Pause' })).toBeInTheDocument();
+    expect([started, open.size]).toEqual([1, 1]);
   });
 
   it('closes a pinned inspector when saving settings removes its context', async () => {
