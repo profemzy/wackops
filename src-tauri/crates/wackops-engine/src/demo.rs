@@ -187,6 +187,10 @@ impl DemoCluster {
             now - Duration::days(12),
         );
         dep_checkout.replicas_desired = Some(2);
+        dep_checkout.annotations.insert(
+            "argocd.argoproj.io/tracking-id".into(),
+            "payments:apps/Deployment:payments/checkout-api".into(),
+        );
         dep_checkout.replicas_ready = Some(2);
         dep_checkout.replicas_available = Some(2);
         dep_checkout.replicas_updated = Some(2);
@@ -778,7 +782,7 @@ impl DemoCluster {
             .cloned()
             .collect();
 
-        let yaml = format!(
+        let mut yaml = format!(
             "apiVersion: {}\nkind: {}\nmetadata:\n  name: {}\n  namespace: {}\n  uid: {}\n  resourceVersion: \"{}\"\nstatus:\n  phase: {}\n",
             summary.resource_ref.api_version,
             summary.resource_ref.kind,
@@ -796,6 +800,9 @@ impl DemoCluster {
                 .unwrap_or("1"),
             summary.status_label
         );
+        if let Some(replicas) = summary.replicas_desired {
+            yaml += &format!("spec:\n  replicas: {replicas}\n");
+        }
 
         let conditions = vec![ConditionSummary {
             condition_type: "Ready".into(),
@@ -822,6 +829,7 @@ impl DemoCluster {
         };
 
         Some(ResourceDetail {
+            gitops_owner: summary.gitops_owner(),
             summary,
             yaml,
             conditions,

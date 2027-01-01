@@ -193,6 +193,7 @@ export interface ResourceDetail {
   secretKeys: MaskedSecretKey[] | null;
   configData: Record<string, string> | null;
   metricsNote: string;
+  gitopsOwner?: GitOpsOwner | null;
 }
 
 export interface HelmReleaseSummary {
@@ -315,6 +316,9 @@ export interface ActionPreview {
   requiresTypedConfirmation: boolean;
   blockedReason: string | null;
   canExecute: boolean;
+  gitopsOwner?: GitOpsOwner | null;
+  /** This change for Git, if a patch can make it there. */
+  gitPatch?: GitPatch | null;
 }
 
 export interface ActionExecutionResult {
@@ -759,38 +763,37 @@ export function allowsNumericCount(state: RequestState): boolean {
   return state === 'live' || state === 'refreshing' || state === 'stale';
 }
 
-export interface GitOpsOwnership {
+/** The tool that keeps an object as it is in Git or in a Helm release, and can undo live changes. */
+export interface GitOpsOwner {
   tool: string;
-  indicator: string;
+  /** The Argo CD application, Flux object, Helm release or Fleet bundle. */
+  app: string | null;
+  appNamespace: string | null;
+  /** The object that this one is created from. Git contains that one and not this one. */
+  createdFrom: string | null;
+  /** Git most likely contains values of a chart instead of the fields of this object. */
+  usesHelm: boolean;
 }
 
-export function detectGitOpsOwner(
-  labels: Record<string, string> | undefined,
-  annotations: Record<string, string> | undefined,
-): GitOpsOwnership | null {
-  const entries = [
-    ...Object.entries(annotations ?? {}),
-    ...Object.entries(labels ?? {}),
-  ];
-  for (const [k, v] of entries) {
-    if (k.startsWith('argocd.argoproj.io/')) {
-      return { tool: 'Argo CD', indicator: `${k}=${v}` };
-    }
-    if (k.startsWith('kustomize.toolkit.fluxcd.io/') || k.startsWith('helm.toolkit.fluxcd.io/')) {
-      return { tool: 'Flux', indicator: `${k}=${v}` };
-    }
-    if (k === 'objectset.rio.cattle.io/id') {
-      return { tool: 'Fleet / Rancher', indicator: `${k}=${v}` };
-    }
-  }
-  const helmRelease = annotations?.['meta.helm.sh/release-name'];
-  if (helmRelease) {
-    return { tool: 'Helm', indicator: `meta.helm.sh/release-name=${helmRelease}` };
-  }
-  if (labels?.['app.kubernetes.io/managed-by']?.toLowerCase() === 'helm') {
-    return { tool: 'Helm', indicator: 'app.kubernetes.io/managed-by=Helm' };
-  }
-  return null;
+/** Such as "Argo CD: shop". */
+export function gitOpsOwnerName({ tool, app }: GitOpsOwner): string {
+  return app ? `${tool}: ${app}` : tool;
+}
+
+/** What happens to a live change of an object with this owner. */
+export function gitOpsDriftWarning(owner: GitOpsOwner): string {
+  const where = owner.createdFrom ? ` This object is created from ${owner.createdFrom}, so change that one.` : '';
+  return owner.tool === 'Helm'
+    ? `The next upgrade of this Helm release can undo a live change.${where}`
+    : `${owner.tool} can undo a live change. Change it in Git to keep it.${where}`;
+}
+
+/** A change as text for Git. WackOps does not write to Git. */
+export interface GitPatch {
+  kustomize: string;
+  jsonPatch: string;
+  description: string;
+  notes: string[];
 }
 
 // ============================================================================

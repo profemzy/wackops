@@ -43,6 +43,7 @@ use wackops_kube::client::{
     list_namespaces, open_pod_log_stream, parse_single_yaml_document, preview_mutation,
     read_next_log_line, reveal_secret_key, standard_descriptors, validate_manifest_target_identity,
 };
+use wackops_kube::gitops::build_git_patch;
 use wackops_kube::helm::diff_helm_revisions;
 use wackops_kube::kubeconfig::{
     ClientUse, LoadedKubeconfigs, build_client_for_context, load_kubeconfigs,
@@ -2464,6 +2465,12 @@ impl WackOpsEngine {
             } else {
                 None
             };
+            let detail = demo.detail_for(&req.target);
+            let git_patch = detail.as_ref().and_then(|detail| {
+                let live = parse_single_yaml_document(&detail.yaml).ok()?;
+                let now = Utc::now().to_rfc3339();
+                build_git_patch(&live, &detail.summary, &req, &summary, &now).ok()
+            });
             let preview = ActionPreview {
                 preview_id: Uuid::new_v4().to_string(),
                 context_id: req.context_id.clone(),
@@ -2481,6 +2488,8 @@ impl WackOpsEngine {
                 requires_typed_confirmation,
                 can_execute: blocked_reason.is_none(),
                 blocked_reason,
+                gitops_owner: detail.as_ref().and_then(|d| d.gitops_owner.clone()),
+                git_patch,
             };
             let namespaced = req.target.namespace.is_some();
             self.cache_preview(&req, &preview, namespaced).await;
@@ -3733,6 +3742,51 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use wackops_kube::kubeconfig::load_kubeconfig_from_file;
+
+    #[tokio::test]
+    async fn gives_a_patch_for_git_in_read_only_mode() {
+        let engine = WackOpsEngine::new_for_test();
+        engine.enable_demo_mode().await;
+        let context_id = ContextId::new(DEMO_CTX_PRIMARY);
+        engine.select_context(context_id.clone()).await;
+        let target = {
+            let demos = engine.demo_clusters.read().await;
+            let found = demos[&context_id].resources.iter().find(|r| {
+                r.resource_ref.kind == "Deployment" && r.resource_ref.name == "checkout-api"
+            });
+            found.unwrap().resource_ref.clone()
+        };
+        let request = MutationRequest {
+            context_id: context_id.clone(),
+            target,
+            mutation_kind: MutationKind::Scale,
+            desired_replicas: Some(4),
+            yaml_content: None,
+            config_map_data: None,
+            target_revision: None,
+            preview_id: None,
+            ai_attribution: None,
+        };
+        let preview = engine.preview_action(request).await.unwrap();
+        assert!(!preview.can_execute);
+        let owner = preview.gitops_owner.unwrap();
+        assert_eq!(
+            (owner.tool.as_str(), owner.app.as_deref()),
+            ("Argo CD", Some("payments"))
+        );
+
+        let patch = preview.git_patch.unwrap();
+        let ops: serde_json::Value = serde_json::from_str(&patch.json_patch).unwrap();
+        assert_eq!(
+            ops,
+            serde_json::json!([{ "op": "add", "path": "/spec/replicas", "value": 4 }])
+        );
+        assert!(
+            patch.description.contains("/spec/replicas: 2 -> 4"),
+            "{}",
+            patch.description
+        );
+    }
 
     /// What loading a kubeconfig file gives when its only context, "prod", points at `server`.
     pub(crate) fn prod_kubeconfig(server: &str) -> Result<LoadedKubeconfigs, KubeError> {

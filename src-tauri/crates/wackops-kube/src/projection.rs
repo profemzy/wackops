@@ -1204,6 +1204,7 @@ pub fn build_resource_detail(
     let metrics_note = metrics_note_for_kind(&summary.resource_ref.kind).to_string();
 
     ResourceDetail {
+        gitops_owner: summary.gitops_owner(),
         summary,
         yaml,
         conditions,

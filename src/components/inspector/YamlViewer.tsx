@@ -4,7 +4,7 @@ import { shortcut } from '@/platform';
 
 interface YamlViewerProps {
   yaml: string;
-  writeModeActive: boolean;
+  canEdit: boolean;
   highlightPath?: string | null;
   externalDraft?: { yaml: string; seq: number; attribution: string } | null;
   onPreviewApplyYaml: (editedYaml: string, aiAttribution?: string | null) => void;
@@ -160,7 +160,7 @@ function findCitedYamlLine(parsedLines: ParsedYamlLine[], highlightPath: string 
 
 export function YamlViewer({
   yaml,
-  writeModeActive,
+  canEdit,
   highlightPath = null,
   externalDraft = null,
   onPreviewApplyYaml,
@@ -283,8 +283,7 @@ export function YamlViewer({
         <button
           type="button"
           className="btn"
-          disabled={!writeModeActive && !editing}
-          title={!writeModeActive ? 'Enable Write Mode to edit YAML' : undefined}
+          disabled={!canEdit && !editing}
           onClick={toggleEdit}
         >
           {editing ? <Eye size={14} aria-hidden="true" /> : <Edit3 size={14} aria-hidden="true" />}
@@ -324,8 +323,7 @@ export function YamlViewer({
             <button
               type="button"
               className="btn btn-primary"
-              disabled={!writeModeActive || draft === yaml}
-              title={!writeModeActive ? 'Enable Write Mode to apply YAML changes' : undefined}
+              disabled={!canEdit || draft === yaml}
               onClick={() => onPreviewApplyYaml(draft, draftAttribution)}
             >
               Preview YAML apply

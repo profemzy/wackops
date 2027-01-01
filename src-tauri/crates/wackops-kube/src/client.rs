@@ -1,4 +1,5 @@
 use crate::KubeError;
+use crate::gitops::build_git_patch;
 use crate::helm::decode_helm_secret;
 use crate::projection::{apply_printer_columns, build_resource_detail, project_dynamic_object};
 use base64::Engine;
@@ -287,20 +288,7 @@ pub async fn get_resource_detail(
     target: &ResourceRef,
     namespaced: bool,
 ) -> Result<ResourceDetail, KubeError> {
-    let (group, version) = split_api_version(&target.api_version);
-    let ar = ApiResource {
-        group,
-        version,
-        api_version: target.api_version.clone(),
-        kind: target.kind.clone(),
-        plural: target.plural.clone(),
-    };
-    let api: Api<DynamicObject> = if namespaced {
-        let ns = target.namespace.as_deref().unwrap_or("default");
-        Api::namespaced_with(client.clone(), ns, &ar)
-    } else {
-        Api::all_with(client.clone(), &ar)
-    };
+    let api = target_api(client, target, namespaced);
 
     let obj = api.get(&target.name).await.map_err(KubeError::from_kube)?;
     let (events, events_error) = match list_events_for_object(
@@ -603,29 +591,41 @@ pub async fn read_next_log_line<R: futures::AsyncBufRead + Unpin>(
     }
 }
 
+fn target_api(client: &Client, target: &ResourceRef, namespaced: bool) -> Api<DynamicObject> {
+    let (group, version) = split_api_version(&target.api_version);
+    let ar = ApiResource {
+        group,
+        version,
+        api_version: target.api_version.clone(),
+        kind: target.kind.clone(),
+        plural: target.plural.clone(),
+    };
+    if namespaced {
+        let namespace = target.namespace.as_deref().unwrap_or("default");
+        Api::namespaced_with(client.clone(), namespace, &ar)
+    } else {
+        Api::all_with(client.clone(), &ar)
+    }
+}
+
+fn summarize(target: &ResourceRef, object: &DynamicObject) -> ResourceSummary {
+    project_dynamic_object(
+        &target.context_id,
+        &target.api_version,
+        &target.kind,
+        &target.plural,
+        object,
+    )
+}
+
 pub async fn preview_mutation(
     client: &Client,
     req: &MutationRequest,
     write_mode_active: bool,
     namespaced: bool,
 ) -> Result<ActionPreview, KubeError> {
-    let (group, version) = split_api_version(&req.target.api_version);
-    let ar = ApiResource {
-        group: group.clone(),
-        version,
-        api_version: req.target.api_version.clone(),
-        kind: req.target.kind.clone(),
-        plural: req.target.plural.clone(),
-    };
-    let api: Api<DynamicObject> = if namespaced {
-        Api::namespaced_with(
-            client.clone(),
-            req.target.namespace.as_deref().unwrap_or("default"),
-            &ar,
-        )
-    } else {
-        Api::all_with(client.clone(), &ar)
-    };
+    let (group, _) = split_api_version(&req.target.api_version);
+    let api = target_api(client, &req.target, namespaced);
 
     let rbac_verdict = check_rbac(
         client,
@@ -652,6 +652,8 @@ pub async fn preview_mutation(
     // Carries the identity this preview read. Scale and ConfigMap writes fail if the version has
     // changed, and a delete fails if the object was recreated under the same name.
     let mut target = req.target.clone();
+    let mut live = None;
+    let now = Utc::now().to_rfc3339();
     let summary;
 
     let dry_run_result: Result<String, KubeError> = match req.mutation_kind {
@@ -661,6 +663,7 @@ pub async fn preview_mutation(
                 .get(&req.target.name)
                 .await
                 .map_err(KubeError::from_kube)?;
+            live = Some(current_obj.clone());
             target.resource_version = current_obj.metadata.resource_version.clone();
             let current = current_obj
                 .data
@@ -711,7 +714,11 @@ pub async fn preview_mutation(
             }
         }
         MutationKind::Restart => {
-            let now = Utc::now().to_rfc3339();
+            live = Some(
+                api.get(&req.target.name)
+                    .await
+                    .map_err(KubeError::from_kube)?,
+            );
             summary = format!("Rollout restart {} '{}'", req.target.kind, req.target.name);
             diff_lines.push(SemanticDiffLine {
                 kind: DiffLineKind::Modified,
@@ -751,6 +758,7 @@ pub async fn preview_mutation(
                 .get(&req.target.name)
                 .await
                 .map_err(KubeError::from_kube)?;
+            live = Some(current_obj.clone());
             target.resource_version = current_obj.metadata.resource_version.clone();
             let current = current_obj
                 .data
@@ -812,6 +820,7 @@ pub async fn preview_mutation(
                 .get(&req.target.name)
                 .await
                 .map_err(KubeError::from_kube)?;
+            live = Some(current_obj.clone());
             target.uid = current_obj.metadata.uid.unwrap_or_default();
             target.resource_version = current_obj.metadata.resource_version;
             let both_known = !req.target.uid.is_empty() && !target.uid.is_empty();
@@ -833,6 +842,7 @@ pub async fn preview_mutation(
                 .get(&req.target.name)
                 .await
                 .map_err(KubeError::from_kube)?;
+            live = Some(current_obj.clone());
             target.resource_version = current_obj.metadata.resource_version.clone();
             let mut old_data = BTreeMap::new();
             if let Some(m) = current_obj.data.get("data").and_then(Value::as_object) {
@@ -904,6 +914,7 @@ pub async fn preview_mutation(
                     .get(&req.target.name)
                     .await
                     .map_err(KubeError::from_kube)?;
+                live = Some(current_obj.clone());
                 let current_val = serde_json::to_value(&current_obj).unwrap_or(Value::Null);
                 diff_lines = diff_json_values("", &current_val, &parsed);
                 is_noop = diff_lines.is_empty();
@@ -967,6 +978,13 @@ pub async fn preview_mutation(
         None
     };
 
+    let (gitops_owner, git_patch) = live.map_or((None, None), |object| {
+        let object_summary = summarize(&req.target, &object);
+        let live = serde_json::to_value(&object).unwrap_or_default();
+        let patch = build_git_patch(&live, &object_summary, req, &summary, &now);
+        (object_summary.gitops_owner(), patch.ok())
+    });
+
     Ok(ActionPreview {
         preview_id: Uuid::new_v4().to_string(),
         context_id: req.context_id.clone(),
@@ -984,6 +1002,8 @@ pub async fn preview_mutation(
         requires_typed_confirmation,
         can_execute: blocked_reason.is_none(),
         blocked_reason,
+        gitops_owner,
+        git_patch,
     })
 }
 
@@ -992,23 +1012,7 @@ pub async fn execute_mutation(
     req: &MutationRequest,
     namespaced: bool,
 ) -> Result<ActionExecutionResult, KubeError> {
-    let (group, version) = split_api_version(&req.target.api_version);
-    let ar = ApiResource {
-        group,
-        version,
-        api_version: req.target.api_version.clone(),
-        kind: req.target.kind.clone(),
-        plural: req.target.plural.clone(),
-    };
-    let api: Api<DynamicObject> = if namespaced {
-        Api::namespaced_with(
-            client.clone(),
-            req.target.namespace.as_deref().unwrap_or("default"),
-            &ar,
-        )
-    } else {
-        Api::all_with(client.clone(), &ar)
-    };
+    let api = target_api(client, &req.target, namespaced);
 
     let updated_rv = match req.mutation_kind {
         MutationKind::Scale => {
