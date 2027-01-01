@@ -5,6 +5,7 @@ pub mod gpu_live;
 pub mod helm;
 pub mod kubeconfig;
 pub mod projection;
+mod relations;
 
 use thiserror::Error;
 use wackops_diagnostics::redact_text;

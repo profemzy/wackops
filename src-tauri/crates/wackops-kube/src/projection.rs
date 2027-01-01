@@ -1026,6 +1026,9 @@ pub fn project_dynamic_object(
             if api_version.starts_with("serving.kserve.io/") {
                 gpu = Some(service_facts(data));
             }
+            if api_version.starts_with("gateway.networking.k8s.io/") {
+                ingress_backends = route_backends(data, namespace.as_deref());
+            }
             if let Some(phase) = str_at(data, &["status", "phase"]) {
                 status_label = phase.to_string();
             } else if matches!(gpu, Some(GpuFacts::Service { .. }))
@@ -1093,6 +1096,7 @@ pub fn project_dynamic_object(
         .and_then(|c| DateTime::parse_from_rfc3339(c.get("lastTransitionTime")?.as_str()?).ok())
         .map(|t| t.to_utc());
 
+    let relations = crate::relations::relations(&api_version, &kind, obj);
     ResourceSummary {
         resource_ref: ResourceRef {
             context_id: context_id.clone(),
@@ -1124,8 +1128,26 @@ pub fn project_dynamic_object(
         selector,
         config_refs,
         ingress_backends,
+        relations,
         gpu,
     }
+}
+
+/// The Services that the rules of a route of the Gateway API name.
+fn route_backends(data: &Value, own_namespace: Option<&str>) -> Vec<String> {
+    let list = |value: &Value, key: &str| value[key].as_array().cloned().unwrap_or_default();
+    list(&data["spec"], "rules")
+        .iter()
+        .flat_map(|rule| list(rule, "backendRefs"))
+        .filter(|backend| backend["kind"].as_str().unwrap_or("Service") == "Service")
+        .filter_map(|backend| {
+            let name = backend["name"].as_str()?;
+            Some(match backend["namespace"].as_str() {
+                Some(other) if Some(other) != own_namespace => format!("{other}/{name}"),
+                _ => name.to_string(),
+            })
+        })
+        .collect()
 }
 
 pub fn build_resource_detail(
@@ -1508,7 +1530,7 @@ fn extract_last_termination(cs: &Value) -> Option<ContainerTermination> {
     })
 }
 
-fn str_at<'a>(val: &'a Value, path: &[&str]) -> Option<&'a str> {
+pub(crate) fn str_at<'a>(val: &'a Value, path: &[&str]) -> Option<&'a str> {
     let mut curr = val;
     for p in path {
         curr = curr.get(*p)?;
@@ -1535,6 +1557,29 @@ mod tests {
             "test fixture must mirror Kubernetes List item with omitted apiVersion/kind"
         );
         obj
+    }
+
+    #[test]
+    fn reads_what_routes_lead_to() {
+        let project = |api_version: &str, kind: &str, spec: Value| {
+            let object = dyn_obj_without_types(json!({
+                "metadata": { "name": "a", "namespace": "shop", "uid": "a" }, "spec": spec
+            }));
+            project_dynamic_object(&ContextId::new("live"), api_version, kind, "", &object)
+        };
+        let route = project(
+            "gateway.networking.k8s.io/v1",
+            "HTTPRoute",
+            json!({ "rules": [
+                { "backendRefs": [{ "name": "web" }, { "name": "api", "namespace": "shop" }] },
+                { "backendRefs": [
+                    { "name": "chat", "namespace": "ai" },
+                    { "name": "files", "kind": "Bucket", "group": "example.com" }
+                ] },
+                {}
+            ] }),
+        );
+        assert_eq!(route.ingress_backends, ["web", "api", "ai/chat"]);
     }
 
     #[test]

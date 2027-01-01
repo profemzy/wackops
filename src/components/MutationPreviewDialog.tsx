@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { AlertTriangle, BrainCircuit, CheckCircle2, GitBranch, Lock, ShieldBan, X } from 'lucide-react';
+import { BlastRadiusSection } from '@/components/BlastRadiusSection';
 import { GitPatchSection } from '@/components/GitPatchSection';
 import { gitOpsDriftWarning, gitOpsOwnerName } from '@/types/ipc';
 import type { ActionExecutionResult, ActionPreview } from '@/types/ipc';
@@ -208,6 +209,8 @@ export function MutationPreviewDialog({
               {preview.dryRunMessage}
             </p>
           </div>
+
+          <BlastRadiusSection previewId={preview.previewId} />
 
           <div>
             <h2 style={{ margin: '0 0 6px', fontSize: '0.85rem' }}>Semantic diff</h2>

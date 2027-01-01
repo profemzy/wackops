@@ -5,7 +5,8 @@ use wackops_domain::{
     ApiResourceDescriptor, AuthMode, ConditionSummary, ConfigRefTarget, ContainerSummary,
     ContainerTermination, ContextId, ContextInfo, EventSummary, GpuNodeReadings, GpuReading,
     HealthStatus, HelmListResult, HelmReleaseSummary, MaskedSecretKey, NamespaceScope,
-    OwnerRefSummary, RbacVerdict, RequestState, ResourceDetail, ResourceRef, ResourceSummary,
+    OwnerRefSummary, RbacVerdict, RequestState, ResourceDetail, ResourceRef, ResourceSummary, Use,
+    UseKind,
 };
 use wackops_kube::client::standard_descriptors;
 use wackops_kube::projection::project_dynamic_object;
@@ -283,6 +284,7 @@ impl DemoCluster {
             HealthStatus::Healthy,
             now - Duration::days(4),
         );
+        rs_checkout.relations.controller = Some("demo-dep-checkout".into());
         rs_checkout.owner_refs.push(OwnerRefSummary {
             api_version: "apps/v1".into(),
             kind: "Deployment".into(),
@@ -312,6 +314,7 @@ impl DemoCluster {
         pod1.replicas_ready = Some(1);
         pod1.replicas_desired = Some(1);
         pod1.labels.insert("app".into(), "checkout-api".into());
+        pod1.relations.controller = Some("demo-rs-checkout".into());
         pod1.owner_refs.push(OwnerRefSummary {
             api_version: "apps/v1".into(),
             kind: "ReplicaSet".into(),
@@ -328,6 +331,17 @@ impl DemoCluster {
             name: "checkout-signing".into(),
             provenance_field: "spec.volumes[].secret.secretName".into(),
         });
+        let uses = [
+            ("ConfigMap", "checkout-config", UseKind::AtStart),
+            ("Secret", "checkout-signing", UseKind::Mounted),
+        ];
+        pod1.relations.uses = uses
+            .map(|(kind, name, how)| Use {
+                kind: kind.into(),
+                name: name.into(),
+                how,
+            })
+            .into();
         pod1.containers.push(ContainerSummary {
             name: "api".into(),
             image: "ghcr.io/wackops-demo/checkout-api:1.14.2".into(),
@@ -366,6 +380,7 @@ impl DemoCluster {
         pod2.replicas_ready = Some(0);
         pod2.replicas_desired = Some(1);
         pod2.labels.insert("app".into(), "ledger-worker".into());
+        pod2.relations.controller = Some("demo-dep-ledger".into());
         pod2.owner_refs.push(OwnerRefSummary {
             api_version: "apps/v1".into(),
             kind: "Deployment".into(),
@@ -1036,7 +1051,7 @@ fn gpu_resources(ctx_id: &ContextId, now: DateTime<Utc>) -> Vec<ResourceSummary>
                 "metadata": {
                     "name": "nvidia-device-plugin-daemonset-q8vmd", "namespace": "monitoring", "uid": "demo-ai-device-plugin",
                     "creationTimestamp": ago(42 * 86_400), "resourceVersion": "1001",
-                    "ownerReferences": [{ "apiVersion": "apps/v1", "kind": "DaemonSet", "name": "nvidia-device-plugin-daemonset", "uid": "demo-ds-device-plugin" }]
+                    "ownerReferences": [{ "apiVersion": "apps/v1", "kind": "DaemonSet", "name": "nvidia-device-plugin-daemonset", "uid": "demo-ds-device-plugin", "controller": true }]
                 },
                 "spec": { "nodeName": "k8s-gpu-01", "containers": [{ "name": "plugin", "image": "nvcr.io/nvidia/k8s-device-plugin:v0.18.0",
                     "resources": { "requests": { "cpu": "50m" }, "limits": { "memory": "128Mi" } } }] },
@@ -1054,7 +1069,7 @@ fn gpu_resources(ctx_id: &ContextId, now: DateTime<Utc>) -> Vec<ResourceSummary>
                 "metadata": {
                     "name": "nvidia-dcgm-exporter-7c2lx", "namespace": "monitoring", "uid": "demo-ai-dcgm-exporter",
                     "creationTimestamp": ago(42 * 86_400), "resourceVersion": "1001",
-                    "ownerReferences": [{ "apiVersion": "apps/v1", "kind": "DaemonSet", "name": "nvidia-dcgm-exporter", "uid": "demo-ds-dcgm-exporter" }]
+                    "ownerReferences": [{ "apiVersion": "apps/v1", "kind": "DaemonSet", "name": "nvidia-dcgm-exporter", "uid": "demo-ds-dcgm-exporter", "controller": true }]
                 },
                 "spec": { "nodeName": "k8s-gpu-01", "containers": [{ "name": "exporter", "image": "nvcr.io/nvidia/k8s/dcgm-exporter:4.7.0-4.9.0-distroless",
                     "resources": { "requests": { "cpu": "50m" }, "limits": { "memory": "128Mi" } } }] },
@@ -1125,6 +1140,7 @@ fn base_resource(
         selector: BTreeMap::new(),
         config_refs: Vec::new(),
         ingress_backends: Vec::new(),
+        relations: Default::default(),
         gpu: None,
     }
 }

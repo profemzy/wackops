@@ -1,0 +1,339 @@
+//! Reads what a previewed change can affect.
+
+use crate::WackOpsEngine;
+use futures::future::join_all;
+use wackops_domain::{
+    ActionPreview, BlastRadius, ContextId, DiffLineKind, ErrorDetail, Generation, MutationKind,
+    MutationRequest, NamespaceScope, RequestState, ResourceSummary,
+};
+use wackops_graph::{Change, Template, blast_radius};
+use wackops_kube::client::list_dynamic_resources;
+
+/// API group, plural and shown name of what is read.
+const KINDS: [(&str, &str, &str); 13] = [
+    ("", "pods", "Pods"),
+    ("", "services", "Services"),
+    ("", "persistentvolumeclaims", "PersistentVolumeClaims"),
+    ("networking.k8s.io", "ingresses", "Ingresses"),
+    ("gateway.networking.k8s.io", "httproutes", "HTTPRoutes"),
+    ("gateway.networking.k8s.io", "grpcroutes", "GRPCRoutes"),
+    (
+        "autoscaling",
+        "horizontalpodautoscalers",
+        "HorizontalPodAutoscalers",
+    ),
+    ("apps", "deployments", "Deployments"),
+    ("apps", "replicasets", "ReplicaSets"),
+    ("apps", "statefulsets", "StatefulSets"),
+    ("apps", "daemonsets", "DaemonSets"),
+    ("batch", "jobs", "Jobs"),
+    ("batch", "cronjobs", "CronJobs"),
+];
+
+/// What the change does to the object, or `None` if it cannot affect anything else.
+pub(crate) fn change_of(req: &MutationRequest, preview: &ActionPreview) -> Option<Change> {
+    if preview.is_noop {
+        return None;
+    }
+    let pods = |scale_to, template| Some(Change::Pods { scale_to, template });
+    // Other kinds can count something else than Pods, or replace them in another way
+    let kind = match req.target.api_version.starts_with("apps/") {
+        true => req.target.kind.as_str(),
+        false => "",
+    };
+    let has_replicas = matches!(kind, "Deployment" | "StatefulSet" | "ReplicaSet");
+    let rolls_out = matches!(kind, "Deployment" | "StatefulSet" | "DaemonSet");
+    match req.mutation_kind {
+        MutationKind::Delete => Some(Change::Delete),
+        MutationKind::Restart if rolls_out => pods(None, Template::Changed),
+        MutationKind::Scale if has_replicas => {
+            pods(Some(req.desired_replicas.unwrap_or(1)), Template::Same)
+        }
+        MutationKind::Restart | MutationKind::Scale | MutationKind::PatchConfigMap => {
+            Some(Change::Edit)
+        }
+        MutationKind::ApplyYaml if !has_replicas && !rolls_out => Some(Change::Edit),
+        MutationKind::ApplyYaml => {
+            let lines = &preview.diff_lines;
+            let under = |field: &str| {
+                let field = field.to_string();
+                move |path: &str| path == field || path.starts_with(&format!("{field}."))
+            };
+            let (template, strategy, update_strategy) = (
+                under("spec.template"),
+                under("spec.strategy"),
+                under("spec.updateStrategy"),
+            );
+            let mut in_template = lines.iter().filter(|d| template(&d.path)).peekable();
+            let strategy_changes = lines
+                .iter()
+                .any(|d| strategy(&d.path) || update_strategy(&d.path) || d.path == "spec.paused");
+            let template = if !rolls_out || in_template.peek().is_none() {
+                Template::Same
+            } else if strategy_changes || in_template.all(|d| d.kind == DiffLineKind::Removed) {
+                // The cluster keeps many fields that the YAML only leaves out
+                Template::MayChange
+            } else {
+                Template::Changed
+            };
+            let replicas = lines
+                .iter()
+                .find(|d| has_replicas && d.path == "spec.replicas");
+            let replicas = replicas.and_then(|d| d.new_value.as_ref()?.parse().ok());
+            if replicas.is_none() && template == Template::Same {
+                return Some(Change::Edit);
+            }
+            pods(replicas, template)
+        }
+        MutationKind::CreateYaml
+        | MutationKind::RolloutUndo
+        | MutationKind::SuspendCronJob
+        | MutationKind::ResumeCronJob => None,
+    }
+}
+
+impl WackOpsEngine {
+    /// What else the change of this preview affects. `None` if it only changes the object itself.
+    pub async fn get_blast_radius(
+        &self,
+        preview_id: &str,
+    ) -> Result<Option<BlastRadius>, ErrorDetail> {
+        let (context_id, target, change) = {
+            let previews = self.pending_previews.read().await;
+            let Some(entry) = previews.get(preview_id) else {
+                return Err(ErrorDetail::new(
+                    "PREVIEW_EXPIRED",
+                    "This preview is too old. Refresh it.",
+                    None,
+                    true,
+                    None,
+                ));
+            };
+            let Some(change) = entry.change else {
+                return Ok(None);
+            };
+            (entry.context_id.clone(), entry.target.clone(), change)
+        };
+        let namespace = match target.kind.as_str() {
+            "Namespace" => Some(target.name.clone()),
+            _ => target.namespace.clone(),
+        };
+        let scope = match &namespace {
+            Some(namespace) => NamespaceScope::Single {
+                namespace: namespace.clone(),
+            },
+            None => NamespaceScope::AllNamespaces,
+        };
+        let reads = KINDS.iter().map(|(group, plural, name)| {
+            let (context_id, scope) = (&context_id, &scope);
+            async move {
+                (
+                    *name,
+                    self.list_related(context_id, group, plural, scope).await,
+                )
+            }
+        });
+        let mut all = Vec::new();
+        let mut unread = Vec::new();
+        for (name, list) in join_all(reads).await {
+            match list {
+                Some(list) => all.extend(list),
+                None => unread.push(name.to_string()),
+            }
+        }
+        let mut result = blast_radius(&target, change, &all);
+        result.unread = unread;
+        result.namespace = namespace;
+        Ok(Some(result))
+    }
+
+    /// Reads a list only for this answer, so a failure does not change what other views show.
+    /// `None` if it could not be read, and empty if the cluster does not have this kind.
+    async fn list_related(
+        &self,
+        context_id: &ContextId,
+        group: &str,
+        plural: &str,
+        scope: &NamespaceScope,
+    ) -> Option<Vec<ResourceSummary>> {
+        if self.demo_clusters.read().await.contains_key(context_id) {
+            let list = self.list_resources(context_id, Generation(0), plural, None, scope);
+            let list = list.await;
+            return list.data.filter(|_| list.state == RequestState::Live);
+        }
+        let (descriptor, discovered) = {
+            let contexts = self.contexts.read().await;
+            let context = contexts.get(context_id)?;
+            let mut all = context.descriptors.iter();
+            let found = all.find(|d| d.group == group && d.plural == plural);
+            (found.cloned(), context.descriptors_discovered)
+        };
+        let Some(descriptor) = descriptor else {
+            return discovered.then(Vec::new);
+        };
+        let client = self.get_or_build_client(context_id).await.ok()?;
+        let list = list_dynamic_resources(&client, context_id, &descriptor, scope);
+        list.await.ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wackops_domain::{ContextId, DiffLineKind, RbacVerdict, ResourceRef, SemanticDiffLine};
+
+    fn change(kind: &str, paths: &[(&str, Option<&str>)]) -> Option<Change> {
+        change_by(MutationKind::ApplyYaml, "apps/v1", kind, paths)
+    }
+
+    fn change_by(
+        mutation_kind: MutationKind,
+        api_version: &str,
+        kind: &str,
+        paths: &[(&str, Option<&str>)],
+    ) -> Option<Change> {
+        let context_id = ContextId::new("c");
+        let target = ResourceRef {
+            context_id: context_id.clone(),
+            api_version: api_version.into(),
+            kind: kind.into(),
+            plural: String::new(),
+            namespace: None,
+            name: "api".into(),
+            uid: String::new(),
+            resource_version: None,
+        };
+        let req = MutationRequest {
+            context_id: context_id.clone(),
+            target: target.clone(),
+            mutation_kind,
+            desired_replicas: Some(3),
+            yaml_content: None,
+            config_map_data: None,
+            target_revision: None,
+            preview_id: None,
+            ai_attribution: None,
+        };
+        let line = |(path, new): &(&str, Option<&str>)| SemanticDiffLine {
+            kind: match new {
+                Some(_) => DiffLineKind::Modified,
+                None => DiffLineKind::Removed,
+            },
+            path: path.to_string(),
+            old_value: None,
+            new_value: new.map(String::from),
+            display: String::new(),
+        };
+        let preview = ActionPreview {
+            preview_id: String::new(),
+            context_id,
+            target,
+            mutation_kind,
+            summary: String::new(),
+            impact_lines: Vec::new(),
+            diff_lines: paths.iter().map(line).collect(),
+            security_warnings: Vec::new(),
+            dry_run_passed: true,
+            dry_run_message: String::new(),
+            rbac_verdict: RbacVerdict::Allowed,
+            write_mode_active: false,
+            is_noop: paths.is_empty(),
+            requires_typed_confirmation: false,
+            can_execute: false,
+            blocked_reason: None,
+            gitops_owner: None,
+            git_patch: None,
+        };
+        change_of(&req, &preview)
+    }
+
+    #[test]
+    fn judges_edited_yaml_by_its_changed_fields() {
+        let pods = |scale_to, template| Some(Change::Pods { scale_to, template });
+        let image = ("spec.template.spec.containers[0].image", Some("api:2"));
+        let left_out = ("spec.template.spec.dnsPolicy", None);
+        let replicas = ("spec.replicas", Some("0"));
+        let strategy = ("spec.strategy.type", Some("Recreate"));
+        for (kind, lines, expected) in [
+            ("Deployment", vec![image], pods(None, Template::Changed)),
+            ("Deployment", vec![replicas], pods(Some(0), Template::Same)),
+            (
+                "Deployment",
+                vec![replicas, image],
+                pods(Some(0), Template::Changed),
+            ),
+            (
+                "Deployment",
+                vec![left_out, image],
+                pods(None, Template::Changed),
+            ),
+            (
+                "Deployment",
+                vec![left_out],
+                pods(None, Template::MayChange),
+            ),
+            (
+                "Deployment",
+                vec![strategy, image],
+                pods(None, Template::MayChange),
+            ),
+            // Left out of the YAML, so nobody knows the new number
+            (
+                "Deployment",
+                vec![("spec.replicas", None)],
+                Some(Change::Edit),
+            ),
+            (
+                "Deployment",
+                vec![("metadata.labels.a", Some("b"))],
+                Some(Change::Edit),
+            ),
+            // A ReplicaSet uses a new template only for new Pods
+            ("ReplicaSet", vec![image], Some(Change::Edit)),
+            ("ReplicaSet", vec![replicas], pods(Some(0), Template::Same)),
+            // One replica of it can be many Pods
+            ("LeaderWorkerSet", vec![replicas, image], Some(Change::Edit)),
+            ("Deployment", vec![], None),
+        ] {
+            assert_eq!(change(kind, &lines), expected, "{kind} {lines:?}");
+        }
+    }
+
+    #[test]
+    fn counts_pods_only_for_the_workloads_of_kubernetes() {
+        let lines = [("spec.replicas", Some("3"))];
+        let pods = |scale_to, template| Some(Change::Pods { scale_to, template });
+        for (mutation, api_version, kind, expected) in [
+            (
+                MutationKind::Scale,
+                "apps/v1",
+                "StatefulSet",
+                pods(Some(3), Template::Same),
+            ),
+            (
+                MutationKind::Scale,
+                "leaderworkerset.x-k8s.io/v1",
+                "LeaderWorkerSet",
+                Some(Change::Edit),
+            ),
+            (
+                MutationKind::Restart,
+                "apps/v1",
+                "DaemonSet",
+                pods(None, Template::Changed),
+            ),
+            (
+                MutationKind::Restart,
+                "serving.kserve.io/v1beta1",
+                "InferenceService",
+                Some(Change::Edit),
+            ),
+        ] {
+            assert_eq!(
+                change_by(mutation, api_version, kind, &lines),
+                expected,
+                "{kind}"
+            );
+        }
+    }
+}

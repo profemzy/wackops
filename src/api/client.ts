@@ -3,6 +3,7 @@ import type {
   ActionExecutionResult,
   ActionPreview,
   ActivityEntry,
+  BlastRadius,
   AiConnectionTestResult,
   AiContextEgressPolicy,
   AiContextPolicyEntry,
@@ -130,6 +131,8 @@ export interface WackOpsApi {
   ): Promise<WriteModeState>;
   getWriteMode(contextId: ContextId): Promise<WriteModeState>;
   previewMutation(request: MutationRequest): Promise<ActionPreview>;
+  /** Null if the change only affects the object itself. */
+  getBlastRadius(previewId: string): Promise<BlastRadius | null>;
   executeMutation(
     request: MutationRequest,
     confirmationText: string | null,
@@ -266,6 +269,7 @@ const tauriApi: WackOpsApi = {
     invoke<WriteModeState>('set_write_mode', { contextId, enabled, reason }),
   getWriteMode: (contextId) => invoke<WriteModeState>('get_write_mode', { contextId }),
   previewMutation: (request) => invoke<ActionPreview>('preview_mutation', { request }),
+  getBlastRadius: (previewId) => invoke<BlastRadius | null>('get_blast_radius', { previewId }),
   executeMutation: (request, confirmationText) =>
     invoke<ActionExecutionResult>('execute_mutation', { request, confirmationText }),
   fetchPodLogs: (contextId, namespace, podName, container, previous, timestamps, tailLines) =>

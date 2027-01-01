@@ -360,6 +360,7 @@ mod tests {
                 selector: BTreeMap::new(),
                 config_refs: Vec::new(),
                 ingress_backends: Vec::new(),
+                relations: Default::default(),
                 gpu: None,
             });
         }
