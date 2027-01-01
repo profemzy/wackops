@@ -662,6 +662,64 @@ describe('Ìṣàkóso UI truthfulness and safety invariants', () => {
     expect(executed).toEqual(['p1', 'p3']);
   });
 
+  it('shows why a log stream could not open instead of pretending to follow it', async () => {
+    const api = buildMockApi({ offline: false });
+    api.startLogStream = async (contextId, generation, _ns, podName, _c, _p, _t, _tail, onBatch) => {
+      onBatch({
+        streamId: 's1',
+        contextId,
+        generation,
+        podName,
+        containerName: 'api',
+        lines: [],
+        droppedCount: 0,
+        ended: true,
+        error: { code: 'FORBIDDEN', message: 'pods/log is forbidden', httpStatus: 403, retryable: false, nextStep: null, correlationId: 'c1' },
+      });
+      return 's1';
+    };
+    setApiClientForTesting(api);
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getAllByText(/Test Cluster A/).length).toBeGreaterThan(0);
+    });
+    const nav = within(screen.getByRole('navigation', { name: 'Primary' }));
+    fireEvent.click(nav.getByRole('button', { name: /^Pods\b/i }));
+    fireEvent.click(await screen.findByRole('button', { name: /Open logs for checkout-api-0/i }));
+    await screen.findByText(/No log lines/i);
+    fireEvent.click(screen.getByRole('button', { name: /^Follow$/ }));
+
+    expect(await screen.findByText('pods/log is forbidden')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^Follow$/ })).toBeInTheDocument();
+    expect(screen.queryByText(/Log stream ended/i)).not.toBeInTheDocument();
+  });
+
+  it('closes a pinned inspector when saving settings removes its context', async () => {
+    const api = buildMockApi({ offline: false });
+    const contexts = await api.listContexts();
+    setApiClientForTesting(api);
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getAllByText(/Test Cluster A/).length).toBeGreaterThan(0);
+    });
+    const nav = within(screen.getByRole('navigation', { name: 'Primary' }));
+    fireEvent.click(nav.getByRole('button', { name: /^Pods\b/i }));
+    fireEvent.click(await screen.findByRole('button', { name: /Open logs for checkout-api-0/i }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Pin inspector' }));
+    fireEvent.click(nav.getByRole('button', { name: /^Settings\b/i }));
+
+    fireEvent.change(await screen.findByLabelText(/Additional kubeconfig file paths/i), {
+      target: { value: '/other/kubeconfig' },
+    });
+    expect(screen.getByRole('button', { name: 'Unpin inspector' })).toBeInTheDocument();
+
+    api.listContexts = async () => contexts.filter((c) => c.id !== 'test-ctx-a');
+    fireEvent.click(screen.getByRole('button', { name: /Save preferences/i }));
+    await waitFor(() => {
+      expect(screen.queryByRole('button', { name: 'Unpin inspector' })).not.toBeInTheDocument();
+    });
+  });
+
   it('excludes Succeeded pods from Running filter and updates accessible table name across routes', async () => {
     const base = buildMockApi({ offline: false });
     const succeededPod: ResourceSummary = {

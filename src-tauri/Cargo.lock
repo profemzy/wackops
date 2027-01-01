@@ -1920,6 +1920,7 @@ dependencies = [
  "flate2",
  "futures",
  "http",
+ "hyper-util",
  "isakoso-diagnostics",
  "isakoso-domain",
  "k8s-openapi",
@@ -1930,6 +1931,7 @@ dependencies = [
  "thiserror 2.0.27",
  "tokio",
  "tokio-util",
+ "tower",
  "tracing",
  "uuid",
 ]
