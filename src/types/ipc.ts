@@ -403,6 +403,17 @@ export interface IncidentFinding {
   occurrenceCount: number;
 }
 
+/** Findings from the resources that could be read, and the ones that could not. */
+export interface IncidentReport {
+  findings: IncidentFinding[];
+  unread: UnreadSource[];
+}
+
+export interface UnreadSource {
+  resource: string;
+  error: ErrorDetail;
+}
+
 export interface ProjectDefinition {
   id: string;
   name: string;
@@ -504,6 +515,8 @@ export interface HomeOverview {
   incidentCount: number | null;
   hygieneCount: number | null;
   topIncidents?: IncidentFinding[];
+  /** Resources that the incident check needs but could not read. */
+  incidentsUnread: string[];
   topHygieneRules?: HygieneRuleSummary[];
 }
 
@@ -578,6 +591,11 @@ export function scopeLabel(scope: NamespaceScope): string {
   if (scope.kind === 'allNamespaces') return 'All namespaces';
   if (scope.kind === 'clusterScoped') return 'Cluster-scoped';
   return scope.namespace;
+}
+
+/** What may be wrong with a list of incidents if `unread` resources could not be read. */
+export function incidentGapNote(unread: string[]): string {
+  return `Some incidents may be missing or out of date. Could not read: ${unread.join(', ')}.`;
 }
 
 export function allowsNumericCount(state: RequestState): boolean {

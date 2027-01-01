@@ -22,7 +22,7 @@ import type {
   NamespaceScope,
   ResourceRef,
 } from '@/types/ipc';
-import { allowsNumericCount, formatOutcomeLabel, formatUtcTimestamp, scopeLabel } from '@/types/ipc';
+import { allowsNumericCount, formatOutcomeLabel, formatUtcTimestamp, incidentGapNote, scopeLabel } from '@/types/ipc';
 
 interface HomeViewProps {
   context: ContextInfo | null;
@@ -43,17 +43,14 @@ interface HomeViewProps {
 }
 
 function HealthRing({
-  incidentCount,
+  incidentCount: count,
   effectiveState,
-  available,
 }: {
   incidentCount: number | null;
   effectiveState: HomeOverview['connectionState'];
-  available: boolean;
 }) {
   const radius = 34;
   const circumference = 2 * Math.PI * radius;
-  const count = effectiveState !== 'offline' && available && incidentCount !== null ? incidentCount : null;
   const hasIncidents = count !== null && count > 0;
   const ratio = count === null ? 0 : count === 0 ? 1 : Math.min(1, Math.max(0.18, count / 10));
   const strokeDashoffset = circumference * (1 - ratio);
@@ -267,13 +264,14 @@ export function HomeView({
   const nodesReady = nodesReadable ? scopedOverview?.nodesReady ?? 0 : 0;
   const nodesNotReady = Math.max(0, nodesTotal - nodesReady);
 
-  const overviewAvailable = Boolean(scopedOverview && !isOffline && allowsNumericCount(scopedOverview.connectionState));
-  const eventsReadable = overviewAvailable && canRead(scopedOverview?.eventsState);
-  // Without events, finding no incident does not mean that there is none.
-  const foundIncidents = overviewAvailable ? scopedOverview?.incidentCount ?? null : null;
-  const incidentCount = eventsReadable || foundIncidents ? foundIncidents : null;
-  const topIncidents = overviewAvailable ? scopedOverview?.topIncidents ?? [] : [];
-  const topHygieneRules = overviewAvailable ? scopedOverview?.topHygieneRules ?? [] : [];
+  const contacted = Boolean(scopedOverview && !isOffline);
+  const eventsReadable = canRead(scopedOverview?.eventsState);
+  // If something could not be read, finding no incident does not mean that there is none.
+  const incidentsUnread = scopedOverview?.incidentsUnread ?? [];
+  const foundIncidents = podsReadable ? scopedOverview?.incidentCount ?? null : null;
+  const incidentCount = incidentsUnread.length === 0 || foundIncidents ? foundIncidents : null;
+  const topIncidents = podsReadable ? scopedOverview?.topIncidents ?? [] : [];
+  const topHygieneRules = podsReadable ? scopedOverview?.topHygieneRules ?? [] : [];
 
   return (
     <div className="main-scroll">
@@ -320,7 +318,6 @@ export function HomeView({
             <HealthRing
               incidentCount={incidentCount}
               effectiveState={effectiveState}
-              available={overviewAvailable}
             />
             <div className="health-ring-list tabular">
               <div className="health-ring-row">
@@ -345,9 +342,7 @@ export function HomeView({
               <div className="health-ring-row">
                 <span className="health-ring-label">Hygiene Checks</span>
                 <strong style={{ color: 'var(--isakoso-hygiene-text)' }}>
-                  {overviewAvailable && scopedOverview?.hygieneCount !== null
-                    ? scopedOverview?.hygieneCount
-                    : '--'}
+                  {fmtCount(scopedOverview?.podsState, scopedOverview?.hygieneCount)}
                 </strong>
               </div>
               <div className="health-ring-row">
@@ -522,13 +517,21 @@ export function HomeView({
               <ArrowRight size={13} aria-hidden="true" />
             </button>
           </div>
-          {!overviewAvailable ? (
+          {podsReadable && incidentsUnread.length > 0 && (
             <p style={{ margin: 0, color: 'var(--isakoso-ink-muted)', fontSize: '0.83rem' }}>
-              Incident findings unavailable until cluster contact succeeds.
+              {topIncidents.length === 0 && 'No incidents found in what could be read. '}
+              {incidentGapNote(incidentsUnread)}
+            </p>
+          )}
+          {!podsReadable ? (
+            <p style={{ margin: 0, color: 'var(--isakoso-ink-muted)', fontSize: '0.83rem' }}>
+              {contacted
+                ? 'Incident findings unavailable because Pods could not be read.'
+                : 'Incident findings unavailable until cluster contact succeeds.'}
             </p>
           ) : topIncidents.length === 0 ? (
             <>
-              {eventsReadable ? (
+              {incidentsUnread.length === 0 && (
                 <div
                   style={{
                     display: 'flex',
@@ -545,10 +548,6 @@ export function HomeView({
                   <CheckCircle2 size={15} aria-hidden="true" style={{ flexShrink: 0 }} />
                   <span>No active runtime incidents detected in {scopeLabel(scope)}.</span>
                 </div>
-              ) : (
-                <p style={{ margin: 0, color: 'var(--isakoso-ink-muted)', fontSize: '0.83rem' }}>
-                  No incidents found, but events could not be read, so some may be missing.
-                </p>
               )}
 
               {topHygieneRules.length > 0 && (
@@ -657,7 +656,7 @@ export function HomeView({
                 </div>
               ) : (
                 <p style={{ margin: 0, color: 'var(--isakoso-ink-muted)', fontSize: '0.83rem' }}>
-                  {overviewAvailable
+                  {contacted
                     ? 'Events could not be read, so there may be Warning events you cannot see.'
                     : 'Event data unavailable until cluster contact succeeds.'}
                 </p>

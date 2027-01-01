@@ -13,12 +13,13 @@ import type {
   ErrorDetail,
   Generation,
   IncidentFinding,
+  IncidentReport,
   MutationRequest,
   NamespaceScope,
   RequestState,
   ResourceRef,
 } from '@/types/ipc';
-import { allowsNumericCount, scopeLabel } from '@/types/ipc';
+import { allowsNumericCount, incidentGapNote, scopeLabel } from '@/types/ipc';
 
 interface IncidentLensViewProps {
   context: ContextInfo | null;
@@ -81,7 +82,7 @@ export function IncidentLensView({
   const effectiveAiGen = aiGeneration ?? generation;
   const aiSession = useAiSession(context?.id ?? null, effectiveAiGen);
   const [state, setState] = useState<RequestState>('idle');
-  const [findings, setFindings] = useState<IncidentFinding[]>([]);
+  const [report, setReport] = useState<IncidentReport | null>(null);
   const [error, setError] = useState<ErrorDetail | null>(null);
   const [search, setSearch] = useState('');
   const [nsFilter, setNsFilter] = useState('all');
@@ -110,14 +111,14 @@ export function IncidentLensView({
   const prevCtxRef = useRef<string | null>(null);
   const load = async () => {
     if (!context) {
-      setFindings([]);
+      setReport(null);
       return;
     }
     const targetCtxId = context.id;
     const seq = ++seqRef.current;
     if (prevCtxRef.current !== targetCtxId) {
       prevCtxRef.current = targetCtxId;
-      setFindings([]);
+      setReport(null);
     }
     setState('loading');
     setError(null);
@@ -126,10 +127,11 @@ export function IncidentLensView({
       if (seq !== seqRef.current || res.contextId !== targetCtxId) return;
       setState(res.state);
       setError(res.error);
-      setFindings(res.data ?? []);
+      setReport(res.data);
       onFreshness?.(targetCtxId, res.state, res.lastSuccessAt, res.error);
     } catch (err) {
       if (seq !== seqRef.current) return;
+      setReport(null);
       setState('error');
       setError({
         code: 'INCIDENTS_ERROR',
@@ -149,6 +151,10 @@ export function IncidentLensView({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [context?.id, generation, scope.kind, scope.kind === 'single' ? scope.namespace : '']);
+
+  const shown = allowsNumericCount(state) && report !== null;
+  const findings = useMemo(() => report?.findings ?? [], [report]);
+  const unread = report?.unread ?? [];
 
   const availableNamespaces = useMemo(() => {
     const set = new Set<string>();
@@ -192,6 +198,8 @@ export function IncidentLensView({
   const totalIncidents = findings.filter((f) => f.category === 'incident').length;
   const totalHygiene = findings.filter((f) => f.category === 'hygiene').length;
 
+  const gapNote = unread.length > 0 ? incidentGapNote(unread.map((u) => u.resource)) : null;
+
   const toggleRule = (rule: string) => {
     setCollapsedRules((prev) => ({ ...prev, [rule]: !prev[rule] }));
   };
@@ -203,7 +211,7 @@ export function IncidentLensView({
           <h1 className="view-title">
             Incident Lens{' '}
             <span className="tabular" style={{ color: 'var(--isakoso-ink-muted)', fontWeight: 500 }}>
-              ({allowsNumericCount(state) ? `${totalIncidents} active · ${totalHygiene} hygiene` : '--'})
+              ({shown ? `${totalIncidents} active · ${totalHygiene} hygiene` : '--'})
             </span>
           </h1>
           <p className="view-scope-subtitle">
@@ -212,7 +220,7 @@ export function IncidentLensView({
           </p>
         </div>
         <div className="toolbar-row">
-          {aiReady && totalIncidents > 0 && context && (
+          {aiReady && shown && totalIncidents > 0 && context && (
             <button
               type="button"
               className="btn btn-ai"
@@ -222,7 +230,7 @@ export function IncidentLensView({
                   contextId: context.id,
                   generation: effectiveAiGen,
                   taskKind: 'diagnoseIncident',
-                  userPrompt: `Synthesize the ${incidents.length} active runtime incident(s) in ${scopeLabel(scope)}, group correlated failures, and prioritize safe investigation steps.`,
+                  userPrompt: `Synthesize the ${incidents.length} active runtime incident(s) in ${scopeLabel(scope)}, group correlated failures, and prioritize safe investigation steps.${gapNote ? ` ${gapNote}` : ''}`,
                   attachments: [{ kind: 'incidents', findings: incidents }],
                 })
               }
@@ -277,12 +285,12 @@ export function IncidentLensView({
               type="button"
               className="segmented-btn"
               aria-pressed={categoryFilter === key}
-              aria-label={`${label}, ${count}`}
+              aria-label={shown ? `${label}, ${count}` : label}
               onClick={() => setCategoryFilter(key)}
             >
               <span>{label}</span>
               <span className="seg-count" aria-hidden="true">
-                {count}
+                {shown ? count : '--'}
               </span>
             </button>
           ))}
@@ -296,6 +304,19 @@ export function IncidentLensView({
         error={error}
         onRetry={() => void load()}
       />
+
+      {shown && gapNote && (
+        <div className="state-banner warning" role="status">
+          <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
+            <div>{gapNote}</div>
+            {unread.map((u) => (
+              <div key={u.resource} style={{ marginTop: 4, fontSize: '0.76rem' }}>
+                {u.resource}: {u.error.message}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {aiReady &&
         aiSession.state.manifest &&
@@ -369,7 +390,7 @@ export function IncidentLensView({
           />
         )}
 
-      {allowsNumericCount(state) && (
+      {shown && (
         <>
           {(categoryFilter === 'all' || categoryFilter === 'incident') && (
             <section style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
@@ -379,11 +400,19 @@ export function IncidentLensView({
               </h2>
               {incidents.length === 0 ? (
                 <div className="empty-state" style={{ padding: 18 }}>
-                  <h3>No active runtime incidents detected</h3>
-                  <p>
-                    Zero CrashLoopBackOff, OOMKilled, NotReady nodes, degraded replicas, or Warning events
-                    match this scope.
-                  </p>
+                  <h3>
+                    {totalIncidents > 0
+                      ? 'No incidents match the filter'
+                      : unread.length > 0
+                      ? 'No incidents found in what could be read'
+                      : 'No active runtime incidents detected'}
+                  </h3>
+                  {totalIncidents === 0 && unread.length === 0 && (
+                    <p>
+                      Zero CrashLoopBackOff, OOMKilled, NotReady nodes, degraded replicas, or Warning events
+                      match this scope.
+                    </p>
+                  )}
                 </div>
               ) : (
                 incidents.map((f) => {

@@ -11,6 +11,7 @@ import { useAiSession } from '@/components/ai/useAiSession';
 import { ResourceInspector } from '@/components/inspector/ResourceInspector';
 import { MutationPreviewDialog } from '@/components/MutationPreviewDialog';
 import { resetApiClient, setApiClientForTesting, type IsakosoApi } from '@/api/client';
+import { IncidentLensView } from '@/views/IncidentLensView';
 import type {
   ActionPreview,
   AiProviderProfile,
@@ -199,6 +200,7 @@ function buildMinimalMockApi(overrides: Partial<IsakosoApi> = {}): IsakosoApi {
       workloadsDegraded: 0,
       eventsState: 'live',
       warningEvents: [],
+      incidentsUnread: [],
       recentActivity: [],
       incidentCount: 0,
       hygieneCount: 0,
@@ -218,7 +220,7 @@ function buildMinimalMockApi(overrides: Partial<IsakosoApi> = {}): IsakosoApi {
       generation: g,
       scope,
       state: 'live',
-      data: [],
+      data: { findings: [], unread: [] },
       lastSuccessAt: ctx.lastContactAt,
       error: null,
       durationMs: 1,
@@ -815,6 +817,66 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
     for (const control of controls()) expect(control).toBeDisabled();
     await act(async () => finishSave());
     for (const control of controls()) expect(control).toBeEnabled();
+  });
+
+  it('tells the AI which resources the incident check could not read', async () => {
+    const prepareSpy = vi.fn(async (_request: { userPrompt: string }) => new Promise<never>(() => {}));
+    const base = buildMinimalMockApi({ prepareAiPrompt: prepareSpy });
+    const { getIncidents } = base;
+    const error = {
+      code: 'FORBIDDEN',
+      message: 'forbidden',
+      httpStatus: 403,
+      retryable: false,
+      nextStep: null,
+      correlationId: 'c',
+    };
+    base.getIncidents = async (...args) => ({
+      ...(await getIncidents(...args)),
+      data: {
+        findings: [
+          {
+            id: 'inc',
+            category: 'incident',
+            severity: 'critical',
+            title: 'Pod CrashLoopBackOff',
+            summary: 'Container api is restarting',
+            target: {
+              contextId: 'ctx-a',
+              apiVersion: 'v1',
+              kind: 'Pod',
+              plural: 'pods',
+              namespace: 'payments',
+              name: 'api-0',
+              uid: 'u',
+              resourceVersion: '1',
+            },
+            evidence: [],
+            guidance: 'Inspect logs.',
+            isHeuristicAdvice: false,
+            firstSeen: null,
+            lastSeen: null,
+            occurrenceCount: 1,
+          },
+        ],
+        unread: [{ resource: 'Jobs', error }],
+      },
+    });
+    setApiClientForTesting(base);
+    render(
+      <IncidentLensView
+        context={(await base.listContexts())[0]!}
+        generation={1}
+        scope={{ kind: 'allNamespaces' }}
+        aiAvailability="ready"
+        onSelectResource={() => {}}
+      />,
+    );
+    fireEvent.click(await screen.findByRole('button', { name: /Synthesize Incidents/i }));
+    await waitFor(() => expect(prepareSpy).toHaveBeenCalled());
+    expect(prepareSpy.mock.calls[0]![0].userPrompt).toContain(
+      'Some incidents may be missing or out of date. Could not read: Jobs.',
+    );
   });
 
   it('regenerating under the ask policy shows the new prompt for review instead of sending it', async () => {

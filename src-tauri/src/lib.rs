@@ -4,7 +4,7 @@ use isakoso_domain::{
     AiContextEgressPolicy, AiContextPolicyEntry, AiModelsResult, AiProviderProfile,
     AiProviderProfileInput, AiSettings, AiStreamEnvelope, ApiResourceDescriptor, ContextId,
     ContextInfo, DependencyGraph, DiagnosticsReport, ErrorDetail, EventSummary, Generation,
-    HelmListResult, HelmReleaseSummary, HelmRevisionDiff, HomeOverview, IncidentFinding, LogBatch,
+    HelmListResult, HelmReleaseSummary, HelmRevisionDiff, HomeOverview, IncidentReport, LogBatch,
     LogLine, MutationRequest, NamespaceScope, PortForwardInfo, PrepareAiPromptRequest,
     PreparedPromptManifest, ProjectDefinition, RbacCheckRequest, RbacCheckResult, ResourceDetail,
     ResourceRef, ResourceSummary, ScopedResponse, SearchResultItem, UserPreferences,
@@ -232,7 +232,7 @@ async fn get_incidents(
     context_id: ContextId,
     generation: Generation,
     scope: NamespaceScope,
-) -> Result<ScopedResponse<Vec<IncidentFinding>>, String> {
+) -> Result<ScopedResponse<IncidentReport>, String> {
     Ok(state
         .engine
         .get_incidents(&context_id, generation, &scope)

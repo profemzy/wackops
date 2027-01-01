@@ -307,6 +307,7 @@ function buildMockApi(options?: { offline?: boolean }): IsakosoApi {
       incidentCount: offline ? null : 0,
       hygieneCount: offline ? null : 0,
       topIncidents: [],
+      incidentsUnread: [],
     }),
     getDependencyGraph: async (id, g, scope) => ({
       contextId: id,
@@ -323,7 +324,7 @@ function buildMockApi(options?: { offline?: boolean }): IsakosoApi {
       generation: g,
       scope,
       state: 'live',
-      data: [],
+      data: { findings: [], unread: [] },
       lastSuccessAt: ctx.lastContactAt,
       error: null,
       durationMs: 2,
@@ -959,6 +960,7 @@ describe('Ìṣàkóso UI truthfulness and safety invariants', () => {
           incidentCount: null,
           hygieneCount: null,
           topIncidents: [],
+          incidentsUnread: [],
         };
       }
       return origHome(id, g, s);
@@ -1162,12 +1164,63 @@ describe('Ìṣàkóso UI truthfulness and safety invariants', () => {
     });
   });
 
+  it('shows found incidents on Home next to what could not be read', async () => {
+    const base = buildMockApi({ offline: false });
+    const { getHomeOverview } = base;
+    base.getHomeOverview = async (...args) => ({
+      ...(await getHomeOverview(...args)),
+      connectionState: 'unauthorized',
+      nodesState: 'unauthorized',
+      workloadsState: 'unauthorized',
+      incidentCount: 1,
+      incidentsUnread: ['Nodes', 'Deployments', 'Jobs'],
+      topIncidents: [
+        {
+          id: 'inc',
+          category: 'incident',
+          severity: 'critical',
+          title: 'Pod CrashLoopBackOff',
+          summary: 'Container api exited with code 137',
+          target: {
+            contextId: 'test-ctx-a',
+            apiVersion: 'v1',
+            kind: 'Pod',
+            plural: 'pods',
+            namespace: 'payments',
+            name: 'checkout-api-0',
+            uid: 'uid-pod-payments',
+            resourceVersion: '10',
+          },
+          evidence: [],
+          guidance: 'Inspect logs.',
+          isHeuristicAdvice: false,
+          firstSeen: null,
+          lastSeen: null,
+          occurrenceCount: 1,
+        },
+      ],
+    });
+    setApiClientForTesting(base);
+    render(<App />);
+
+    expect(await screen.findByText('Pod CrashLoopBackOff')).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        'Some incidents may be missing or out of date. Could not read: Nodes, Deployments, Jobs.',
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getByText('Active')).toBeInTheDocument();
+    const nav = within(screen.getByRole('navigation', { name: 'Primary' }));
+    expect(nav.getByRole('button', { name: /^Incident Lens/i })).toHaveTextContent('1');
+  });
+
   it('never shows events it could not read as an all-clear', async () => {
     const base = buildMockApi({ offline: false });
     const { getHomeOverview, getResourceDetail } = base;
     base.getHomeOverview = async (id, g, s) => ({
       ...(await getHomeOverview(id, g, s)),
       eventsState: 'unauthorized',
+      incidentsUnread: ['Events'],
     });
     const loadDetail = vi.fn(async (...args: Parameters<typeof getResourceDetail>) => {
       const response = await getResourceDetail(...args);
@@ -1186,7 +1239,7 @@ describe('Ìṣàkóso UI truthfulness and safety invariants', () => {
     render(<App />);
 
     expect(await screen.findByText(/there may be Warning events you cannot see/i)).toBeInTheDocument();
-    expect(screen.getByText(/some may be missing/i)).toBeInTheDocument();
+    expect(screen.getByText(/Some incidents may be missing or out of date\. Could not read: Events\./)).toBeInTheDocument();
     expect(screen.queryByText(/No Warning events in/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/No active runtime incidents/i)).not.toBeInTheDocument();
     expect(screen.queryByText('Clear')).not.toBeInTheDocument();
@@ -1201,6 +1254,53 @@ describe('Ìṣàkóso UI truthfulness and safety invariants', () => {
     await waitFor(() => expect(loadDetail.mock.calls.length).toBe(loads + 1));
   });
 
+  it('shows incident findings next to what could not be read', async () => {
+    const base = buildMockApi({ offline: false });
+    const { getIncidents } = base;
+    base.getIncidents = async (...args) => ({
+      ...(await getIncidents(...args)),
+      data: {
+        findings: [],
+        unread: [
+          {
+            resource: 'Nodes',
+            error: {
+              code: 'FORBIDDEN',
+              message: 'nodes is forbidden',
+              httpStatus: 403,
+              retryable: false,
+              nextStep: null,
+              correlationId: 'c',
+            },
+          },
+        ],
+      },
+    });
+    setApiClientForTesting(base);
+    render(<App />);
+
+    const nav = within(await screen.findByRole('navigation', { name: 'Primary' }));
+    fireEvent.click(nav.getByRole('button', { name: /^Incident Lens/i }));
+    expect(await screen.findByText('Some incidents may be missing or out of date. Could not read: Nodes.')).toBeInTheDocument();
+    expect(screen.getByText('Nodes: nodes is forbidden')).toBeInTheDocument();
+    expect(screen.getByText('No incidents found in what could be read')).toBeInTheDocument();
+    expect(screen.queryByText('No active runtime incidents detected')).not.toBeInTheDocument();
+  });
+
+  it('never shows cached-data mode without data as zero incidents', async () => {
+    const base = buildMockApi({ offline: false });
+    const { getIncidents } = base;
+    base.getIncidents = async (...args) => ({ ...(await getIncidents(...args)), state: 'stale', data: null });
+    setApiClientForTesting(base);
+    render(<App />);
+
+    const nav = within(await screen.findByRole('navigation', { name: 'Primary' }));
+    fireEvent.click(nav.getByRole('button', { name: /^Incident Lens/i }));
+    expect(await screen.findByText('(--)')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Active Incidents' })).toHaveTextContent('--');
+    expect(screen.queryByText(/No active runtime incidents/i)).not.toBeInTheDocument();
+  });
+
   it('dismisses Keyboard shortcuts dialog on Escape, keeps Projects empty by default, and groups Incident Lens hygiene rules', async () => {
     const base = buildMockApi({ offline: false });
     base.getIncidents = async (id, g, scope) => ({
@@ -1208,7 +1308,7 @@ describe('Ìṣàkóso UI truthfulness and safety invariants', () => {
       generation: g,
       scope,
       state: 'live',
-      data: [
+      data: { findings: [
         {
           id: 'hygiene:uid-pod-payments:no-mem-limit:api',
           category: 'hygiene',
@@ -1278,7 +1378,7 @@ describe('Ìṣàkóso UI truthfulness and safety invariants', () => {
           lastSeen: null,
           occurrenceCount: 1,
         },
-      ],
+      ], unread: [] },
       lastSuccessAt: new Date().toISOString(),
       error: null,
       durationMs: 2,

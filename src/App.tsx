@@ -382,10 +382,7 @@ export function App() {
             cronjobs: overview.cronjobsTotal ?? null,
           }
         : null,
-      incidentCount:
-        allowsNumericCount(overview.connectionState) && overview.incidentCount !== null
-          ? overview.incidentCount
-          : null,
+      incidentCount: allowsNumericCount(overview.podsState) ? overview.incidentCount : null,
     });
   }, []);
 
