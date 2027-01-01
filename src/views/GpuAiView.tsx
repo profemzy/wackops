@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Boxes, CircleDashed, Cpu, GitBranch, Hourglass, MemoryStick, RefreshCw, Rocket } from 'lucide-react';
 import { getApi } from '@/api/client';
 import { DataTable, type ColumnDef } from '@/components/DataTable';
@@ -106,21 +106,30 @@ function NodeCard({
   );
 }
 
-function Scaler({ scaler }: { scaler: WorkloadScaler }) {
+/** Opens the ScaledObject, while a click on the rest of the row opens the workload. */
+function Scaler({ scaler, onOpen }: { scaler: WorkloadScaler; onOpen: (ref: ResourceRef) => void }) {
   const { text, detail } = describeScaler(scaler);
   return (
-    <div className={`gpu-cell-sub${scaler.state === 'notReady' ? ' danger' : ''}`} title={detail}>
+    <button
+      type="button"
+      className={`gpu-cell-sub gpu-cell-link${scaler.state === 'notReady' ? ' danger' : ''}`}
+      title={detail}
+      onClick={(e) => {
+        e.stopPropagation();
+        onOpen(scaler.target);
+      }}
+    >
       {text}
-    </div>
+    </button>
   );
 }
 
-const WORKLOAD_COLUMNS: ColumnDef<GpuWorkload>[] = [
+const workloadColumns = (onOpen: (ref: ResourceRef) => void): ColumnDef<GpuWorkload>[] => [
   {
     id: 'name',
     header: 'Workload',
     sortable: true,
-    width: '30%',
+    width: '28%',
     sortValue: (w) => w.target.name,
     render: (w) => (
       <>
@@ -170,7 +179,7 @@ const WORKLOAD_COLUMNS: ColumnDef<GpuWorkload>[] = [
   {
     id: 'pods',
     header: 'Ready',
-    width: '14%',
+    width: '18%',
     render: (w) =>
       w.pods ? (
         <>
@@ -178,16 +187,16 @@ const WORKLOAD_COLUMNS: ColumnDef<GpuWorkload>[] = [
           <div className="gpu-cell-sub mono" title={w.pods.nodes.join(', ')}>
             {w.pods.nodes.length > 1 ? plural(w.pods.nodes.length, 'node') : w.pods.nodes[0]}
           </div>
-          {w.scaler && <Scaler scaler={w.scaler} />}
+          {w.scaler && <Scaler scaler={w.scaler} onOpen={onOpen} />}
         </>
       ) : (
-        <>--{w.scaler && <Scaler scaler={w.scaler} />}</>
+        <>--{w.scaler && <Scaler scaler={w.scaler} onOpen={onOpen} />}</>
       ),
   },
   {
     id: 'start',
     header: 'Last start',
-    width: '26%',
+    width: '24%',
     render: (w) => {
       if (!w.pods) return '--';
       return w.pods.total > 0 ? <StartTimeline start={w.pods.start} /> : 'No Pods';
@@ -209,6 +218,7 @@ export function GpuAiView({
   const [error, setError] = useState<ErrorDetail | null>(null);
   const [lastSuccessAt, setLastSuccessAt] = useState<string | null>(null);
   const [allNodesShown, setAllNodesShown] = useState(false);
+  const columns = useMemo(() => workloadColumns(onSelectResource), [onSelectResource]);
   const seqRef = useRef(0);
   const prevQueryRef = useRef<string | null>(null);
   const { live, refresh: refreshLive, turn: turnLive } = useGpuLive(context?.id ?? null, generation);
@@ -277,7 +287,7 @@ export function GpuAiView({
   const idleHolders = nodes.flatMap((n) => n.pods).filter((p) => !p.ready);
   const idleGpus = sum(idleHolders.map((p) => p.gpus));
   const part = partNoun(nodes.flatMap((n) => n.slots.map((s) => s.unit)));
-  const services = workloads.filter((w) => w.target.kind !== 'Pod');
+  const services = workloads.filter((w) => !['Pod', 'Deployment', 'StatefulSet'].includes(w.target.kind));
   const servicesReady = services.filter((w) => w.health === 'healthy').length;
   const nothingFound =
     totals !== null && nodes.length === 0 && waiting.length === 0 && workloads.length === 0 && unread.length === 0;
@@ -475,7 +485,7 @@ export function GpuAiView({
                 <DataTable
                   caption="AI services and GPU Pods"
                   rows={workloads}
-                  columns={WORKLOAD_COLUMNS}
+                  columns={columns}
                   getRowId={(w) => w.target.uid}
                   selectedRowId={selectedUid}
                   onSelectRow={(w) => onSelectResource(w.target)}

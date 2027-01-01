@@ -279,14 +279,7 @@ pub fn add_scaling(
     };
     let of_itself = |o: &ResourceSummary| scaler_of(o, &o.resource_ref.kind, &o.resource_ref.name);
     let of_pod = |pod: &ResourceSummary| {
-        let (kind, name) = match deployment_of(pod) {
-            Some((name, _)) => ("Deployment", name),
-            None => {
-                let mut owners = pod.owner_refs.iter();
-                let set = owners.find(|o| o.kind == "StatefulSet")?;
-                ("StatefulSet", set.name.as_str())
-            }
-        };
+        let (kind, name) = scaled_owner_of(pod)?;
         scaler_of(pod, kind, name)
     };
     for row in &mut overview.workloads {
@@ -304,10 +297,26 @@ pub fn add_scaling(
         };
         row.scaler = found.and_then(workload_scaler);
     }
+    // Its last Pods can still run, and then they are listed
+    let listed: BTreeSet<&str> = overview
+        .workloads
+        .iter()
+        .map(|w| w.target.uid.as_str())
+        .collect();
+    let listed_pods = pods
+        .iter()
+        .filter(|p| listed.contains(p.resource_ref.uid.as_str()));
+    let listed_owners: BTreeSet<_> = listed_pods
+        .filter_map(|p| Some((&p.resource_ref.namespace, scaled_owner_of(p)?)))
+        .collect();
     let at_zero = workloads.iter().filter(|w| {
-        w.replicas_desired == Some(0) && !services.iter().any(|service| belongs_to(w, service))
+        let w_ref = &w.resource_ref;
+        w.replicas_desired == Some(0)
+            && !services.iter().any(|service| belongs_to(w, service))
+            && !listed_owners
+                .contains(&(&w_ref.namespace, (w_ref.kind.as_str(), w_ref.name.as_str())))
     });
-    overview.workloads.extend(at_zero.filter_map(|workload| {
+    let at_zero = at_zero.filter_map(|workload| {
         let Some(GpuFacts::Template { requests, server }) = &workload.gpu else {
             return None;
         };
@@ -322,7 +331,18 @@ pub fn add_scaling(
             scaler: Some(scaler),
             pods: Some(summarize_pods(&[])),
         })
-    }));
+    });
+    let at_zero: Vec<_> = at_zero.collect();
+    overview.workloads.extend(at_zero);
+}
+
+/// Kind and name of the Deployment or StatefulSet that a Pod belongs to.
+fn scaled_owner_of(pod: &ResourceSummary) -> Option<(&str, &str)> {
+    if let Some((name, _)) = deployment_of(pod) {
+        return Some(("Deployment", name));
+    }
+    let set = pod.owner_refs.iter().find(|o| o.kind == "StatefulSet")?;
+    Some(("StatefulSet", set.name.as_str()))
 }
 
 fn workload_scaler(scaler: &ResourceSummary) -> Option<WorkloadScaler> {
@@ -330,7 +350,7 @@ fn workload_scaler(scaler: &ResourceSummary) -> Option<WorkloadScaler> {
         return None;
     };
     Some(WorkloadScaler {
-        name: scaler.resource_ref.name.clone(),
+        target: scaler.resource_ref.clone(),
         facts: facts.clone(),
     })
 }

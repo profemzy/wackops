@@ -6,7 +6,7 @@ use crate::gpu_room::GpuNeed;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use wackops_domain::{
     AffectedObject, BlastRadius, GpuCounts, GpuFacts, HealthStatus, OwnerRefSummary, ResourceRef,
-    ResourceSummary, Rollout, ScalerState, UseKind,
+    ResourceSummary, Rollout, ScaleDirection, ScalerState, UseKind,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -608,11 +608,26 @@ impl<'a> Radius<'a> {
         for scaler in self.all.iter().filter(|r| scales(r, self.target)) {
             // KEDA also starts Pods from 0, and a paused one leaves the number as it is
             let effect = match (&scaler.gpu, self.change) {
-                (Some(GpuFacts::Scaler(facts)), Change::Pods { .. }) => {
-                    let is_off = facts.state == ScalerState::Paused && facts.paused_at.is_none();
-                    match is_off {
-                        true => "Is paused, so it does not change the number of Pods now.",
-                        false => "Sets the number of Pods itself, so it can undo this change.",
+                (
+                    Some(GpuFacts::Scaler(facts)),
+                    Change::Pods {
+                        scale_to: Some(wanted),
+                        ..
+                    },
+                ) => {
+                    let now = self.root.and_then(|root| root.replicas_desired);
+                    let removes = now.is_some_and(|now| wanted < now);
+                    match (facts.state, facts.paused_direction) {
+                        (ScalerState::Paused, _) if facts.paused_at.is_none() => {
+                            "Is paused, so it does not change the number of Pods now."
+                        }
+                        (_, Some(ScaleDirection::Out)) if removes => {
+                            "Is paused for scaling out, so it adds no Pods now."
+                        }
+                        (_, Some(ScaleDirection::In)) if !removes => {
+                            "Is paused for scaling in, so it removes no Pods now."
+                        }
+                        _ => "Sets the number of Pods itself, so it can undo this change.",
                     }
                 }
                 _ => effect,
@@ -882,10 +897,32 @@ mod tests {
         assert!(effect_on(&effects, "HorizontalPodAutoscaler/api").contains("Stops scaling"));
 
         // KEDA starts Pods again, unless it is paused
-        for (state, paused_at, expected) in [
-            (ScalerState::Idle, None, "can undo this"),
-            (ScalerState::Paused, Some(2), "can undo this"),
-            (ScalerState::Paused, None, "Is paused"),
+        find(&mut all, "Deployment").replicas_desired = Some(2);
+        use ScaleDirection::*;
+        for (state, paused_at, paused_direction, expected, expected_for_more) in [
+            (ScalerState::Idle, None, None, "can undo", "can undo"),
+            (ScalerState::Paused, Some(2), None, "can undo", "can undo"),
+            (
+                ScalerState::Paused,
+                None,
+                None,
+                "Is paused, so",
+                "Is paused, so",
+            ),
+            (
+                ScalerState::Idle,
+                None,
+                Some(In),
+                "can undo",
+                "removes no Pods",
+            ),
+            (
+                ScalerState::Idle,
+                None,
+                Some(Out),
+                "adds no Pods",
+                "can undo",
+            ),
         ] {
             let scaler = find(&mut all, "HorizontalPodAutoscaler");
             scaler.gpu = Some(GpuFacts::Scaler(ScalerFacts {
@@ -893,12 +930,16 @@ mod tests {
                 max: 4,
                 state,
                 paused_at,
+                paused_direction,
                 problem: None,
                 triggers: Vec::new(),
             }));
             let (_, effects) = run(&all, "Deployment", "api", scale(0));
             let effect = effect_on(&effects, "HorizontalPodAutoscaler/api");
             assert!(effect.contains(expected), "{effect}");
+            let (_, effects) = run(&all, "Deployment", "api", scale(3));
+            let effect = effect_on(&effects, "HorizontalPodAutoscaler/api");
+            assert!(effect.contains(expected_for_more), "{effect}");
             let (_, effects) = run(&all, "Deployment", "api", Change::Delete);
             let effect = effect_on(&effects, "HorizontalPodAutoscaler/api");
             assert!(effect.contains("nothing left to scale"), "{effect}");
