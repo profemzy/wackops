@@ -432,10 +432,11 @@ pub fn project_dynamic_object(
             match ready_status {
                 Some("True") => {
                     let mut parts = vec!["Ready"];
+                    // First, because narrow columns cut off the end
+                    parts.extend(pressure.iter().map(String::as_str));
                     if unschedulable {
                         parts.push("SchedulingDisabled");
                     }
-                    parts.extend(pressure.iter().map(String::as_str));
                     status_label = parts.join(",");
                     health = if unschedulable || !pressure.is_empty() {
                         HealthStatus::Warning
@@ -1550,7 +1551,7 @@ mod tests {
                 .status_label
         };
         assert_eq!(label("False"), "Ready,SchedulingDisabled");
-        assert_eq!(label("True"), "Ready,SchedulingDisabled,DiskPressure");
+        assert_eq!(label("True"), "Ready,DiskPressure,SchedulingDisabled");
     }
 
     #[test]

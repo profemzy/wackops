@@ -733,14 +733,17 @@ mod tests {
         // The node no longer reports, so the containers keep their last state
         let mut lost = predictor("chat", "gpu-1");
         lost["status"]["conditions"][0]["status"] = json!("False");
+        let mut plugin = daemon_pod("plugin", "nvidia-device-plugin", "gpu-1");
+        plugin["status"]["conditions"][0]["status"] = json!("False");
         let overview = Cluster {
             nodes: vec![node("gpu-1", json!({ "nvidia.com/gpu": "1" }), json!({}))],
-            pods: vec![lost],
+            pods: vec![lost, plugin],
             ..Default::default()
         }
         .overview()
         .await;
         assert!(!overview.nodes[0].pods[0].ready);
+        assert_eq!(overview.nodes[0].platform[0].health, HealthStatus::Warning);
         let row = &overview.workloads[0];
         assert_eq!(row.pods.as_ref().unwrap().ready, 0);
         assert_eq!(row.status_label, "Running");

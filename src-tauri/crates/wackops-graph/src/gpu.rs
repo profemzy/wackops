@@ -90,6 +90,14 @@ fn gpu_total(counts: &GpuCounts) -> i64 {
     counts.values().sum()
 }
 
+/// The containers of a Pod on a dead node still look healthy.
+fn shown_health(pod: &ResourceSummary) -> HealthStatus {
+    match pod.health {
+        HealthStatus::Healthy if !is_ready(pod) => HealthStatus::Warning,
+        health => health,
+    }
+}
+
 fn is_ready(pod: &ResourceSummary) -> bool {
     pod.status_label == "Running"
         && pod.health == HealthStatus::Healthy
@@ -209,7 +217,7 @@ pub fn build_gpu_overview(
                 gpus: gpu_total(&facts.requests),
                 requests: facts.requests.clone(),
                 ready: is_ready(pod),
-                health: pod.health,
+                health: shown_health(pod),
                 status_label: pod.status_label.clone(),
                 unscheduled_reason: facts.unscheduled_reason.clone(),
             })
@@ -339,7 +347,7 @@ fn platform_pods(node: &ResourceSummary, pods: &[ResourceSummary]) -> Vec<GpuPla
             Some(GpuPlatformPod {
                 role: role.to_string(),
                 target: pod.resource_ref.clone(),
-                health: pod.health,
+                health: shown_health(pod),
                 status_label: pod.status_label.clone(),
             })
         })
@@ -426,12 +434,7 @@ fn is_starting(facts: &PodGpuFacts) -> bool {
 fn pod_row(pod: &ResourceSummary, facts: &PodGpuFacts) -> GpuWorkload {
     GpuWorkload {
         target: pod.resource_ref.clone(),
-        // The containers of a Pod on a dead node still look healthy
-        health: if pod.health == HealthStatus::Healthy && !facts.ready {
-            HealthStatus::Warning
-        } else {
-            pod.health
-        },
+        health: shown_health(pod),
         status_label: pod.status_label.clone(),
         server: facts.server.clone(),
         load_failure: None,

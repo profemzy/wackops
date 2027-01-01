@@ -270,7 +270,10 @@ export function IncidentLensView({
             className="select mono"
             aria-label="Filter findings by namespace"
             value={nsFilter}
-            onChange={(e) => setNsFilter(e.target.value)}
+            onChange={(e) => {
+              setNsFilter(e.target.value);
+              setPastShown(null);
+            }}
           >
             <option value="all">All namespaces ({availableNamespaces.length})</option>
             {availableNamespaces.map((ns) => (

@@ -235,7 +235,7 @@ function NodeCard({ node, onSelect }: { node: GpuNode; onSelect: (ref: ResourceR
   return (
     <section className="card gpu-node" aria-label={`GPU node ${node.target.name}`}>
       <div className="gpu-node-head">
-        <div style={{ minWidth: 0 }}>
+        <div className="gpu-node-title">
           <h3 className="gpu-node-model">{node.model ?? 'GPU model not reported'}</h3>
           <div className="gpu-node-facts">
             <button type="button" className="card-link-btn mono" onClick={() => onSelect(node.target)}>
@@ -328,7 +328,7 @@ function NodeCard({ node, onSelect }: { node: GpuNode; onSelect: (ref: ResourceR
             >
               <HealthBadge
                 health={pod.health}
-                label={pod.health === 'healthy' ? pod.role : `${pod.role}: ${pod.statusLabel}`}
+                label={pod.health === 'healthy' ? pod.role : `${pod.role}: ${pod.statusLabel === 'Running' ? 'Not ready' : pod.statusLabel}`}
               />
             </button>
           ))}

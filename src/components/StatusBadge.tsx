@@ -17,9 +17,10 @@ import type { HealthStatus, RequestState } from '@/types/ipc';
 interface HealthBadgeProps {
   health: HealthStatus | 'hygiene';
   label: string;
+  title?: string;
 }
 
-export function HealthBadge({ health, label }: HealthBadgeProps) {
+export function HealthBadge({ health, label, title }: HealthBadgeProps) {
   const Icon =
     health === 'healthy'
       ? CheckCircle2
@@ -34,7 +35,7 @@ export function HealthBadge({ health, label }: HealthBadgeProps) {
               : CircleDot;
 
   return (
-    <span className={`status-pill ${health}`}>
+    <span className={`status-pill ${health}`} title={title}>
       <Icon size={13} aria-hidden="true" />
       <span>{label}</span>
     </span>

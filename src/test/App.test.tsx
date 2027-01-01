@@ -5,6 +5,7 @@ import { resetApiClient, setApiClientForTesting, type WackOpsApi } from '@/api/c
 import type {
   ContextInfo,
   HomeOverview,
+  IncidentFinding,
   NamespaceScope,
   ResourceDetail,
   ResourceSummary,
@@ -1355,33 +1356,35 @@ describe('WackOps UI truthfulness and safety invariants', () => {
   it('lists warnings that are over apart from active incidents', async () => {
     const base = buildMockApi({ offline: false });
     const { getIncidents } = base;
+    const past = (namespace: string, name: string, minutesAgo: number, guidance: string): IncidentFinding => ({
+      id: `event:Pod:${namespace}:${name}:Unhealthy`,
+      category: 'past',
+      severity: 'critical',
+      title: `Unhealthy: Pod ${name}`,
+      summary: 'Readiness probe failed',
+      target: {
+        contextId: 'test-ctx-a',
+        apiVersion: 'v1',
+        kind: 'Pod',
+        plural: 'pods',
+        namespace,
+        name,
+        uid: `uid-${name}`,
+        resourceVersion: null,
+      },
+      evidence: [],
+      guidance,
+      isHeuristicAdvice: false,
+      firstSeen: null,
+      lastSeen: new Date(Date.now() - minutesAgo * 60_000).toISOString(),
+      occurrenceCount: 2,
+    });
     base.getIncidents = async (...args) => ({
       ...(await getIncidents(...args)),
       data: {
         findings: [
-          {
-            id: 'event:Pod:shop:web-0:Unhealthy',
-            category: 'past',
-            severity: 'critical',
-            title: 'Unhealthy: Pod web-0',
-            summary: 'Readiness probe failed',
-            target: {
-              contextId: 'test-ctx-a',
-              apiVersion: 'v1',
-              kind: 'Pod',
-              plural: 'pods',
-              namespace: 'shop',
-              name: 'web-0',
-              uid: 'uid-web-0',
-              resourceVersion: null,
-            },
-            evidence: [],
-            guidance: 'The Pod no longer exists.',
-            isHeuristicAdvice: false,
-            firstSeen: null,
-            lastSeen: new Date(Date.now() - 32 * 60_000).toISOString(),
-            occurrenceCount: 2,
-          },
+          past('shop', 'web-0', 32, 'The Pod no longer exists.'),
+          past('data', 'db-0', 41, 'Not repeated since then.'),
         ],
         unread: [],
       },
@@ -1396,14 +1399,29 @@ describe('WackOps UI truthfulness and safety invariants', () => {
     fireEvent.click(screen.getByRole('button', { name: /Earlier warnings/ }));
     expect(screen.getByText('The Pod no longer exists.')).toBeInTheDocument();
     expect(screen.getByText('32m ago')).toBeInTheDocument();
-    expect(screen.getByText('Was critical')).toBeInTheDocument();
+    expect(screen.getAllByText('Was critical')).toHaveLength(2);
     expect(screen.queryByRole('button', { name: 'Inspect Pod web-0' })).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole('button', { name: /Earlier warnings/ }));
-    expect(screen.queryByText('The Pod no longer exists.')).not.toBeInTheDocument();
+    const close = () => {
+      fireEvent.click(screen.getByRole('button', { name: /Earlier warnings/ }));
+      expect(screen.queryByText('The Pod no longer exists.')).not.toBeInTheDocument();
+    };
+    close();
     fireEvent.click(screen.getByRole('button', { name: 'Active Incidents, 0' }));
     expect(screen.queryByRole('button', { name: /Earlier warnings/ })).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: 'Earlier, 1' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Earlier, 2' }));
+    expect(screen.getByText('The Pod no longer exists.')).toBeInTheDocument();
+
+    close();
+    fireEvent.change(screen.getByLabelText('Filter findings by namespace'), { target: { value: 'shop' } });
+    expect(screen.getByText('The Pod no longer exists.')).toBeInTheDocument();
+    expect(screen.queryByText('Not repeated since then.')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'All, 1' }));
+    expect(screen.queryByText('The Pod no longer exists.')).not.toBeInTheDocument();
+    fireEvent.change(screen.getByPlaceholderText('Filter by pod, rule, or namespace (/ to filter)...'), { target: { value: 'web' } });
+    close();
+    fireEvent.change(screen.getByPlaceholderText('Filter by pod, rule, or namespace (/ to filter)...'), { target: { value: 'web-0' } });
     expect(screen.getByText('The Pod no longer exists.')).toBeInTheDocument();
   });
 
