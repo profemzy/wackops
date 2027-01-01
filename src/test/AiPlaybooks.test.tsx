@@ -378,6 +378,7 @@ describe('ready-made questions in the details panel', () => {
       egressPolicy,
       endpointHost: 'ai.example',
       endpointClass: 'loopback',
+      hiddenNames: [],
       warnings: [],
       attachments: [],
       redactionStats: {},
@@ -755,55 +756,55 @@ describe('ready-made questions in the details panel', () => {
       ask('Prepare');
     };
 
-    it('shows real names, but sends the placeholders back', async () => {
-      const draft = { kind: 'createYaml', title: 'Fix it', yamlContent: 'host: [HOST_1]', target: {} };
-      const answer = completed('[IP_1] refuses [HOST_1].', ['Is [IP_1] up?']);
+    it('shows real names, but sends the placeholders back with what they stand for', async () => {
+      const draft = { kind: 'createYaml', title: 'Fix it', yamlContent: 'host: db.shop.svc', target: {} };
+      const answer = completed('[IP_1] refuses [HOST_1] of [EMAIL_1] in /home/[USER_1], not [IP_7].', ['Is [IP_1] up?']);
       Object.assign((answer as { result: object }).result, { drafts: [draft] });
-      const addresses = ['10.0.0.7', '10.0.0.8', '10.0.0.9'];
+      const first = [
+        { placeholder: '[EMAIL_1]', value: 'ops@example.com' },
+        { placeholder: '[HOST_1]', value: 'db.shop.svc' },
+        { placeholder: '[IP_1]', value: '10.0.0.7' },
+        { placeholder: '[USER_1]', value: 'node' },
+      ];
+      const second = [...first, { placeholder: '[IP_7]', value: '10.0.0.77' }];
       const asked: PrepareAiPromptRequest[] = [];
       await start({
-        ...chat(answer, completed('[IP_1] runs, unlike [IP_1 of answer 1] and [IP_7].'), completed('Nothing hidden.')),
+        ...chat(answer, completed('[IP_1] runs, unlike [IP_7].'), completed('Nothing hidden.')),
         prepareAiPrompt: async (req) => {
           asked.push(req);
-          const hiddenNames = [
-            { placeholder: '[IP_1]', value: addresses[asked.length - 1]! },
-            ...(asked.length === 1
-              ? [
-                  { placeholder: '[HOST_1]', value: 'db.shop.svc' },
-                  { placeholder: '[IP_7]', value: '10.0.0.77' },
-                ]
-              : []),
-          ];
-          return { ...manifestOf(req, 'allow'), hiddenNames };
+          return { ...manifestOf(req, 'allow'), hiddenNames: asked.length === 1 ? first : second };
         },
       });
       const note = /The AI only saw placeholders/;
       const writeText = vi.fn();
       vi.stubGlobal('navigator', Object.assign(Object.create(navigator), { clipboard: { writeText } }));
       fireEvent.click(await screen.findByRole('button', { name: /Why does it crash/ }));
-      await screen.findByText('10.0.0.7 refuses db.shop.svc.');
+      const shownFirst = '10.0.0.7 refuses db.shop.svc of ops@example.com in /home/node, not [IP_7].';
+      await screen.findByText(shownFirst);
       expect(screen.getByText(note)).toBeInTheDocument();
       expect(screen.getByText('host: db.shop.svc')).toBeInTheDocument();
       ask('Copy');
-      expect(writeText).toHaveBeenCalledWith('10.0.0.7 refuses db.shop.svc.');
+      expect(writeText).toHaveBeenCalledWith(shownFirst);
       vi.unstubAllGlobals();
 
       ask('Is 10.0.0.7 up?');
-      // Each answer has its own numbers, so [IP_7] of the first one is not guessed here
-      await screen.findByText('10.0.0.8 runs, unlike 10.0.0.7 and [IP_7].');
+      await screen.findByText('10.0.0.7 runs, unlike 10.0.0.77.');
       expect(screen.getByText('Is 10.0.0.7 up?')).toHaveClass('ai-question');
-      expect(within(earlier()!).getByText('10.0.0.7 refuses db.shop.svc.')).toBeInTheDocument();
+      // The first answer made [IP_7] up, so it does not get the value that came later
+      expect(within(earlier()!).getByText(shownFirst)).toBeInTheDocument();
       expect(asked[1]!.userPrompt).toBe('Is [IP_1] up?');
-      const first = { question: asked[0]!.userPrompt, answer: '[IP_1] refuses [HOST_1].' };
-      expect(turnsOf(asked[1])).toEqual([first]);
+      const raw = (answer as { result: { rawMarkdown: string } }).result.rawMarkdown;
+      expect(turnsOf(asked[1])).toEqual([{ question: asked[0]!.userPrompt, answer: raw, hiddenNames: first }]);
 
       type('And now?');
       await screen.findByText('Nothing hidden.');
       expect(screen.queryByText(note)).not.toBeInTheDocument();
       expect(within(earlier()!).getByText('Is 10.0.0.7 up?')).toBeInTheDocument();
-      expect(within(earlier()!).getByText('10.0.0.8 runs, unlike 10.0.0.7 and [IP_7].')).toBeInTheDocument();
-      expect(turnsOf(asked[2])![1]!.question).toBe('Is [IP_1] up?');
-      expect(JSON.stringify(asked)).not.toContain('10.0.0.');
+      expect(turnsOf(asked[2])![1]).toEqual({
+        question: 'Is [IP_1] up?',
+        answer: '[IP_1] runs, unlike [IP_7].',
+        hiddenNames: second,
+      });
     });
 
     it('asks a suggested question with the earlier answer and fresh logs, and then a typed one', async () => {
@@ -833,13 +834,13 @@ describe('ready-made questions in the details panel', () => {
         'conversation',
       ]);
       expect(fetchPodLogs).toHaveBeenCalledTimes(2);
-      const turns = [{ question: first, answer: 'No database.' }];
+      const turns = [{ question: first, answer: 'No database.', hiddenNames: [] }];
       expect(turnsOf(asked[1])).toEqual(turns);
       expect(within(earlier()!).getByText(first)).toBeInTheDocument();
 
       type('What now?');
       await screen.findByText('Start it.');
-      expect(turnsOf(asked[2])).toEqual([...turns, { question: 'Is the Service up?', answer: 'It is not.' }]);
+      expect(turnsOf(asked[2])).toEqual([...turns, { question: 'Is the Service up?', answer: 'It is not.', hiddenNames: [] }]);
 
       // The same request again, without its own answer
       fireEvent.click(screen.getByRole('button', { name: 'Regenerate' }));

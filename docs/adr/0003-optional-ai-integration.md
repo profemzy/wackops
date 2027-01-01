@@ -125,8 +125,9 @@ Extend `isakoso-diagnostics` before shipping AI egress to close existing blind s
 - Redact Kubernetes container `env` entries (`{"name": "<SENSITIVE_NAME>", "value": "..."}`) and sensitive CLI flag pairs in `command`/`args`.
 - Fix `URL_CREDS_RE` to catch password-only URLs (`redis://:pass@host:6379`) plus SAS/signature query parameters and JDBC/ADO.NET semicolon connection strings.
 - Detect standalone 3-segment JWTs (`eyJ...`), high-confidence vendor token prefixes (`AKIA`/`ASIA`, `AIza`, `ya29.`, `ghp_`/`github_pat_`, `glpat-`, `sk-`/`sk-proj-`/`sk-ant-`/`sk_live_`, `hf_`, `xox[baprs]-`, `tskey-`, `hvs.`/`hvb.`, `npm_`, `pypi-`), additional auth headers (`Cookie`, `Set-Cookie`, `X-Api-Key`, `X-Vault-Token`, `Private-Token`), quoted passwords with spaces, YAML block scalars, `.dockerconfigjson` auth blocks, PGP/PuTTY private keys, ConfigMap `.env` key-values, and allowlist-guarded high-entropy blobs (preserving UUIDs and `sha256:` image digests).
-- Provide a deterministic within-request privacy pseudonymizer (`scrub_network_and_pii`, on by default) replacing internal IPs, private hostnames, emails, and Windows user paths (`[IP_1]`, `[HOST_1]`, `[EMAIL_1]`, `C:\Users\[USER]\...`).
-  The app fills the real values into the answer on the user's computer, and sends placeholders back in a conversation.
+- Provide a deterministic privacy pseudonymizer (`scrub_network_and_pii`, on by default) replacing internal IPs, private hostnames, emails, and user names in paths (`[IP_1]`, `[HOST_1]`, `[EMAIL_1]`, `/home/[USER_1]/...`).
+  A placeholder keeps its meaning in a conversation.
+  The app fills the real values in on the user's computer, before it reads drafts and citations from an answer, and sends placeholders back to the AI.
 
 ### 4.3 Two-Phase Egress Protocol and Per-Context Egress Control
 

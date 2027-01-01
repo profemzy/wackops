@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   BrainCircuit,
@@ -13,7 +13,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { AiMarkdown } from './AiMarkdown';
-import { withRealNames, type HiddenNames } from './hiddenNames';
+import { withRealNames } from './hiddenNames';
 import { withoutSuggestedQuestions } from './useAiSession';
 import { gitOpsOwnerName } from '@/types/ipc';
 import type {
@@ -24,6 +24,7 @@ import type {
   AiTokenUsage,
   ErrorDetail,
   GitOpsOwner,
+  HiddenName,
   MutationRequest,
   RequestState,
 } from '@/types/ipc';
@@ -32,7 +33,7 @@ interface AiAnalysisCardProps {
   title: string;
   question?: string | null;
   /** The names and addresses that were hidden from the AI. */
-  names?: HiddenNames;
+  names: HiddenName[];
   modelLabel?: string | null;
   endpointHost?: string | null;
   streaming: boolean;
@@ -56,8 +57,6 @@ interface AiAnalysisCardProps {
   onLoadDiagnosticExec?: (namespace: string, podName: string, container: string | null, command: string[]) => void;
   onOpenSettings?: () => void;
 }
-
-const NO_NAMES: HiddenNames = new Map();
 
 function formatShellArg(arg: string): string {
   if (arg.length === 0) return '""';
@@ -93,8 +92,8 @@ export function AiAnalysisCard({
   endpointHost,
   streaming,
   streamText,
-  result: resultOfAi,
-  names = NO_NAMES,
+  result,
+  names,
   errorState,
   errorDetail,
   usage,
@@ -112,7 +111,6 @@ export function AiAnalysisCard({
   onLoadDiagnosticExec,
   onOpenSettings,
 }: AiAnalysisCardProps) {
-  const result = useMemo(() => withRealNames(resultOfAi, names), [resultOfAi, names]);
   const incomplete = answerEnd && answerEnd !== 'finished' ? INCOMPLETE[answerEnd] : null;
   const [copied, setCopied] = useState(false);
   const [copiedDraftIdx, setCopiedDraftIdx] = useState<number | null>(null);
@@ -156,7 +154,7 @@ export function AiAnalysisCard({
     };
   }, [streaming, title, result, errorDetail, incomplete]);
 
-  const answerOfAi = resultOfAi?.rawMarkdown || withoutSuggestedQuestions(streamText);
+  const answerOfAi = result?.rawMarkdown || withoutSuggestedQuestions(streamText);
   const answer = withRealNames(answerOfAi, names);
   const displayedMarkdown = answer.trim() ? answer : '';
   const attribution = [endpointHost, modelLabel].filter(Boolean).join('/') || 'AI Assistant';
@@ -404,7 +402,7 @@ export function AiAnalysisCard({
         </div>
       </div>
 
-      {question && <p className="ai-question">{question}</p>}
+      {question && <p className="ai-question">{withRealNames(question, names)}</p>}
 
       {errorDetail && (
         <div className="state-banner danger" role="alert">
@@ -537,9 +535,9 @@ export function AiAnalysisCard({
       {onAsk && result && result.followUps.length > 0 && (
         <div className="ai-next" role="group" aria-label="Ask next">
           <span aria-hidden="true">Ask next</span>
-          {result.followUps.map((next, i) => (
-            <button key={next} type="button" className="btn" onClick={() => onAsk(resultOfAi!.followUps[i]!)}>
-              {next}
+          {result.followUps.map((next) => (
+            <button key={next} type="button" className="btn" onClick={() => onAsk(next)}>
+              {withRealNames(next, names)}
             </button>
           ))}
         </div>

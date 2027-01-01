@@ -5300,7 +5300,14 @@ mod tests {
         // A follow-up carries the conversation as the interface sends it, without secrets
         let conversation = serde_json::from_value(serde_json::json!({
             "kind": "conversation",
-            "turns": [{ "question": "Why?", "answer": "It uses password=hunter2secret" }]
+            "turns": [{
+                "question": "Why?",
+                "answer": "[IP_2] uses password=hunter2secret",
+                "hiddenNames": [
+                    { "placeholder": "[IP_1]", "value": "10.9.9.7" },
+                    { "placeholder": "[IP_2]", "value": "10.9.9.9" }
+                ]
+            }]
         }));
         let follow_up = engine
             .prepare_ai_prompt(PrepareAiPromptRequest {
@@ -5308,7 +5315,7 @@ mod tests {
                 generation: gen1,
                 task_kind: AiTaskKind::AskQuestion,
                 profile_id: Some(prof.id.clone()),
-                user_prompt: "Is [IP_1] up now?".into(),
+                user_prompt: "Is [IP_2] or 10.9.9.9 up now, or 10.9.9.8 [Log L4]?".into(),
                 attachments: vec![conversation.unwrap()],
                 disabled_attachment_ids: Vec::new(),
                 scrub_network_and_pii: None,
@@ -5317,7 +5324,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             follow_up.user_prompt_redacted,
-            "Is [IP_1 of answer 1] up now?"
+            "Is [IP_2] or [IP_2] up now, or [IP_3] [a log line of answer 1]?"
         );
         let sent = &follow_up.attachments[0];
         assert!(sent.included && sent.kind == "conversation");
@@ -5375,7 +5382,7 @@ mod tests {
                 generation,
                 task_kind: wackops_domain::AiTaskKind::DiagnoseIncident,
                 profile_id: None,
-                user_prompt: "Is it healthy?".into(),
+                user_prompt: "Is it healthy? It runs at 10.0.0.7.".into(),
                 attachments: Vec::new(),
                 disabled_attachment_ids: Vec::new(),
                 scrub_network_and_pii: None,
@@ -6038,6 +6045,21 @@ mod tests {
         }
         let activity = engine.list_activity(Some(ctx.as_str()), 1).remove(0);
         (last.unwrap(), activity)
+    }
+
+    #[tokio::test]
+    async fn a_draft_has_the_real_value_of_a_placeholder_that_is_no_valid_yaml() {
+        let (last, _) = ask_ai(concat!(
+            r#"data: {"choices":[{"delta":{"content":"Set it.\n```yaml\napiVersion: v1\nkind: Node\nmetadata:\n  name: w\nspec:\n  podCIDR: [IP_1]/32\n```"},"finish_reason":"stop"}]}"#,
+            "\n\n"
+        ))
+        .await;
+        let wackops_domain::AiStreamPayload::Completed { result, .. } = last else {
+            panic!("{last:?}");
+        };
+        assert!(result.raw_markdown.contains("podCIDR: [IP_1]/32"));
+        let draft = serde_json::to_string(&result.drafts).unwrap();
+        assert!(draft.contains("podCIDR: 10.0.0.7/32"), "{draft}");
     }
 
     #[tokio::test]

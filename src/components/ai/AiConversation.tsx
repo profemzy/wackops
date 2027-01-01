@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react';
 import { AiMarkdown } from './AiMarkdown';
+import { withRealNames } from './hiddenNames';
 import type { AiConversationTurn } from '@/types/ipc';
 
 interface AiConversationProps {
@@ -27,8 +28,10 @@ export function AiConversation({ turns, onStartOver }: AiConversationProps) {
       </div>
       {turns.map((turn, i) => (
         <details key={i} className="ai-turn">
-          <summary ref={i === turns.length - 1 ? lastRef : undefined}>{turn.question}</summary>
-          <AiMarkdown markdown={turn.answer} />
+          <summary ref={i === turns.length - 1 ? lastRef : undefined}>
+            {withRealNames(turn.question, turn.hiddenNames)}
+          </summary>
+          <AiMarkdown markdown={withRealNames(turn.answer, turn.hiddenNames)} />
         </details>
       ))}
     </section>

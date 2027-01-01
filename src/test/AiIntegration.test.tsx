@@ -610,6 +610,7 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
     const openSettings = vi.fn();
     const card = (streaming: boolean) => (
       <AiAnalysisCard
+        names={[]}
         title="Pod/api-0"
         streaming={streaming}
         streamText="The pod is heal"
@@ -640,6 +641,7 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
   it('says that it is waiting until the model sends answer text', () => {
     const card = (streamText: string) => (
       <AiAnalysisCard
+        names={[]}
         title="Pod/api-0"
         endpointHost="127.0.0.1:8000"
         streaming
@@ -1837,6 +1839,7 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
     const draft = { kind, title: 'Raise the limit', rationale: '', target, yamlContent: 'kind: Deployment' };
     render(
       <AiAnalysisCard
+        names={[]}
         title="Pod/api-0"
         streaming={false}
         streamText=""

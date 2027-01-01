@@ -432,6 +432,9 @@ pub enum AiAttachmentSpec {
 pub struct AiConversationTurn {
     pub question: String,
     pub answer: String,
+    /// What the placeholders in the answer stand for, and those of all answers before it.
+    #[serde(default)]
+    pub hidden_names: Vec<HiddenName>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

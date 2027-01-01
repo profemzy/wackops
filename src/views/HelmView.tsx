@@ -507,7 +507,7 @@ export function HelmView({
             </div>
           )}
 
-          {aiReady && <AiConversation turns={aiSession.shown.turns} onStartOver={() => void aiSession.clear()} />}
+          {aiReady && <AiConversation turns={aiSession.state.turns} onStartOver={() => void aiSession.clear()} />}
 
           {aiReady &&
             aiSession.state.manifest &&
@@ -533,8 +533,8 @@ export function HelmView({
               aiSession.state.errorDetail) && (
               <AiAnalysisCard
                 title={`Helm Upgrade Risk (${selected.name})`}
-                question={aiSession.state.turns.length > 0 ? aiSession.shown.question : null}
-                names={aiSession.shown.names}
+                question={aiSession.state.turns.length > 0 ? aiSession.state.question : null}
+                names={aiSession.names}
                 modelLabel={aiSession.state.manifest?.model}
                 endpointHost={aiSession.state.manifest?.endpointHost}
                 streaming={aiSession.state.streaming}

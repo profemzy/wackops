@@ -1033,6 +1033,8 @@ export type AiAttachmentSpec =
 export interface AiConversationTurn {
   question: string;
   answer: string;
+  /** What the placeholders in the answer stand for, and those of all answers before it. */
+  hiddenNames: HiddenName[];
 }
 
 export interface PrepareAiPromptRequest {

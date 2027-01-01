@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { getApi } from '@/api/client';
 import type { AskedQuestion } from './evidence';
 import type {
@@ -16,20 +16,17 @@ import type {
   PreparedPromptManifest,
   RequestState,
 } from '@/types/ipc';
-import { namesInLast, withRealNames } from './hiddenNames';
-
-/** As the AI wrote it, with placeholders, because it goes back to the AI. */
-interface AnsweredTurn extends AiConversationTurn {
-  hiddenNames: HiddenName[];
-}
 
 export interface AiSessionState {
   /** The question of the current request and answer, without what the app adds to it. */
   question: string | null;
-  /** Earlier questions and answers that the current question follows up on, oldest first. */
-  turns: AnsweredTurn[];
+  /**
+   * Earlier questions and answers that the current question follows up on, oldest first. They are as
+   * the AI knows them, with placeholders, because they go back to it.
+   */
+  turns: AiConversationTurn[];
   /** What a follow-up continues if the current question has no answer. */
-  kept: AnsweredTurn[];
+  kept: AiConversationTurn[];
   /** How the evidence for the question was chosen, if it is about a resource. */
   asked: AskedQuestion | null;
   preparing: boolean;
@@ -100,10 +97,12 @@ const answerOf = ({ result, streamText }: AiSessionState) =>
   (result?.rawMarkdown || withoutSuggestedQuestions(streamText)).trim();
 
 const NONE: HiddenName[] = [];
-const hiddenIn = ({ manifest }: AiSessionState) => manifest?.hiddenNames ?? NONE;
+
+/** What the placeholders of the current question and answer stand for. They keep their meaning in a conversation. */
+const hiddenIn = ({ manifest, turns }: AiSessionState) => manifest?.hiddenNames ?? turns.at(-1)?.hiddenNames ?? NONE;
 
 /** The conversation with the current answer, if there is one. */
-function conversationOf(state: AiSessionState): AnsweredTurn[] {
+function conversationOf(state: AiSessionState): AiConversationTurn[] {
   const answer = answerOf(state);
   if (!state.question || !answer) return state.kept;
   const note = state.answerEnd === 'finished' ? '' : '\n\n(This answer is incomplete.)';
@@ -311,8 +310,7 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
           setState((prev) => ({ ...prev, gaps, question, asked }));
           const attachments: AiAttachmentSpec[] = built.request.attachments.filter((a) => a.kind !== 'conversation');
           if (turns.length > 0) {
-            const conversation = turns.map(({ question, answer }) => ({ question, answer }));
-            attachments.push({ kind: 'conversation', turns: conversation });
+            attachments.push({ kind: 'conversation', turns });
           }
           req = {
             ...built.request,
@@ -429,26 +427,9 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
 
   const lastRequest = useCallback(() => lastRequestRef.current, []);
 
-  const { turns, question } = state;
-  const hidden = hiddenIn(state);
-  /** The conversation as the user reads it, with the real names and addresses. */
-  const shown = useMemo(() => {
-    const answers = [...turns.map((turn) => turn.hiddenNames), hidden];
-    // A question can only refer to the answer before it
-    const ask = (text: string, i: number) => withRealNames(text, namesInLast(answers.slice(0, i)));
-    return {
-      turns: turns.map((turn, i) => ({
-        question: ask(turn.question, i),
-        answer: withRealNames(turn.answer, namesInLast(answers.slice(0, i + 1))),
-      })),
-      question: question && ask(question, turns.length),
-      names: namesInLast(answers),
-    };
-  }, [turns, question, hidden]);
-
   return {
     state,
-    shown,
+    names: hiddenIn(state),
     lastRequest,
     prepare,
     sendManifest,
