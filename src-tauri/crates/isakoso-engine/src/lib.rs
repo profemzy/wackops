@@ -197,7 +197,10 @@ impl IsakosoEngine {
                 let fresh_ids: std::collections::HashSet<ContextId> =
                     loaded.contexts.iter().map(|c| c.id.clone()).collect();
                 let mut map = self.contexts.write().await;
-                map.retain(|id, _| demo_ids.contains(id) || fresh_ids.contains(id));
+                let removed: Vec<ContextId> = map
+                    .extract_if(|id, _| !demo_ids.contains(id) && !fresh_ids.contains(id))
+                    .map(|(id, _)| id)
+                    .collect();
                 for ctx in loaded.contexts {
                     let id = ctx.id.clone();
                     if let Some(rt) = map.get_mut(&id) {
@@ -232,11 +235,10 @@ impl IsakosoEngine {
                     };
                     map.insert(id, runtime);
                 }
-                self.pending_previews
-                    .write()
-                    .await
-                    .retain(|_, p| map.contains_key(&p.context_id));
                 drop(map);
+                for id in &removed {
+                    self.release_context(id).await;
+                }
                 self.diagnostics.record(
                     "INFO",
                     "kubeconfig",
@@ -355,14 +357,7 @@ impl IsakosoEngine {
                 rt.write_mode.expires_at = None;
                 rt.write_mode.reason = Some("Auto-locked on context switch".into());
             }
-            // Cancel log streams, AI streams, staged manifests, and port forwards bound to previous context
-            self.cancel_streams_for_context(prev_id).await;
-            self.cancel_ai_for_context(prev_id).await;
-            self.stop_port_forwards_for_context(prev_id).await;
-            self.pending_previews
-                .write()
-                .await
-                .retain(|_, p| &p.context_id != prev_id);
+            self.release_context(prev_id).await;
         }
 
         *self.active_context.write().await = Some(context_id.clone());
@@ -1725,6 +1720,18 @@ impl IsakosoEngine {
         if let Some(s) = self.log_streams.write().await.remove(stream_id) {
             s.cancel.cancel();
         }
+    }
+
+    /// Ends everything still bound to a context: log and AI streams, staged manifests,
+    /// port-forwards and pending previews.
+    async fn release_context(&self, context_id: &ContextId) {
+        self.cancel_streams_for_context(context_id).await;
+        self.cancel_ai_for_context(context_id).await;
+        self.stop_port_forwards_for_context(context_id).await;
+        self.pending_previews
+            .write()
+            .await
+            .retain(|_, p| &p.context_id != context_id);
     }
 
     async fn cancel_streams_for_context(&self, context_id: &ContextId) {
@@ -4165,7 +4172,8 @@ mod tests {
         );
     }
 
-    /// Allows every access review, never answers an exec, and opens port-forwards that send "hi".
+    /// Allows every access review, never answers an exec or a log follow, and opens port-forwards
+    /// that send "hi".
     async fn serve_streams(listener: TcpListener) {
         use futures::{SinkExt, StreamExt};
         use tokio::io::AsyncWriteExt;
@@ -4178,7 +4186,7 @@ mod tests {
                 let mut head = [0u8; 1024];
                 let n = socket.peek(&mut head).await.unwrap();
                 let head = String::from_utf8_lossy(&head[..n]).to_string();
-                if head.contains("/exec?") {
+                if head.contains("/exec?") || head.contains("/log?") {
                     std::future::pending::<()>().await;
                 }
                 if !head.contains("/portforward") {
@@ -4241,23 +4249,57 @@ mod tests {
         assert_eq!(err.code, "REQUEST_TIMEOUT");
     }
 
-    #[tokio::test]
-    async fn stopping_a_port_forward_closes_its_open_connections() {
-        let (engine, ctx) = engine_with_streams().await;
+    /// Starts a port-forward and opens one local connection through it to the pod.
+    async fn open_port_forward(
+        engine: &IsakosoEngine,
+        ctx: ContextId,
+    ) -> (PortForwardInfo, TcpStream) {
         let info = engine
             .start_port_forward(ctx, "payments".into(), "api-0".into(), 8080, 0)
             .await
             .unwrap();
-        let mut local = tokio::net::TcpStream::connect(&info.bind_address)
-            .await
-            .unwrap();
+        let mut local = TcpStream::connect(&info.bind_address).await.unwrap();
         let mut greeting = [0u8; 2];
         local.read_exact(&mut greeting).await.unwrap();
         assert_eq!(&greeting, b"hi");
+        (info, local)
+    }
 
+    async fn assert_closed(mut local: TcpStream) {
+        let mut rest = [0u8; 2];
+        let read = tokio::time::timeout(Duration::from_secs(5), local.read(&mut rest)).await;
+        assert!(matches!(read, Ok(Ok(0) | Err(_))), "still open: {read:?}");
+    }
+
+    #[tokio::test]
+    async fn stopping_a_port_forward_closes_its_open_connections() {
+        let (engine, ctx) = engine_with_streams().await;
+        let (info, local) = open_port_forward(&engine, ctx).await;
         engine.stop_port_forward(&info.id).await;
-        let rest = tokio::time::timeout(Duration::from_secs(5), local.read(&mut greeting)).await;
-        assert!(matches!(rest, Ok(Ok(0) | Err(_))), "still open: {rest:?}");
+        assert_closed(local).await;
+    }
+
+    #[tokio::test]
+    async fn context_removed_from_the_kubeconfig_takes_its_streams_with_it() {
+        let (engine, ctx) = engine_with_streams().await;
+        let (_, local) = open_port_forward(&engine, ctx.clone()).await;
+        // The follow task owns `following`, so the channel closes when the task ends.
+        let (following, mut ended) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (pod, ns) = ("silent".to_string(), "payments".to_string());
+        let emit = move |_| drop(following.clone());
+        let generation = engine.current_generation().await;
+        engine
+            .start_log_stream(ctx, generation, ns, pod, None, false, false, 10, emit)
+            .await
+            .unwrap();
+
+        engine
+            .apply_kubeconfigs(prod_kubeconfig("http://127.0.0.1:1"))
+            .await;
+        assert!(engine.list_port_forwards().await.is_empty());
+        assert_closed(local).await;
+        let followed = tokio::time::timeout(Duration::from_secs(5), ended.recv()).await;
+        assert!(followed.is_ok(), "the log follow is still running");
     }
 
     #[tokio::test]

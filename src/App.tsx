@@ -1713,6 +1713,9 @@ export function App() {
                     });
                   const reloaded = await getApi().listContexts();
                   setContexts(reloaded);
+                  setSelectedResource((current) =>
+                    reloaded.some((c) => c.id === current?.contextId) ? current : null,
+                  );
                   addToast('healthy', 'Preferences saved');
                 }}
                 onEnableDemo={handleEnableDemo}

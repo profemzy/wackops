@@ -694,6 +694,32 @@ describe('Ìṣàkóso UI truthfulness and safety invariants', () => {
     expect(screen.queryByText(/Log stream ended/i)).not.toBeInTheDocument();
   });
 
+  it('closes a pinned inspector when saving settings removes its context', async () => {
+    const api = buildMockApi({ offline: false });
+    const contexts = await api.listContexts();
+    setApiClientForTesting(api);
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getAllByText(/Test Cluster A/).length).toBeGreaterThan(0);
+    });
+    const nav = within(screen.getByRole('navigation', { name: 'Primary' }));
+    fireEvent.click(nav.getByRole('button', { name: /^Pods\b/i }));
+    fireEvent.click(await screen.findByRole('button', { name: /Open logs for checkout-api-0/i }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Pin inspector' }));
+    fireEvent.click(nav.getByRole('button', { name: /^Settings\b/i }));
+
+    fireEvent.change(await screen.findByLabelText(/Additional kubeconfig file paths/i), {
+      target: { value: '/other/kubeconfig' },
+    });
+    expect(screen.getByRole('button', { name: 'Unpin inspector' })).toBeInTheDocument();
+
+    api.listContexts = async () => contexts.filter((c) => c.id !== 'test-ctx-a');
+    fireEvent.click(screen.getByRole('button', { name: /Save preferences/i }));
+    await waitFor(() => {
+      expect(screen.queryByRole('button', { name: 'Unpin inspector' })).not.toBeInTheDocument();
+    });
+  });
+
   it('excludes Succeeded pods from Running filter and updates accessible table name across routes', async () => {
     const base = buildMockApi({ offline: false });
     const succeededPod: ResourceSummary = {
