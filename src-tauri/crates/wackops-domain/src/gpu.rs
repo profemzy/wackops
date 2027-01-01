@@ -165,6 +165,16 @@ pub struct GpuTotals {
     pub free_shares: Option<i64>,
 }
 
+/// What a Pod that waits for a GPU competes for.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GpuClusterUse {
+    /// `None` if the nodes could not be read.
+    pub totals: Option<GpuTotals>,
+    /// Pods without a node that ask for GPUs.
+    pub waiting: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkloadPods {

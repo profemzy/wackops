@@ -148,15 +148,19 @@ async function readGpu(target: ResourceRef, generation: Generation): Promise<Evi
   if (!details.data) return details;
   const { pod, node, unread } = details.data;
   const gaps = unreadGaps(unread);
+  if (!pod && !node) {
+    return { gaps: gaps.length > 0 ? gaps : [{ what: 'This resource has no GPU data any more.' }] };
+  }
   if (!node) {
     const waits = pod !== null && pod.pod.gpus > 0 && unread.length === 0;
-    if (!waits) return { attachment: { kind: 'gpu', pod, nodes: [], live: null }, gaps };
+    if (!waits) return { attachment: { kind: 'gpu', pod, nodes: [], cluster: null, live: null }, gaps };
     const all = await take(
       'The GPU nodes',
       getApi().getGpuOverview(contextId, generation, { kind: 'allNamespaces' }),
     );
+    const cluster = all.data && { totals: all.data.totals, waiting: all.data.waiting.length };
     return {
-      attachment: { kind: 'gpu', pod, nodes: all.data?.nodes ?? [], live: null },
+      attachment: { kind: 'gpu', pod, nodes: all.data?.nodes ?? [], cluster, live: null },
       gaps: [...all.gaps, ...unreadGaps(all.data?.unread)],
     };
   }
@@ -165,14 +169,18 @@ async function readGpu(target: ResourceRef, generation: Generation): Promise<Evi
     pod ? take('The other GPU Pods on the node', getApi().getGpuDetails(node.target, generation)) : details,
     take('The live GPU data', getApi().getGpuLive(contextId, generation, node.target.name)),
   ]);
+  const silent = (live.data?.nodes ?? []).flatMap(({ node: name, error }) =>
+    error ? [{ what: `The live GPU data of node ${name} could not be read.`, detail: error.message }] : [],
+  );
   return {
     attachment: {
       kind: 'gpu',
       pod,
       nodes: [whole.data?.node ?? node],
+      cluster: null,
       live: live.gaps.length > 0 ? null : live.data,
     },
-    gaps: [...gaps, ...(pod ? [...whole.gaps, ...unreadGaps(whole.data?.unread)] : []), ...live.gaps],
+    gaps: [...gaps, ...(pod ? [...whole.gaps, ...unreadGaps(whole.data?.unread)] : []), ...live.gaps, ...silent],
   };
 }
 

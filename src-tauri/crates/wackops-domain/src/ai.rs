@@ -1,6 +1,7 @@
 use crate::{
-    ContextId, ErrorDetail, Generation, GpuLive, GpuNode, GpuPodDetails, HelmRevisionDiff,
-    HomeOverview, IncidentFinding, LogLine, NamespaceScope, RequestState, ResourceRef, TypedEdge,
+    ContextId, ErrorDetail, Generation, GpuClusterUse, GpuLive, GpuNode, GpuPodDetails,
+    HelmRevisionDiff, HomeOverview, IncidentFinding, LogLine, NamespaceScope, RequestState,
+    ResourceRef, TypedEdge,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -423,9 +424,11 @@ pub enum AiAttachmentSpec {
     },
     /// What the details of a Pod or Node say about GPUs.
     Gpu {
-        pod: Option<GpuPodDetails>,
+        pod: Option<Box<GpuPodDetails>>,
         /// The node of the Pod, or all that have GPUs if the Pod waits for one.
         nodes: Vec<GpuNode>,
+        /// Only for a Pod that waits for a GPU.
+        cluster: Option<GpuClusterUse>,
         /// `None` if it does not apply or could not be read.
         live: Option<GpuLive>,
     },

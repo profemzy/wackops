@@ -1,4 +1,4 @@
-use crate::ai_gpu::{gpu_refs, gpu_text};
+use crate::ai_gpu::GpuEvidence;
 use crate::{ActiveStream, WackOpsEngine};
 use chrono::Utc;
 use std::collections::HashSet;
@@ -773,18 +773,29 @@ impl WackOpsEngine {
                         resource_refs: Vec::new(),
                     });
                 }
-                AiAttachmentSpec::Gpu { pod, nodes, live } => {
-                    let refs = gpu_refs(pod.as_ref(), &nodes);
+                AiAttachmentSpec::Gpu {
+                    pod,
+                    nodes,
+                    cluster,
+                    live,
+                } => {
+                    let evidence = GpuEvidence {
+                        pod: pod.as_deref(),
+                        nodes: &nodes,
+                        cluster: cluster.as_ref(),
+                        live: live.as_ref(),
+                    };
                     att_inputs.push(ContextAttachmentInput {
                         id: format!("gpu-{idx}"),
                         label: "GPU data".into(),
                         kind: "gpu".into(),
                         priority: 1,
-                        raw_text: gpu_text(pod.as_ref(), &nodes, live.as_ref()),
+                        raw_text: evidence.text(),
                         raw_json: None,
                         log_seqs: Vec::new(),
                         event_reasons: Vec::new(),
-                        resource_refs: refs
+                        resource_refs: evidence
+                            .refs()
                             .into_iter()
                             .map(|r| (r.kind, r.name, r.namespace))
                             .collect(),
