@@ -66,19 +66,6 @@ scripts/build-unix.sh
 powershell -ExecutionPolicy Bypass -File scripts/build-windows.ps1
 ```
 
-## Upgrading from Isakoso
-
-WackOps was called Isakoso before.
-It installs next to the old app as a separate program.
-
-- Close the old app before you start WackOps for the first time.
-- On the first start, WackOps copies your settings, Projects, AI profiles with their API keys, and Session Activity from the old app, and the window layout.
-  The old folder, `%APPDATA%\Isakoso`, stays as a backup.
-  Changes that you make in the old app after that are not copied.
-- Deleting an API key in WackOps, or moving its profile to another server, also deletes the copy that the old app saved in Windows Credential Manager.
-- After you have checked that everything is there, uninstall the old app.
-  Its data folder stays until you delete it.
-  Early versions saved the output of failed Pod commands there, so delete the folder when you no longer need the backup.
 
 ## Where WackOps Keeps Its Data
 
