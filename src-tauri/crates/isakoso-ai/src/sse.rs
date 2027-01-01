@@ -12,7 +12,6 @@ pub enum SseParsedEvent {
     Heartbeat,
     Delta {
         content: Option<String>,
-        reasoning: Option<String>,
         usage: Option<AiTokenUsage>,
         finish_reason: Option<String>,
     },
@@ -21,8 +20,8 @@ pub enum SseParsedEvent {
 }
 
 /// Bounded, split-UTF-8-safe WHATWG SSE parser for OpenAI-compatible streams.
-/// Supports `:` heartbeat comments, `content` + `reasoning_content`, mid-stream JSON errors,
-/// `[DONE]` sentinels, and clean EOF flush (Ollama / llama.cpp).
+/// Supports `:` heartbeat comments, mid-stream JSON errors, `[DONE]` sentinels, and clean EOF flush
+/// (Ollama / llama.cpp). Skips `reasoning_content`, which is unfinished thinking and not an answer.
 pub struct SseParser {
     byte_buf: Vec<u8>,
     data_lines: Vec<String>,
@@ -267,7 +266,6 @@ pub fn parse_openai_json_payload(raw: &str) -> Result<Option<SseParsedEvent>, Ai
         .and_then(|arr| arr.first());
 
     let mut content: Option<String> = None;
-    let mut reasoning: Option<String> = None;
     let mut finish_reason: Option<String> = None;
 
     if let Some(c) = choice {
@@ -280,27 +278,17 @@ pub fn parse_openai_json_payload(raw: &str) -> Result<Option<SseParsedEvent>, Ai
         // Streaming delta or non-SSE complete message (NEVER deserialize tool_calls/function_call)
         if let Some(delta) = c.get("delta") {
             content = extract_text_field(delta.get("content"));
-            reasoning = extract_text_field(
-                delta
-                    .get("reasoning_content")
-                    .or_else(|| delta.get("reasoning")),
-            );
         } else if let Some(msg) = c.get("message") {
             content = extract_text_field(msg.get("content"));
-            reasoning = extract_text_field(
-                msg.get("reasoning_content")
-                    .or_else(|| msg.get("reasoning")),
-            );
         }
     }
 
-    if content.is_none() && reasoning.is_none() && usage.is_none() && finish_reason.is_none() {
+    if content.is_none() && usage.is_none() && finish_reason.is_none() {
         return Ok(None);
     }
 
     Ok(Some(SseParsedEvent::Delta {
         content,
-        reasoning,
         usage,
         finish_reason,
     }))
@@ -353,7 +341,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_split_utf8_heartbeats_reasoning_and_done() {
+    fn parses_split_utf8_heartbeats_and_done_without_reasoning() {
         let mut parser = SseParser::new();
         let full = concat!(
             ": ping\n\n",
@@ -366,7 +354,6 @@ mod tests {
 
         // Feed in awkward 7-byte chunks that split multi-byte UTF-8 characters mid-codepoint
         let mut out_content = String::new();
-        let mut out_reasoning = String::new();
         let mut saw_hb = false;
         let mut saw_done = false;
         let mut usage = None;
@@ -376,16 +363,10 @@ mod tests {
                 match ev {
                     SseParsedEvent::Heartbeat => saw_hb = true,
                     SseParsedEvent::Delta {
-                        content,
-                        reasoning,
-                        usage: u,
-                        ..
+                        content, usage: u, ..
                     } => {
                         if let Some(c) = content {
                             out_content.push_str(&c);
-                        }
-                        if let Some(r) = reasoning {
-                            out_reasoning.push_str(&r);
                         }
                         if u.is_some() {
                             usage = u;
@@ -397,7 +378,6 @@ mod tests {
         }
         assert!(saw_hb);
         assert!(saw_done);
-        assert_eq!(out_reasoning, "checking logs");
         assert_eq!(out_content, "Ìṣàkóso ready");
         assert_eq!(usage.unwrap().total_tokens, Some(14));
     }

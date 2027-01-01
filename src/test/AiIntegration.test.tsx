@@ -560,7 +560,6 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
         title="Pod/api-0"
         streaming={streaming}
         streamText="The pod is heal"
-        streamReasoning=""
         result={null}
         errorState={null}
         errorDetail={null}
@@ -583,6 +582,35 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
     expect(screen.queryByText(/complete for|Completed in/i)).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'AI Settings' }));
     expect(openSettings).toHaveBeenCalled();
+  });
+
+  it('says that it is waiting until the model sends answer text', () => {
+    const card = (streamText: string) => (
+      <AiAnalysisCard
+        title="Pod/api-0"
+        endpointHost="127.0.0.1:8000"
+        streaming
+        streamText={streamText}
+        result={null}
+        errorState={null}
+        errorDetail={null}
+        usage={null}
+        durationMs={null}
+        answerEnd={null}
+        isStaleGeneration={false}
+        onStop={() => {}}
+        onRegenerate={() => {}}
+        onClear={() => {}}
+      />
+    );
+    const waiting = /Waiting for the answer from 127\.0\.0\.1:8000/;
+    const { rerender } = render(card(''));
+    expect(screen.getByText(waiting)).toBeInTheDocument();
+    rerender(card('\n\n'));
+    expect(screen.getByText(waiting)).toBeInTheDocument();
+    rerender(card('\n\nThe pod is healthy.'));
+    expect(screen.queryByText(waiting)).not.toBeInTheDocument();
+    expect(screen.getByText('The pod is healthy.')).toBeInTheDocument();
   });
 
   it('clears write-only API key input immediately after storing and never renders raw secret', async () => {

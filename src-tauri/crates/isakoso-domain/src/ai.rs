@@ -587,8 +587,6 @@ pub enum AiStreamPayload {
     },
     Delta {
         text: String,
-        #[serde(default)]
-        reasoning: Option<String>,
     },
     Completed {
         result: AiAnalysisStructuredResult,

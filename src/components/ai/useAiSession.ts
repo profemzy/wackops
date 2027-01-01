@@ -19,7 +19,6 @@ export interface AiSessionState {
   manifestConsumed: boolean;
   streaming: boolean;
   streamText: string;
-  streamReasoning: string;
   result: AiAnalysisStructuredResult | null;
   errorState: RequestState | null;
   errorDetail: ErrorDetail | null;
@@ -36,7 +35,6 @@ const INITIAL_STATE: AiSessionState = {
   manifestConsumed: false,
   streaming: false,
   streamText: '',
-  streamReasoning: '',
   result: null,
   errorState: null,
   errorDetail: null,
@@ -99,7 +97,6 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
       manifestConsumed: true,
       streaming: true,
       streamText: '',
-      streamReasoning: '',
       result: null,
       errorState: null,
       errorDetail: null,
@@ -126,7 +123,6 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
           setState((prev) => ({
             ...prev,
             streamText: prev.streamText + p.text,
-            streamReasoning: p.reasoning ? prev.streamReasoning + p.reasoning : prev.streamReasoning,
           }));
         } else if (p.type === 'completed') {
           streamIdRef.current = null;
@@ -195,7 +191,6 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
         preparing: true,
         result: null,
         streamText: '',
-        streamReasoning: '',
         errorState: null,
         errorDetail: null,
         usage: null,

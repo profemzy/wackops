@@ -31,7 +31,6 @@ interface AiAnalysisCardProps {
   endpointHost?: string | null;
   streaming: boolean;
   streamText: string;
-  streamReasoning: string;
   result: AiAnalysisStructuredResult | null;
   errorState: RequestState | null;
   errorDetail: ErrorDetail | null;
@@ -83,7 +82,6 @@ export function AiAnalysisCard({
   endpointHost,
   streaming,
   streamText,
-  streamReasoning,
   result,
   errorState,
   errorDetail,
@@ -139,7 +137,8 @@ export function AiAnalysisCard({
     };
   }, [streaming, title, result, errorDetail, incomplete]);
 
-  const displayedMarkdown = result?.rawMarkdown || streamText;
+  const answer = result?.rawMarkdown || streamText;
+  const displayedMarkdown = answer.trim() ? answer : '';
   const attribution = [endpointHost, modelLabel].filter(Boolean).join('/') || 'AI Assistant';
 
   const handleCopy = () => {
@@ -456,18 +455,9 @@ export function AiAnalysisCard({
         </div>
       )}
 
-      {streamReasoning && (
-        <details style={{ fontSize: '0.77rem', color: 'var(--isakoso-ink-muted)' }}>
-          <summary style={{ cursor: 'pointer', fontWeight: 600 }}>Model reasoning trace</summary>
-          <pre className="code-box wrap" style={{ marginTop: 4, maxHeight: 140, fontSize: '0.73rem' }}>
-            {streamReasoning}
-          </pre>
-        </details>
-      )}
-
       {streaming && !displayedMarkdown && (
         <div style={{ fontSize: '0.8rem', color: 'var(--isakoso-ink-muted)', padding: '6px 0' }}>
-          Streaming grounded response from {endpointHost ?? 'configured AI endpoint'}...
+          Waiting for the answer from {endpointHost ?? 'the AI server'}. Some models think for a while first.
           <span className="ai-stream-cursor" aria-hidden="true" />
         </div>
       )}
