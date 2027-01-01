@@ -1111,15 +1111,26 @@ textarea {
   gap: 12px;
 }
 
+/* The inspector can leave Home much less space than the window has */
+.home-view {
+  container: home / inline-size;
+}
+
 .home-kpi-grid {
   display: grid;
-  grid-template-columns: repeat(4, minmax(195px, 1fr));
+  grid-template-columns: minmax(0, 1fr);
   gap: 12px;
 }
 
-@media (max-width: 1180px) {
+@container home (min-width: 524px) {
   .home-kpi-grid {
-    grid-template-columns: repeat(2, minmax(220px, 1fr));
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@container home (min-width: 1060px) {
+  .home-kpi-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
   }
 }
 
@@ -1276,8 +1287,9 @@ textarea {
 /* Home Ring Summary + Lower Triage Grid */
 .health-ring-layout {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 14px;
+  gap: 8px 14px;
   margin-top: 6px;
 }
 
@@ -1286,7 +1298,7 @@ textarea {
 }
 
 .health-ring-list {
-  flex: 1;
+  flex: 1 1 112px;
   min-width: 0;
   display: flex;
   flex-direction: column;
@@ -1311,14 +1323,39 @@ textarea {
 
 .home-lower-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(320px, 1fr));
+  grid-template-columns: minmax(0, 1fr);
   gap: 12px;
   align-items: stretch;
+  overflow-wrap: anywhere;
 }
 
-@media (max-width: 1040px) {
+@container home (min-width: 760px) {
   .home-lower-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.home-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 2px 8px;
+}
+
+.home-card-head .card-link-btn {
+  margin-left: -9px;
+}
+
+@container home (max-width: 420px) {
+  .incident-row-title,
+  .activity-row {
+    flex-wrap: wrap;
+  }
+
+  .incident-row-name {
+    flex: 1 1 90px;
+    min-width: 0;
   }
 }
 
@@ -1577,7 +1614,7 @@ textarea {
   display: grid;
   flex: 1 1 480px;
   min-width: 0;
-  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr));
   gap: 10px 20px;
 }
 
