@@ -1,0 +1,278 @@
+//! Reads GPU facts from Nodes, Pods and AI services.
+
+use chrono::{DateTime, Utc};
+use serde_json::Value;
+use wackops_domain::{
+    GpuCounts, GpuFacts, LONGEST_PLAUSIBLE_LOAD_SECONDS, PodGpuFacts, StartStep, StartStepKind,
+    StartStepState,
+};
+
+fn is_gpu_resource(name: &str) -> bool {
+    matches!(
+        name,
+        "nvidia.com/gpu"
+            | "nvidia.com/gpu.shared"
+            | "amd.com/gpu"
+            | "gpu.intel.com/i915"
+            | "gpu.intel.com/xe"
+            | "intel.com/gpu"
+            | "intel.com/xe"
+    ) || name.starts_with("nvidia.com/mig-")
+        // AMD can name partitions after their compute and memory mode, such as cpx_nps4
+        || (name.starts_with("amd.com/") && name.contains("_nps"))
+}
+
+fn gpu_counts(resources: Option<&Value>) -> GpuCounts {
+    resources
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter(|(name, _)| is_gpu_resource(name))
+        .filter_map(|(name, quantity)| {
+            let count = quantity
+                .as_i64()
+                .or_else(|| quantity.as_str()?.parse().ok())?;
+            Some((name.clone(), count))
+        })
+        .collect()
+}
+
+pub fn node_facts(data: &Value) -> GpuFacts {
+    GpuFacts::Node {
+        capacity: gpu_counts(data.pointer("/status/capacity")),
+        allocatable: gpu_counts(data.pointer("/status/allocatable")),
+    }
+}
+
+pub fn pod_facts(data: &Value) -> GpuFacts {
+    let text = |pointer| data.pointer(pointer).and_then(Value::as_str);
+    let scheduled = condition(data, "PodScheduled");
+    let server = containers(data, "containers").iter().find_map(server_of);
+    GpuFacts::Pod(PodGpuFacts {
+        requests: pod_requests(data),
+        finished: matches!(text("/status/phase"), Some("Succeeded" | "Failed")),
+        ready: condition(data, "Ready").and_then(|c| c.get("status")?.as_str()) == Some("True"),
+        runtime_class: text("/spec/runtimeClassName").map(String::from),
+        server: server.map(String::from),
+        start: start_steps(data, server.is_some()),
+        unscheduled_reason: scheduled
+            .filter(|c| c.get("status").and_then(Value::as_str) == Some("False"))
+            .and_then(|c| c.get("message").or_else(|| c.get("reason")))
+            .and_then(Value::as_str)
+            .map(String::from),
+    })
+}
+
+/// KServe keeps the last failure after the model recovered, so it only counts while it blocks.
+pub fn service_facts(data: &Value) -> GpuFacts {
+    let status = data.pointer("/status/modelStatus");
+    let text = |pointer| status?.pointer(pointer)?.as_str();
+    let transition = text("/transitionStatus");
+    let blocked = matches!(transition, Some("BlockedByFailedLoad" | "InvalidSpec"))
+        || ["/states/activeModelState", "/states/targetModelState"]
+            .into_iter()
+            .any(|state| text(state) == Some("FailedToLoad"));
+    let load_failure = blocked.then(|| {
+        let reason = text("/lastFailureInfo/reason")
+            .or(transition)
+            .unwrap_or("FailedToLoad");
+        match status.and_then(|s| s.pointer("/lastFailureInfo/exitCode")?.as_i64()) {
+            Some(code) => format!("{reason} (exit code {code})"),
+            None => reason.to_string(),
+        }
+    });
+    GpuFacts::Service { load_failure }
+}
+
+pub fn condition<'a>(data: &'a Value, name: &str) -> Option<&'a Value> {
+    data.pointer("/status/conditions")?
+        .as_array()?
+        .iter()
+        .find(|c| c.get("type").and_then(Value::as_str) == Some(name))
+}
+
+fn containers<'a>(data: &'a Value, field: &str) -> &'a [Value] {
+    data.pointer(&format!("/spec/{field}"))
+        .and_then(Value::as_array)
+        .map_or(&[], Vec::as_slice)
+}
+
+fn container_requests(container: &Value) -> GpuCounts {
+    let mut counts = gpu_counts(container.pointer("/resources/limits"));
+    counts.extend(gpu_counts(container.pointer("/resources/requests")));
+    counts
+}
+
+fn is_sidecar(init_container: &Value) -> bool {
+    init_container.get("restartPolicy").and_then(Value::as_str) == Some("Always")
+}
+
+/// Kubernetes reserves the larger of what the containers need together and what any init container
+/// needs. Init containers that keep running (sidecars) count toward both.
+fn pod_requests(data: &Value) -> GpuCounts {
+    let mut running = GpuCounts::new();
+    let mut peak = GpuCounts::new();
+    for c in containers(data, "initContainers") {
+        for (name, count) in container_requests(c) {
+            let before = running.entry(name.clone()).or_default();
+            let needed = *before + count;
+            if is_sidecar(c) {
+                *before = needed;
+            }
+            let peak = peak.entry(name).or_default();
+            *peak = needed.max(*peak);
+        }
+    }
+    for c in containers(data, "containers") {
+        for (name, count) in container_requests(c) {
+            *running.entry(name).or_default() += count;
+        }
+    }
+    for (name, count) in running {
+        let peak = peak.entry(name).or_default();
+        *peak = count.max(*peak);
+    }
+    peak.retain(|_, count| *count > 0);
+    peak
+}
+
+fn server_of(container: &Value) -> Option<&'static str> {
+    ai_server(container.get("image")?.as_str()?)
+}
+
+fn ai_server(image: &str) -> Option<&'static str> {
+    let name = image.rsplit('/').next()?.to_ascii_lowercase();
+    [
+        ("litellm", "LiteLLM"),
+        ("vllm", "vLLM"),
+        ("llama.cpp", "llama.cpp"),
+        ("llama-cpp", "llama.cpp"),
+        ("ollama", "Ollama"),
+        ("tritonserver", "Triton"),
+        ("text-generation-inference", "TGI"),
+        ("sglang", "SGLang"),
+    ]
+    .into_iter()
+    .find_map(|(prefix, server)| name.starts_with(prefix).then_some(server))
+}
+
+fn copies_model_files(container: &str) -> bool {
+    container == "storage-initializer"
+        || container.contains("model")
+        || (container.starts_with("stage-") && container.contains("artifact"))
+}
+
+/// The container that loads the model. A proxy can be listed before it.
+fn main_container(data: &Value) -> Option<&Value> {
+    let all = containers(data, "containers");
+    let named = |c: &&Value| {
+        let name = c.get("name").and_then(Value::as_str);
+        matches!(name, Some("kserve-container" | "main"))
+    };
+    all.iter()
+        .find(|c| server_of(c).is_some())
+        .or_else(|| all.iter().find(|c| !container_requests(c).is_empty()))
+        .or_else(|| all.iter().find(named))
+        .or_else(|| all.first())
+}
+
+fn start_steps(data: &Value, is_ai_server: bool) -> Vec<StartStep> {
+    let status = |field: &str, name: &str| {
+        data.pointer(&format!("/status/{field}"))?
+            .as_array()?
+            .iter()
+            .find(|s| s.get("name").and_then(Value::as_str) == Some(name))
+    };
+    let name_of = |c: &Value| c.get("name").and_then(Value::as_str).map(String::from);
+
+    let mut steps: Vec<StartStep> = containers(data, "initContainers")
+        .iter()
+        .filter(|c| !is_sidecar(c))
+        .filter_map(name_of)
+        .filter(|name| copies_model_files(name))
+        .map(|name| file_step(status("initContainerStatuses", &name), name))
+        .collect();
+    if (is_ai_server || !steps.is_empty())
+        && let Some(name) = main_container(data).and_then(name_of)
+    {
+        steps.push(load_step(
+            status("containerStatuses", &name),
+            name,
+            condition(data, "Ready"),
+        ));
+    }
+    steps
+}
+
+fn file_step(status: Option<&Value>, container: String) -> StartStep {
+    let ended = status.and_then(|s| s.pointer("/state/terminated"));
+    let exit_code = ended.and_then(|t| t.get("exitCode")?.as_i64());
+    let mut step = container_step(status, StartStepKind::ModelFiles, container);
+    if let Some(ended) = ended {
+        step.state = if exit_code == Some(0) {
+            StartStepState::Done
+        } else {
+            StartStepState::Failed
+        };
+        step.exit_code = exit_code;
+        step.seconds = seconds_between(time(ended.get("startedAt")), time(ended.get("finishedAt")));
+    }
+    step
+}
+
+/// `ready` is the Ready condition of the Pod.
+fn load_step(status: Option<&Value>, container: String, ready: Option<&Value>) -> StartStep {
+    let mut step = container_step(status, StartStepKind::Load, container);
+    let started = time(status.and_then(|s| s.pointer("/state/running/startedAt")));
+    let changed = time(ready.and_then(|c| c.get("lastTransitionTime")));
+    match ready.and_then(|c| c.get("status")?.as_str()) {
+        Some("True") => {
+            step.state = StartStepState::Done;
+            step.seconds =
+                seconds_between(started, changed).filter(|s| *s <= LONGEST_PLAUSIBLE_LOAD_SECONDS);
+            step.exit_code = None;
+        }
+        // The condition only changes after the start if the Pod was ready in between
+        Some("False") if started.is_some_and(|s| changed.is_some_and(|c| c > s)) => {
+            step.state = StartStepState::LostReady;
+            step.seconds = seconds_between(changed, Some(Utc::now()));
+        }
+        _ => {}
+    }
+    step
+}
+
+fn container_step(status: Option<&Value>, kind: StartStepKind, container: String) -> StartStep {
+    let at = |pointer| status.and_then(|s: &Value| s.pointer(pointer));
+    // A container that ended waits for its next try, and only the last one says why
+    let failed = at("/state/terminated").or_else(|| at("/lastState/terminated"));
+    let exit_code = failed.and_then(|t| t.get("exitCode")?.as_i64());
+    let (state, seconds) = if let Some(running) = at("/state/running") {
+        let started = time(running.get("startedAt"));
+        (
+            StartStepState::Running,
+            seconds_between(started, Some(Utc::now())),
+        )
+    } else if failed.is_some() {
+        (StartStepState::Failed, None)
+    } else {
+        (StartStepState::Waiting, None)
+    };
+    StartStep {
+        kind,
+        container,
+        state,
+        seconds,
+        exit_code,
+    }
+}
+
+fn time(value: Option<&Value>) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(value?.as_str()?)
+        .ok()
+        .map(|t| t.with_timezone(&Utc))
+}
+
+fn seconds_between(start: Option<DateTime<Utc>>, end: Option<DateTime<Utc>>) -> Option<i64> {
+    Some((end? - start?).num_seconds()).filter(|s| *s >= 0)
+}

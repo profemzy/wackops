@@ -1,0 +1,237 @@
+//! GPUs, what holds them and the AI services on them, as far as Kubernetes itself reports it.
+
+use crate::{HealthStatus, ResourceRef, UnreadSource};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Number of GPUs (or shares of one) for each Kubernetes resource name, such as `nvidia.com/gpu`.
+pub type GpuCounts = BTreeMap<String, i64>;
+
+/// Kubernetes keeps only the last time a Pod became ready. After this long, that is more likely a Pod
+/// that was briefly not ready later on than a slow start.
+pub const LONGEST_PLAUSIBLE_LOAD_SECONDS: i64 = 30 * 60;
+
+/// What the GPU view needs from one object, next to its `ResourceSummary`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum GpuFacts {
+    Node {
+        capacity: GpuCounts,
+        allocatable: GpuCounts,
+    },
+    Pod(PodGpuFacts),
+    Service {
+        load_failure: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PodGpuFacts {
+    pub requests: GpuCounts,
+    /// The Pod ended, so it no longer holds its GPUs.
+    pub finished: bool,
+    /// What the Pod itself reports. Its containers can still look ready after their node died.
+    pub ready: bool,
+    pub runtime_class: Option<String>,
+    /// Name of the AI server that the Pod runs, such as vLLM.
+    pub server: Option<String>,
+    pub start: Vec<StartStep>,
+    /// Why the scheduler has not placed the Pod yet.
+    pub unscheduled_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StartStepKind {
+    ModelFiles,
+    /// From the start of the main container until the Pod is ready.
+    Load,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StartStepState {
+    Waiting,
+    Running,
+    Done,
+    Failed,
+    /// The Pod was ready since this container started, and then stopped being ready.
+    LostReady,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartStep {
+    pub kind: StartStepKind,
+    /// The container that does this step.
+    pub container: String,
+    pub state: StartStepState,
+    pub seconds: Option<i64>,
+    /// How the container ended. If it runs again, how it ended before.
+    pub exit_code: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GpuSharing {
+    Exclusive,
+    TimeSlicing,
+    Mps,
+    Mig,
+}
+
+/// What a Pod gets when it asks for one of a resource.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GpuUnit {
+    Gpu,
+    /// Use of a GPU together with other Pods.
+    Share,
+    /// A part of a GPU with its own memory.
+    Partition,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GpuSlots {
+    pub resource: String,
+    pub unit: GpuUnit,
+    pub capacity: i64,
+    pub allocatable: i64,
+    /// `None` if not all Pods could be read.
+    pub requested: Option<i64>,
+}
+
+/// A Pod that holds GPUs or waits for them.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GpuPod {
+    pub target: ResourceRef,
+    /// The AI service that the Pod belongs to.
+    pub service: Option<String>,
+    pub gpus: i64,
+    pub requests: GpuCounts,
+    pub ready: bool,
+    pub health: HealthStatus,
+    pub status_label: String,
+    pub unscheduled_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GpuPlatformPod {
+    pub role: String,
+    pub target: ResourceRef,
+    pub health: HealthStatus,
+    pub status_label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GpuNode {
+    pub target: ResourceRef,
+    pub health: HealthStatus,
+    pub status_label: String,
+    /// Whether the scheduler can place new Pods here.
+    pub accepts_pods: bool,
+    pub model: Option<String>,
+    pub family: Option<String>,
+    /// Memory of one GPU.
+    pub memory_mib: Option<i64>,
+    pub driver_version: Option<String>,
+    pub cuda_version: Option<String>,
+    /// Physical GPUs, if known. The slots can be more if Pods share GPUs.
+    pub gpu_count: Option<i64>,
+    pub sharing: Option<GpuSharing>,
+    pub slots: Vec<GpuSlots>,
+    pub pods: Vec<GpuPod>,
+    pub platform: Vec<GpuPlatformPod>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GpuTotals {
+    pub allocatable: i64,
+    /// `None` if not all Pods could be read.
+    pub requested: Option<i64>,
+    /// The most whole GPUs that are free on one node, because a Pod cannot use GPUs of two nodes.
+    pub largest_free: Option<i64>,
+    /// Free shares and partitions. More than one rarely helps a Pod, and is often refused.
+    pub free_shares: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkloadPods {
+    pub total: usize,
+    pub ready: usize,
+    pub gpus: i64,
+    pub nodes: Vec<String>,
+    pub runtime_class: Option<String>,
+    /// Start of the Pod that is furthest from ready.
+    pub start: Vec<StartStep>,
+}
+
+/// An AI service, or a Pod without one that uses GPUs or runs an AI server.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GpuWorkload {
+    pub target: ResourceRef,
+    pub health: HealthStatus,
+    pub status_label: String,
+    pub server: Option<String>,
+    pub load_failure: Option<String>,
+    /// `None` if the Pods could not be read.
+    pub pods: Option<WorkloadPods>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GpuOverview {
+    /// `None` if the nodes could not be read.
+    pub totals: Option<GpuTotals>,
+    pub nodes: Vec<GpuNode>,
+    pub waiting: Vec<GpuPod>,
+    pub workloads: Vec<GpuWorkload>,
+    /// Whether the Pods of all namespaces could be read.
+    pub pods_complete: bool,
+    /// Whether every kind of AI service that the cluster has could be read.
+    pub services_complete: bool,
+    pub unread: Vec<UnreadSource>,
+}
+
+/// A custom resource that stands for an AI service, and how to recognize its Pods.
+pub struct AiServiceKind {
+    pub group: &'static str,
+    pub kind: &'static str,
+    /// Label whose value is the name of the service.
+    pub name_label: &'static str,
+    /// Label that must also match if the name label is a common one.
+    pub marker: Option<(&'static str, &'static str)>,
+}
+
+pub const AI_SERVICE_KINDS: [AiServiceKind; 4] = [
+    AiServiceKind {
+        group: "serving.kserve.io",
+        kind: "InferenceService",
+        name_label: "serving.kserve.io/inferenceservice",
+        marker: None,
+    },
+    AiServiceKind {
+        group: "serving.kserve.io",
+        kind: "LLMInferenceService",
+        name_label: "app.kubernetes.io/name",
+        marker: Some(("app.kubernetes.io/part-of", "llminferenceservice")),
+    },
+    AiServiceKind {
+        group: "apps.nvidia.com",
+        kind: "NIMService",
+        name_label: "app.kubernetes.io/name",
+        marker: Some(("app.kubernetes.io/managed-by", "k8s-nim-operator")),
+    },
+    AiServiceKind {
+        group: "ray.io",
+        kind: "RayCluster",
+        name_label: "ray.io/cluster",
+        marker: None,
+    },
+];

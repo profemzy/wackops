@@ -1,0 +1,463 @@
+//! Works out who holds the GPUs, who waits for them and which AI services run on them.
+
+use std::collections::{BTreeMap, BTreeSet};
+use wackops_domain::{
+    AI_SERVICE_KINDS, GpuCounts, GpuFacts, GpuNode, GpuOverview, GpuPlatformPod, GpuPod,
+    GpuSharing, GpuSlots, GpuTotals, GpuUnit, GpuWorkload, HealthStatus,
+    LONGEST_PLAUSIBLE_LOAD_SECONDS, PodGpuFacts, ResourceSummary, StartStep, StartStepState,
+    WorkloadPods,
+};
+
+#[derive(Debug, Clone, Copy)]
+pub enum PodsRead<'a> {
+    AllNamespaces(&'a [ResourceSummary]),
+    /// Only some namespaces could be read, so other Pods may hold GPUs too.
+    Partial(&'a [ResourceSummary]),
+    Unread,
+}
+
+impl<'a> PodsRead<'a> {
+    fn items(self) -> Option<&'a [ResourceSummary]> {
+        match self {
+            Self::AllNamespaces(pods) | Self::Partial(pods) => Some(pods),
+            Self::Unread => None,
+        }
+    }
+
+    fn all(self) -> Option<&'a [ResourceSummary]> {
+        match self {
+            Self::AllNamespaces(pods) => Some(pods),
+            Self::Partial(_) | Self::Unread => None,
+        }
+    }
+}
+
+/// Labels that name the GPU model, set by the NVIDIA, AMD and Intel tools and by GKE.
+const MODEL_LABELS: [&str; 4] = [
+    "nvidia.com/gpu.product",
+    "amd.com/gpu.product-name",
+    "gpu.intel.com/product",
+    "cloud.google.com/gke-accelerator",
+];
+
+/// Names of the DaemonSets that make GPUs usable, and what each one does. The first match counts:
+/// the chart of the NVIDIA device plugin puts its own name in front of the other names.
+const PLATFORM_ROLES: [(&str, &str); 11] = [
+    ("gpu-feature-discovery", "Feature discovery"),
+    ("mps-control-daemon", "MPS"),
+    ("nvidia-device-plugin", "Device plugin"),
+    ("nvidia-gpu-device-plugin", "Device plugin"),
+    ("amdgpu-device-plugin", "Device plugin"),
+    ("amd-gpu-device-plugin", "Device plugin"),
+    ("intel-gpu-plugin", "Device plugin"),
+    ("nvidia-driver", "Driver"),
+    ("nvidia-container-toolkit", "Container toolkit"),
+    ("nvidia-dcgm-exporter", "Metrics exporter"),
+    ("nvidia-operator-validator", "Validator"),
+];
+
+fn is_gpu_node(node: &ResourceSummary, pods: PodsRead<'_>) -> bool {
+    let Some(GpuFacts::Node { capacity, .. }) = &node.gpu else {
+        return false;
+    };
+    let label = |key: &str| node.labels.get(key).map(String::as_str);
+    // The count drops to 0 when the device plugin stops, but running Pods keep their GPUs
+    !capacity.is_empty()
+        || label("nvidia.com/gpu.present") == Some("true")
+        || MODEL_LABELS.iter().any(|key| label(key).is_some())
+        || active_pods_on(node, pods.items().unwrap_or_default())
+            .any(|facts| !facts.requests.is_empty())
+}
+
+fn active_pods_on<'a>(
+    node: &ResourceSummary,
+    pods: &'a [ResourceSummary],
+) -> impl Iterator<Item = &'a PodGpuFacts> {
+    pods.iter()
+        .filter(|pod| pod.node_name.as_deref() == Some(node.resource_ref.name.as_str()))
+        .filter_map(active_pod)
+}
+
+/// Facts of a Pod that still holds its GPUs or waits for them.
+fn active_pod(pod: &ResourceSummary) -> Option<&PodGpuFacts> {
+    match &pod.gpu {
+        Some(GpuFacts::Pod(facts)) if !facts.finished => Some(facts),
+        _ => None,
+    }
+}
+
+fn gpu_total(counts: &GpuCounts) -> i64 {
+    counts.values().sum()
+}
+
+fn is_ready(pod: &ResourceSummary) -> bool {
+    pod.status_label == "Running"
+        && pod.health == HealthStatus::Healthy
+        && active_pod(pod).is_some_and(|facts| facts.ready)
+}
+
+fn node_slots(node: &ResourceSummary, pods: PodsRead<'_>) -> Vec<GpuSlots> {
+    let Some(GpuFacts::Node {
+        capacity,
+        allocatable,
+    }) = &node.gpu
+    else {
+        return Vec::new();
+    };
+    let requested = pods.all().map(|pods| {
+        let mut requested = GpuCounts::new();
+        for facts in active_pods_on(node, pods) {
+            for (resource, count) in &facts.requests {
+                *requested.entry(resource.clone()).or_default() += count;
+            }
+        }
+        requested
+    });
+    let count = |counts: &GpuCounts, resource: &str| counts.get(resource).copied().unwrap_or(0);
+    let resources: BTreeSet<&String> = capacity
+        .keys()
+        .chain(requested.iter().flat_map(BTreeMap::keys))
+        .collect();
+    resources
+        .into_iter()
+        .map(|resource| GpuSlots {
+            resource: resource.clone(),
+            unit: unit(node, resource),
+            capacity: count(capacity, resource),
+            allocatable: count(allocatable, resource),
+            requested: requested.as_ref().map(|r| count(r, resource)),
+        })
+        .filter(|s| s.capacity > 0 || s.requested.is_some_and(|r| r > 0))
+        .collect()
+}
+
+fn label<'a>(node: &'a ResourceSummary, key: &str) -> Option<&'a str> {
+    node.labels.get(key).map(String::as_str)
+}
+
+fn model_label(node: &ResourceSummary) -> Option<&str> {
+    MODEL_LABELS.iter().find_map(|key| label(node, key))
+}
+
+/// Every GPU of the node is split the same way, and each part is offered as if it were a GPU.
+fn offers_partitions_as_gpus(node: &ResourceSummary) -> bool {
+    model_label(node).is_some_and(|model| model.contains("-MIG-"))
+        || label(node, "cloud.google.com/gke-gpu-partition-size").is_some()
+}
+
+fn unit(node: &ResourceSummary, resource: &str) -> GpuUnit {
+    let named_partition = resource.contains("/mig-")
+        || (resource.contains("_nps") && !resource.starts_with("amd.com/spx"));
+    if named_partition || offers_partitions_as_gpus(node) {
+        return GpuUnit::Partition;
+    }
+    match label_sharing(node) {
+        Some(GpuSharing::TimeSlicing | GpuSharing::Mps) => GpuUnit::Share,
+        // The NVIDIA device plugin can rename a shared GPU
+        _ if resource.ends_with(".shared") => GpuUnit::Share,
+        _ => GpuUnit::Gpu,
+    }
+}
+
+pub fn gpu_totals(nodes: &[ResourceSummary], pods: PodsRead<'_>) -> GpuTotals {
+    let nodes: Vec<_> = nodes
+        .iter()
+        .filter(|n| is_gpu_node(n, pods))
+        .map(|n| (n, node_slots(n, pods)))
+        .collect();
+    let slots = || nodes.iter().flat_map(|(_, slots)| slots);
+    let free = |whole: bool| {
+        nodes
+            .iter()
+            .filter(|(node, _)| accepts_pods(node))
+            .flat_map(|(_, slots)| slots)
+            .filter(move |s| (s.unit == GpuUnit::Gpu) == whole)
+            .map(|s| (s.allocatable - s.requested.unwrap_or(0)).max(0))
+    };
+    GpuTotals {
+        allocatable: slots().map(|s| s.allocatable).sum(),
+        requested: pods
+            .all()
+            .map(|_| slots().filter_map(|s| s.requested).sum()),
+        largest_free: pods.all().map(|_| free(true).max().unwrap_or(0)),
+        free_shares: pods.all().map(|_| free(false).sum()),
+    }
+}
+
+fn accepts_pods(node: &ResourceSummary) -> bool {
+    node.status_label.starts_with("Ready") && !node.status_label.contains("SchedulingDisabled")
+}
+
+/// `services` are the AI services in scope. `in_scope` limits the workloads, but never the nodes.
+pub fn build_gpu_overview(
+    nodes: Option<&[ResourceSummary]>,
+    pods: PodsRead<'_>,
+    services: &[ResourceSummary],
+    in_scope: impl Fn(&ResourceSummary) -> bool,
+) -> GpuOverview {
+    let all_pods = pods.items().unwrap_or_default();
+    let gpu_pods: Vec<GpuPod> = all_pods
+        .iter()
+        .filter_map(|pod| {
+            let facts = active_pod(pod)?;
+            (!facts.requests.is_empty()).then(|| GpuPod {
+                target: pod.resource_ref.clone(),
+                service: services
+                    .iter()
+                    .find(|service| belongs_to(pod, service))
+                    .map(|service| service.resource_ref.name.clone()),
+                gpus: gpu_total(&facts.requests),
+                requests: facts.requests.clone(),
+                ready: is_ready(pod),
+                health: pod.health,
+                status_label: pod.status_label.clone(),
+                unscheduled_reason: facts.unscheduled_reason.clone(),
+            })
+        })
+        .collect();
+    let on_node: BTreeMap<&str, &str> = all_pods
+        .iter()
+        .filter_map(|p| Some((p.resource_ref.uid.as_str(), p.node_name.as_deref()?)))
+        .collect();
+    let node_of = |pod: &GpuPod| on_node.get(pod.target.uid.as_str()).copied();
+
+    let mut workloads: Vec<GpuWorkload> = services
+        .iter()
+        .map(|service| service_row(service, pods.items()))
+        .collect();
+    workloads.extend(all_pods.iter().filter(|p| in_scope(p)).filter_map(|pod| {
+        let facts = active_pod(pod)?;
+        let relevant = !facts.requests.is_empty() || facts.server.is_some();
+        (relevant && !services.iter().any(|s| belongs_to(pod, s))).then(|| pod_row(pod, facts))
+    }));
+    workloads.sort_by(|a, b| {
+        let gpus = |w: &GpuWorkload| w.pods.as_ref().map_or(0, |p| p.gpus);
+        gpus(b)
+            .cmp(&gpus(a))
+            .then_with(|| a.target.namespace.cmp(&b.target.namespace))
+            .then_with(|| a.target.name.cmp(&b.target.name))
+    });
+
+    GpuOverview {
+        totals: nodes.map(|nodes| gpu_totals(nodes, pods)),
+        nodes: nodes
+            .unwrap_or_default()
+            .iter()
+            .filter(|n| is_gpu_node(n, pods))
+            .map(|node| {
+                let name = node.resource_ref.name.as_str();
+                let held = gpu_pods.iter().filter(|p| node_of(p) == Some(name));
+                describe_node(node, pods, held.cloned().collect())
+            })
+            .collect(),
+        waiting: gpu_pods
+            .iter()
+            .filter(|p| node_of(p).is_none())
+            .cloned()
+            .collect(),
+        workloads,
+        pods_complete: pods.all().is_some(),
+        services_complete: true,
+        unread: Vec::new(),
+    }
+}
+
+fn describe_node(node: &ResourceSummary, pods: PodsRead<'_>, held: Vec<GpuPod>) -> GpuNode {
+    let text = |key: &str| label(node, key).map(String::from);
+    let number = |key: &str| label(node, key)?.parse::<i64>().ok();
+    let slots = node_slots(node, pods);
+    // GKE reports only how many Pods share one GPU
+    let gke_gpu_count = || {
+        let per_gpu =
+            number("cloud.google.com/gke-max-shared-clients-per-gpu").filter(|n| *n > 0)?;
+        Some(slots.iter().map(|s| s.capacity).sum::<i64>() / per_gpu).filter(|n| *n > 0)
+    };
+    // For partitions offered as GPUs, the label counts the partitions
+    let gpu_count = if offers_partitions_as_gpus(node) {
+        None
+    } else {
+        number("nvidia.com/gpu.count").or_else(gke_gpu_count)
+    };
+    GpuNode {
+        target: node.resource_ref.clone(),
+        health: node.health,
+        status_label: node.status_label.clone(),
+        accepts_pods: accepts_pods(node),
+        sharing: sharing(node, &slots),
+        model: model_label(node).map(|p| p.trim_end_matches("-SHARED").replace(['-', '_'], " ")),
+        family: text("nvidia.com/gpu.family").or_else(|| text("amd.com/gpu.family")),
+        memory_mib: number("nvidia.com/gpu.memory").or_else(|| {
+            let gib = label(node, "amd.com/gpu.vram")?;
+            Some(gib.trim_end_matches('G').parse::<i64>().ok()? * 1024)
+        }),
+        driver_version: text("nvidia.com/cuda.driver-version.full"),
+        cuda_version: text("nvidia.com/cuda.runtime-version.full"),
+        gpu_count,
+        slots,
+        pods: held,
+        platform: platform_pods(node, pods.items().unwrap_or_default()),
+    }
+}
+
+fn sharing(node: &ResourceSummary, slots: &[GpuSlots]) -> Option<GpuSharing> {
+    if slots
+        .iter()
+        .any(|s| s.unit == GpuUnit::Partition && s.resource.starts_with("nvidia.com/"))
+    {
+        return Some(GpuSharing::Mig);
+    }
+    label_sharing(node)
+}
+
+fn label_sharing(node: &ResourceSummary) -> Option<GpuSharing> {
+    match label(node, "nvidia.com/gpu.sharing-strategy")
+        .or_else(|| label(node, "cloud.google.com/gke-gpu-sharing-strategy"))
+    {
+        Some("mps") => Some(GpuSharing::Mps),
+        Some("time-slicing" | "time-sharing") => Some(GpuSharing::TimeSlicing),
+        Some("none") => Some(GpuSharing::Exclusive),
+        // Older versions of the label tool report only the number of shares
+        _ => match label(node, "nvidia.com/gpu.replicas")?
+            .parse::<i64>()
+            .ok()?
+        {
+            shares if shares > 1 => Some(GpuSharing::TimeSlicing),
+            _ => Some(GpuSharing::Exclusive),
+        },
+    }
+}
+
+fn platform_pods(node: &ResourceSummary, pods: &[ResourceSummary]) -> Vec<GpuPlatformPod> {
+    let mut found: Vec<GpuPlatformPod> = pods
+        .iter()
+        .filter(|p| p.node_name.as_deref() == Some(node.resource_ref.name.as_str()))
+        .filter_map(|pod| {
+            let owner = pod.owner_refs.iter().find(|o| o.kind == "DaemonSet")?;
+            let (_, role) = PLATFORM_ROLES
+                .iter()
+                .find(|(name, _)| owner.name.contains(name))?;
+            Some(GpuPlatformPod {
+                role: role.to_string(),
+                target: pod.resource_ref.clone(),
+                health: pod.health,
+                status_label: pod.status_label.clone(),
+            })
+        })
+        .collect();
+    found.sort_by(|a, b| a.role.cmp(&b.role));
+    found
+}
+
+fn belongs_to(pod: &ResourceSummary, service: &ResourceSummary) -> bool {
+    let target = &service.resource_ref;
+    let group = target.api_version.split('/').next().unwrap_or_default();
+    pod.resource_ref.namespace == target.namespace
+        && AI_SERVICE_KINDS.iter().any(|known| {
+            known.kind == target.kind
+                && known.group == group
+                && pod.labels.get(known.name_label) == Some(&target.name)
+                && known
+                    .marker
+                    .is_none_or(|(key, value)| pod.labels.get(key).is_some_and(|v| v == value))
+        })
+}
+
+fn service_row(service: &ResourceSummary, pods: Option<&[ResourceSummary]>) -> GpuWorkload {
+    let own: Option<Vec<_>> = pods.map(|pods| {
+        pods.iter()
+            .filter(|pod| belongs_to(pod, service))
+            .filter_map(|pod| Some((pod, active_pod(pod)?)))
+            .collect()
+    });
+    let load_failure = match &service.gpu {
+        Some(GpuFacts::Service { load_failure }) => load_failure.clone(),
+        _ => None,
+    };
+    let starting = service.health == HealthStatus::Danger
+        && load_failure.is_none()
+        && own
+            .iter()
+            .flatten()
+            .all(|(pod, _)| !is_failing(pod) && !is_ready(pod))
+        && own.iter().flatten().any(|(_, facts)| is_starting(facts));
+    let (health, status_label) = if starting {
+        (HealthStatus::Warning, "Starting".to_string())
+    } else {
+        (service.health, service.status_label.clone())
+    };
+    GpuWorkload {
+        target: service.resource_ref.clone(),
+        health,
+        status_label,
+        server: own
+            .iter()
+            .flatten()
+            .find_map(|(_, facts)| facts.server.clone()),
+        load_failure,
+        pods: own.map(|own| summarize_pods(&own)),
+    }
+}
+
+/// A container failed, or runs again after it ended and is not ready yet, or the Pod was ready before.
+fn is_failing(pod: &ResourceSummary) -> bool {
+    pod.health == HealthStatus::Danger
+        || pod
+            .containers
+            .iter()
+            .any(|c| !c.ready && c.last_termination.is_some())
+        || active_pod(pod).is_some_and(|facts| facts.start.iter().any(went_wrong))
+}
+
+fn went_wrong(step: &StartStep) -> bool {
+    matches!(
+        step.state,
+        StartStepState::Failed | StartStepState::LostReady
+    )
+}
+
+fn is_starting(facts: &PodGpuFacts) -> bool {
+    facts.start.iter().any(|s| {
+        s.state == StartStepState::Running
+            && s.seconds
+                .is_some_and(|seconds| seconds <= LONGEST_PLAUSIBLE_LOAD_SECONDS)
+    })
+}
+
+fn pod_row(pod: &ResourceSummary, facts: &PodGpuFacts) -> GpuWorkload {
+    GpuWorkload {
+        target: pod.resource_ref.clone(),
+        health: pod.health,
+        status_label: pod.status_label.clone(),
+        server: facts.server.clone(),
+        load_failure: None,
+        pods: Some(summarize_pods(&[(pod, facts)])),
+    }
+}
+
+fn summarize_pods(pods: &[(&ResourceSummary, &PodGpuFacts)]) -> WorkloadPods {
+    let mut nodes: Vec<String> = pods
+        .iter()
+        .filter_map(|(p, _)| p.node_name.clone())
+        .collect();
+    nodes.sort();
+    nodes.dedup();
+    WorkloadPods {
+        total: pods.len(),
+        ready: pods.iter().filter(|(p, _)| is_ready(p)).count(),
+        gpus: pods.iter().map(|(_, f)| gpu_total(&f.requests)).sum(),
+        nodes,
+        runtime_class: pods.iter().find_map(|(_, f)| f.runtime_class.clone()),
+        start: pods
+            .iter()
+            .map(|(_, f)| &f.start)
+            .max_by_key(|start| trouble(start))
+            .cloned()
+            .unwrap_or_default(),
+    }
+}
+
+/// How far a start is from done. A step that went wrong matters most.
+fn trouble(start: &[StartStep]) -> (bool, usize) {
+    let open = start.iter().filter(|s| s.state != StartStepState::Done);
+    (start.iter().any(went_wrong), open.count())
+}
