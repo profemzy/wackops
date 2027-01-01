@@ -289,12 +289,100 @@ fn infer_plural_for_kind(kind: &str) -> String {
     }
 }
 
+/// Controllers wait up to 1000 seconds between two tries, and report a Warning event for each one.
+const QUIET_MINUTES: i64 = 20;
+const QUIET_MINUTES_FOR_SERIES: i64 = 35;
+/// A readiness check that fails now and then does so within this time.
+const STEADY_MINUTES: i64 = 5;
+
+fn api_group(api_version: &str) -> &str {
+    api_version.split_once('/').map_or("", |(group, _)| group)
+}
+
+fn minutes_since(time: &str) -> Option<i64> {
+    let time = chrono::DateTime::parse_from_rfc3339(time).ok()?;
+    Some((chrono::Utc::now() - time.to_utc()).num_minutes())
+}
+
+/// Why the problem behind a Warning event is over, or `None` if it may still last.
+/// `is_gone` tells that a current list of such objects does not have this one.
+fn why_over(
+    event: &EventSummary,
+    involved: Option<&ResourceSummary>,
+    is_gone: bool,
+) -> Option<String> {
+    let kind = &event.involved_kind;
+    let quiet = event.last_seen.as_deref().and_then(minutes_since);
+    // Objects and events are read at the same time, so a new object can be missing at first
+    let settled = quiet.is_none_or(|minutes| minutes >= 1);
+    if is_gone && settled {
+        return Some(format!("The {kind} no longer exists."));
+    }
+    if let Some(r) = involved {
+        // The kubelet reports Nodes, and the static Pods that they own, with a uid of its own
+        let has_own_uid = kind != "Node" && r.owner_refs.iter().all(|o| o.kind != "Node");
+        let other_uid = |uid: &String| *uid != r.resource_ref.uid;
+        if has_own_uid && settled && event.involved_uid.as_ref().is_some_and(other_uid) {
+            return Some(format!("A new {kind} with this name has replaced it."));
+        }
+        if kind == "Pod" {
+            if r.status_label == "Succeeded" {
+                return Some("The Pod has completed.".to_string());
+            }
+            if event.reason == "FailedScheduling" && r.node_name.is_some() {
+                return Some("The Pod has a node now.".to_string());
+            }
+            let ready_since = r.ready_since?;
+            let crashed_lately = r
+                .containers
+                .iter()
+                .filter_map(|c| c.last_termination.as_ref()?.finished_at.as_deref())
+                .filter_map(minutes_since)
+                .any(|minutes| minutes < QUIET_MINUTES);
+            if r.health != HealthStatus::Healthy || crashed_lately {
+                return None;
+            }
+            let start_check = event.reason == "Unhealthy"
+                && ["Readiness probe", "Startup probe"]
+                    .iter()
+                    .any(|probe| event.message.starts_with(probe));
+            let ready_minutes = (chrono::Utc::now() - ready_since).num_minutes();
+            if start_check
+                && ready_minutes >= STEADY_MINUTES
+                && quiet.is_some_and(|minutes| minutes >= ready_minutes)
+            {
+                return Some("The Pod has been ready since then.".to_string());
+            }
+        } else if r.health == HealthStatus::Danger
+            || (r.health == HealthStatus::Warning && r.status_label != "Ready,SchedulingDisabled")
+        {
+            return None;
+        }
+    }
+    let needed = if event.is_series {
+        QUIET_MINUTES_FOR_SERIES
+    } else {
+        QUIET_MINUTES
+    };
+    (quiet? >= needed).then(|| "Not repeated since then.".to_string())
+}
+
+fn event_api_version(event: &EventSummary) -> &str {
+    event
+        .involved_api_version
+        .as_deref()
+        .unwrap_or_else(|| infer_api_version_for_kind(&event.involved_kind))
+}
+
 /// Analyze real runtime incidents separately from hygiene advice.
 /// Deduplicates by (resource UID, reason key), suppresses superseded failed CronJob pods
 /// when a newer Job from the same CronJob has already succeeded, and cites exact evidence.
+/// `complete_kinds` are the API groups and kinds of which `resources` has every current object in
+/// scope.
 pub fn analyze_incidents(
     resources: &[ResourceSummary],
     events: &[EventSummary],
+    complete_kinds: &[(&str, &str)],
 ) -> Vec<IncidentFinding> {
     let mut findings: Vec<IncidentFinding> = Vec::new();
     let mut dedup: HashSet<String> = HashSet::new();
@@ -616,10 +704,12 @@ pub fn analyze_incidents(
     }
 
     // Correlate Warning Kubernetes Events
-    let mut resource_by_key: HashMap<(&str, Option<&str>, &str), &ResourceSummary> = HashMap::new();
+    type ObjectKey<'a> = (&'a str, &'a str, Option<&'a str>, &'a str);
+    let mut resource_by_key: HashMap<ObjectKey<'_>, &ResourceSummary> = HashMap::new();
     for r in resources {
         resource_by_key.insert(
             (
+                api_group(&r.resource_ref.api_version),
                 r.resource_ref.kind.as_str(),
                 r.resource_ref.namespace.as_deref(),
                 r.resource_ref.name.as_str(),
@@ -628,6 +718,9 @@ pub fn analyze_incidents(
         );
     }
 
+    // The newest event comes first. One problem that lasts outweighs others that are over.
+    let mut warnings: Vec<(String, &EventSummary, Option<String>)> = Vec::new();
+    let mut position: HashMap<String, usize> = HashMap::new();
     for ev in events.iter().filter(|e| e.event_type == "Warning") {
         let ev_ns = ev.involved_namespace.as_deref().unwrap_or("");
         if (ev.involved_kind == "Pod"
@@ -637,6 +730,20 @@ pub fn analyze_incidents(
         {
             continue;
         }
+        let api_version = event_api_version(ev);
+        let group = api_group(api_version);
+        let involved = resource_by_key
+            .get(&(
+                group,
+                ev.involved_kind.as_str(),
+                ev.involved_namespace.as_deref(),
+                ev.involved_name.as_str(),
+            ))
+            .copied();
+        let is_gone = involved.is_none()
+            && ev.involved_api_version.is_some()
+            && complete_kinds.contains(&(group, ev.involved_kind.as_str()));
+        let over = why_over(ev, involved, is_gone);
         let key = format!(
             "event:{}:{}:{}:{}",
             ev.involved_kind,
@@ -644,57 +751,75 @@ pub fn analyze_incidents(
             ev.involved_name,
             ev.reason
         );
-        if dedup.insert(key.clone()) {
-            let target = resource_by_key
-                .get(&(
-                    ev.involved_kind.as_str(),
-                    ev.involved_namespace.as_deref(),
-                    ev.involved_name.as_str(),
-                ))
-                .map(|r| r.resource_ref.clone())
-                .unwrap_or_else(|| wackops_domain::ResourceRef {
-                    context_id: resources
-                        .first()
-                        .map(|r| r.resource_ref.context_id.clone())
-                        .unwrap_or_else(|| ContextId::new("unknown")),
-                    api_version: infer_api_version_for_kind(&ev.involved_kind).to_string(),
-                    kind: ev.involved_kind.clone(),
-                    plural: infer_plural_for_kind(&ev.involved_kind),
-                    namespace: ev.involved_namespace.clone(),
-                    name: ev.involved_name.clone(),
-                    uid: ev.uid.clone(),
-                    resource_version: None,
-                });
-            findings.push(IncidentFinding {
-                id: key,
-                category: FindingCategory::Incident,
-                severity: if ev.reason == "FailedScheduling" || ev.reason == "OOMKilling" {
-                    FindingSeverity::Critical
-                } else {
-                    FindingSeverity::Warning
-                },
-                title: format!("{}: {} {}", ev.reason, ev.involved_kind, ev.involved_name),
-                summary: ev.message.clone(),
-                target,
-                evidence: vec![FindingEvidence {
-                    source: "Kubernetes Event".to_string(),
-                    field: format!("Warning/{}", ev.reason),
-                    message: ev.message.clone(),
-                    observed_at: ev.last_seen.clone().or_else(|| ev.first_seen.clone()),
-                }],
-                guidance: "Review the involved object conditions, YAML spec, and container logs for the root cause.".to_string(),
-                is_heuristic_advice: false,
-                first_seen: ev.first_seen.clone(),
-                last_seen: ev.last_seen.clone(),
-                occurrence_count: ev.count.max(1) as u32,
-            });
+        match position.get(&key) {
+            None => {
+                position.insert(key.clone(), warnings.len());
+                warnings.push((key, ev, over));
+            }
+            Some(&at) if over.is_none() && warnings[at].2.is_some() => {
+                warnings[at] = (key, ev, None);
+            }
+            Some(_) => {}
         }
+    }
+
+    for (key, ev, over) in warnings {
+        let api_version = event_api_version(ev);
+        let target = resource_by_key
+            .get(&(
+                api_group(api_version),
+                ev.involved_kind.as_str(),
+                ev.involved_namespace.as_deref(),
+                ev.involved_name.as_str(),
+            ))
+            .map(|r| r.resource_ref.clone())
+            .unwrap_or_else(|| wackops_domain::ResourceRef {
+                context_id: resources
+                    .first()
+                    .map(|r| r.resource_ref.context_id.clone())
+                    .unwrap_or_else(|| ContextId::new("unknown")),
+                api_version: api_version.to_string(),
+                kind: ev.involved_kind.clone(),
+                plural: infer_plural_for_kind(&ev.involved_kind),
+                namespace: ev.involved_namespace.clone(),
+                name: ev.involved_name.clone(),
+                uid: ev.uid.clone(),
+                resource_version: None,
+            });
+        findings.push(IncidentFinding {
+            id: key,
+            category: if over.is_some() {
+                FindingCategory::Past
+            } else {
+                FindingCategory::Incident
+            },
+            severity: if ev.reason == "FailedScheduling" || ev.reason == "OOMKilling" {
+                FindingSeverity::Critical
+            } else {
+                FindingSeverity::Warning
+            },
+            title: format!("{}: {} {}", ev.reason, ev.involved_kind, ev.involved_name),
+            summary: ev.message.clone(),
+            target,
+            evidence: vec![FindingEvidence {
+                source: "Kubernetes Event".to_string(),
+                field: format!("Warning/{}", ev.reason),
+                message: ev.message.clone(),
+                observed_at: ev.last_seen.clone().or_else(|| ev.first_seen.clone()),
+            }],
+            guidance: over.unwrap_or_else(|| "Review the involved object conditions, YAML spec, and container logs for the root cause.".to_string()),
+            is_heuristic_advice: false,
+            first_seen: ev.first_seen.clone(),
+            last_seen: ev.last_seen.clone(),
+            occurrence_count: ev.count.max(1) as u32,
+        });
     }
 
     findings.sort_by(|a, b| {
         let cat_ord = |c: FindingCategory| match c {
             FindingCategory::Incident => 0,
-            FindingCategory::Hygiene => 1,
+            FindingCategory::Past => 1,
+            FindingCategory::Hygiene => 2,
         };
         cat_ord(a.category)
             .cmp(&cat_ord(b.category))
@@ -724,6 +849,7 @@ mod tests {
             status_label: "Running".into(),
             health: HealthStatus::Healthy,
             created_at: None,
+            ready_since: None,
             age_seconds: Some(120),
             labels: BTreeMap::new(),
             annotations: BTreeMap::new(),
@@ -796,7 +922,7 @@ mod tests {
             memory_request: Some("128Mi".into()),
             memory_limit: None,
         });
-        let findings = analyze_incidents(&[pod], &[]);
+        let findings = analyze_incidents(&[pod], &[], &[]);
         let incidents: Vec<_> = findings
             .iter()
             .filter(|f| f.category == FindingCategory::Incident)
@@ -868,7 +994,7 @@ mod tests {
             memory_limit: Some("128Mi".into()),
         });
 
-        let findings = analyze_incidents(&[old_job, new_job, old_pod], &[]);
+        let findings = analyze_incidents(&[old_job, new_job, old_pod], &[], &[]);
         let active: Vec<_> = findings
             .iter()
             .filter(|f| f.category == FindingCategory::Incident)
@@ -931,7 +1057,7 @@ mod tests {
             memory_limit: Some("128Mi".into()),
         });
 
-        let findings = analyze_incidents(&[prev_job, latest_job, latest_pod], &[]);
+        let findings = analyze_incidents(&[prev_job, latest_job, latest_pod], &[], &[]);
         let active: Vec<_> = findings
             .iter()
             .filter(|f| f.category == FindingCategory::Incident)
@@ -996,9 +1122,12 @@ mod tests {
             involved_name: "gitops-300-try1".into(),
             involved_namespace: Some("monitoring".into()),
             source_component: Some("kubelet".into()),
+            involved_api_version: None,
+            involved_uid: None,
+            is_series: false,
         };
 
-        let findings = analyze_incidents(&[retried_job, failed_attempt], &[warn_ev]);
+        let findings = analyze_incidents(&[retried_job, failed_attempt], &[warn_ev], &[]);
         let active: Vec<_> = findings
             .iter()
             .filter(|f| f.category == FindingCategory::Incident)
@@ -1007,6 +1136,238 @@ mod tests {
             active.is_empty(),
             "Completed CronJob retry pod and its Warning event must be suppressed, got: {active:?}"
         );
+    }
+
+    fn warning(name: &str, reason: &str, minutes_ago: i64) -> EventSummary {
+        let seen = chrono::Utc::now() - chrono::Duration::minutes(minutes_ago);
+        EventSummary {
+            uid: format!("ev-{name}-{reason}"),
+            event_type: "Warning".into(),
+            reason: reason.into(),
+            message: "Readiness probe failed: connection refused".into(),
+            count: 2,
+            first_seen: Some(seen.to_rfc3339()),
+            last_seen: Some(seen.to_rfc3339()),
+            involved_kind: "Pod".into(),
+            involved_name: name.into(),
+            involved_namespace: Some("apps".into()),
+            source_component: None,
+            involved_api_version: Some("v1".into()),
+            involved_uid: Some(name.into()),
+            is_series: false,
+        }
+    }
+
+    fn about(kind: &str, api_version: &str, event: EventSummary) -> EventSummary {
+        EventSummary {
+            involved_kind: kind.into(),
+            involved_api_version: Some(api_version.into()),
+            ..event
+        }
+    }
+
+    /// A Pod that has been ready for so many minutes.
+    fn ready_pod(name: &str, minutes: i64) -> ResourceSummary {
+        let mut pod = make_resource("Pod", Some("apps"), name, name);
+        pod.ready_since = Some(chrono::Utc::now() - chrono::Duration::minutes(minutes));
+        pod
+    }
+
+    /// Names of the active findings, and names and reasons of the past ones.
+    fn judge(
+        resources: &[ResourceSummary],
+        events: &[EventSummary],
+        complete_kinds: &[(&str, &str)],
+    ) -> (Vec<String>, Vec<(String, String)>) {
+        let (mut active, mut past) = (Vec::new(), Vec::new());
+        for f in analyze_incidents(resources, events, complete_kinds) {
+            match f.category {
+                FindingCategory::Incident => active.push(f.target.name),
+                FindingCategory::Past => past.push((f.target.name, f.guidance)),
+                FindingCategory::Hygiene => {}
+            }
+        }
+        active.sort();
+        past.sort();
+        (active, past)
+    }
+
+    fn past(found: &[(String, String)]) -> Vec<(&str, &str)> {
+        found.iter().map(|(n, why)| (&**n, &**why)).collect()
+    }
+
+    const PODS: [(&str, &str); 1] = [("", "Pod")];
+
+    #[test]
+    fn warnings_are_past_once_the_objects_prove_it() {
+        let mut finished = make_resource("Pod", Some("apps"), "finished", "finished");
+        finished.status_label = "Succeeded".into();
+        finished.health = HealthStatus::Info;
+        let mut placed = make_resource("Pod", Some("apps"), "placed", "placed");
+        placed.health = HealthStatus::Warning;
+        placed.node_name = Some("node-1".into());
+        let resources = [
+            ready_pod("recovered", 17),
+            ready_pod("replaced", 2),
+            finished,
+            placed,
+        ];
+        let mut replaced = warning("replaced", "BackOff", 3);
+        replaced.involved_uid = Some("uid-before".into());
+        let events = [
+            warning("recovered", "Unhealthy", 18),
+            replaced,
+            warning("finished", "BackOff", 1),
+            warning("placed", "FailedScheduling", 2),
+            warning("deleted", "Unhealthy", 1),
+        ];
+        let (active, found) = judge(&resources, &events, &PODS);
+        assert!(active.is_empty(), "{active:?}");
+        assert_eq!(
+            past(&found),
+            [
+                ("deleted", "The Pod no longer exists."),
+                ("finished", "The Pod has completed."),
+                ("placed", "The Pod has a node now."),
+                ("recovered", "The Pod has been ready since then."),
+                ("replaced", "A new Pod with this name has replaced it."),
+            ]
+        );
+
+        // Without the current list of Pods, a missing one proves nothing
+        let (active, _) = judge(&resources, &events, &[]);
+        assert_eq!(active, ["deleted"]);
+    }
+
+    #[test]
+    fn warnings_stay_active_while_the_problem_may_last() {
+        let mut stuck = make_resource("Pod", Some("apps"), "stuck", "stuck");
+        stuck.status_label = "Pending".into();
+        stuck.health = HealthStatus::Warning;
+        // The containers still look fine, but the node no longer reports
+        let on_dead_node = make_resource("Pod", Some("apps"), "on-dead-node", "on-dead-node");
+        let mut slow_crash_loop = ready_pod("slow-crash-loop", 9);
+        slow_crash_loop.containers.push(ContainerSummary {
+            name: "main".into(),
+            image: "example/app:1".into(),
+            ready: true,
+            state: "Running".into(),
+            reason: None,
+            last_termination: Some(wackops_domain::ContainerTermination {
+                reason: Some("Error".into()),
+                exit_code: Some(1),
+                finished_at: Some(
+                    (chrono::Utc::now() - chrono::Duration::minutes(15)).to_rfc3339(),
+                ),
+            }),
+            restarts: 8,
+            is_init: false,
+            has_memory_limit: true,
+            has_cpu_request: true,
+            cpu_request: None,
+            cpu_limit: None,
+            memory_request: None,
+            memory_limit: None,
+        });
+        let mut static_pod = ready_pod("static", 300);
+        static_pod.owner_refs.push(OwnerRefSummary {
+            api_version: "v1".into(),
+            kind: "Node".into(),
+            name: "node-1".into(),
+            uid: "node-1".into(),
+        });
+        let mut pressed = make_resource("Node", None, "pressed", "pressed");
+        pressed.status_label = "Ready,DiskPressure".into();
+        pressed.health = HealthStatus::Warning;
+        let resources = [
+            stuck,
+            on_dead_node,
+            slow_crash_loop,
+            static_pod,
+            pressed,
+            ready_pod("flapping", 1),
+            ready_pod("partly-failing", 300),
+        ];
+
+        let mut config_uid = warning("static", "Unhealthy", 2);
+        config_uid.involved_uid = Some("hash-of-the-file".into());
+        let mut node_event = about("Node", "v1", warning("pressed", "EvictionThresholdMet", 50));
+        node_event.involved_namespace = None;
+        let mut no_time = about("Widget", "example.com/v1", warning("no-time", "Failed", 0));
+        no_time.last_seen = None;
+        let mut series = about("Widget", "example.com/v1", warning("series", "Failed", 30));
+        series.is_series = true;
+        let events = [
+            warning("stuck", "FailedScheduling", 50),
+            warning("on-dead-node", "Unhealthy", 50),
+            warning("slow-crash-loop", "BackOff", 15),
+            config_uid,
+            node_event,
+            warning("flapping", "Unhealthy", 2),
+            warning("partly-failing", "Unhealthy", 0),
+            about(
+                "StatefulSet",
+                "apps/v1",
+                warning("blocked", "FailedCreate", 16),
+            ),
+            no_time,
+            series,
+            // Another API group has its own Nodes, which were not read
+            about(
+                "Node",
+                "longhorn.io/v1beta2",
+                warning("storage", "Schedulable", 2),
+            ),
+            warning("just-created", "FailedMount", 0),
+        ];
+        let complete = [("", "Pod"), ("", "Node")];
+        let (active, found) = judge(&resources, &events, &complete);
+        assert_eq!(past(&found), []);
+        assert_eq!(
+            active,
+            [
+                "blocked",
+                "flapping",
+                "just-created",
+                "no-time",
+                "on-dead-node",
+                "partly-failing",
+                "pressed",
+                "series",
+                "slow-crash-loop",
+                "static",
+                "storage",
+                "stuck",
+            ]
+        );
+    }
+
+    #[test]
+    fn warnings_about_objects_that_are_not_read_are_past_after_a_quiet_time() {
+        let scaler = |event| about("HorizontalPodAutoscaler", "autoscaling/v2", event);
+        let mut series = scaler(warning("series", "FailedGetExternalMetric", 36));
+        series.is_series = true;
+        let events = [
+            scaler(warning("scaler", "FailedGetExternalMetric", 21)),
+            series,
+        ];
+        let (active, found) = judge(&[], &events, &PODS);
+        assert!(active.is_empty(), "{active:?}");
+        let reason = "Not repeated since then.";
+        assert_eq!(past(&found), [("scaler", reason), ("series", reason)]);
+    }
+
+    #[test]
+    fn a_lasting_warning_is_not_hidden_by_one_that_is_over() {
+        let mut liveness = warning("web", "Unhealthy", 12);
+        liveness.message = "Liveness probe failed: timeout".into();
+        let events = [warning("web", "Unhealthy", 8), liveness];
+        let findings = analyze_incidents(&[ready_pod("web", 7)], &events, &PODS);
+        let [finding] = findings.as_slice() else {
+            panic!("one finding for one Pod and reason: {findings:?}")
+        };
+        assert_eq!(finding.category, FindingCategory::Incident);
+        assert!(finding.summary.starts_with("Liveness"));
     }
 
     #[test]

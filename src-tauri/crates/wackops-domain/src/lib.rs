@@ -313,6 +313,9 @@ pub struct ResourceSummary {
     pub status_label: String,
     pub health: HealthStatus,
     pub created_at: Option<DateTime<Utc>>,
+    /// Since when a Pod is ready. `None` while it is not, and for other kinds.
+    #[serde(skip)]
+    pub ready_since: Option<DateTime<Utc>>,
     pub age_seconds: Option<i64>,
     pub labels: BTreeMap<String, String>,
     pub annotations: BTreeMap<String, String>,
@@ -427,6 +430,13 @@ pub struct EventSummary {
     pub involved_name: String,
     pub involved_namespace: Option<String>,
     pub source_component: Option<String>,
+    #[serde(skip)]
+    pub involved_api_version: Option<String>,
+    #[serde(skip)]
+    pub involved_uid: Option<String>,
+    /// The source counts repeats in a series, and can take 30 minutes to report them.
+    #[serde(skip)]
+    pub is_series: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -721,6 +731,8 @@ pub struct DependencyGraph {
 #[serde(rename_all = "camelCase")]
 pub enum FindingCategory {
     Incident,
+    /// A Warning event about a problem that is over. Kubernetes keeps events for about an hour.
+    Past,
     Hygiene,
 }
 

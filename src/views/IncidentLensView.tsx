@@ -19,7 +19,7 @@ import type {
   RequestState,
   ResourceRef,
 } from '@/types/ipc';
-import { allowsNumericCount, incidentGapNote, scopeLabel } from '@/types/ipc';
+import { allowsNumericCount, formatRelativeTime, incidentGapNote, scopeLabel } from '@/types/ipc';
 
 interface IncidentLensViewProps {
   context: ContextInfo | null;
@@ -86,7 +86,9 @@ export function IncidentLensView({
   const [error, setError] = useState<ErrorDetail | null>(null);
   const [search, setSearch] = useState('');
   const [nsFilter, setNsFilter] = useState('all');
-  const [categoryFilter, setCategoryFilter] = useState<'all' | 'incident' | 'hygiene'>('all');
+  const [categoryFilter, setCategoryFilter] = useState<'all' | 'incident' | 'past' | 'hygiene'>('all');
+  /** `null` until the user opens or closes the earlier warnings. */
+  const [pastShown, setPastShown] = useState<boolean | null>(null);
   const [collapsedRules, setCollapsedRules] = useState<Record<string, boolean>>({});
   const searchInputRef = useRef<HTMLInputElement>(null);
 
@@ -179,6 +181,7 @@ export function IncidentLensView({
     () => filteredFindings.filter((f) => f.category === 'incident'),
     [filteredFindings],
   );
+  const past = useMemo(() => filteredFindings.filter((f) => f.category === 'past'), [filteredFindings]);
   const hygiene = useMemo(
     () => filteredFindings.filter((f) => f.category === 'hygiene'),
     [filteredFindings],
@@ -196,6 +199,8 @@ export function IncidentLensView({
   }, [hygiene]);
 
   const totalIncidents = findings.filter((f) => f.category === 'incident').length;
+  const totalPast = findings.filter((f) => f.category === 'past').length;
+  const pastOpen = pastShown ?? (categoryFilter === 'past' || search.trim() !== '');
   const totalHygiene = findings.filter((f) => f.category === 'hygiene').length;
 
   const gapNote = unread.length > 0 ? incidentGapNote(unread.map((u) => u.resource)) : null;
@@ -275,8 +280,9 @@ export function IncidentLensView({
         <div className="segmented-group" role="group" aria-label="Finding category filter">
           {(
             [
-              ['all', 'All', incidents.length + hygiene.length],
+              ['all', 'All', filteredFindings.length],
               ['incident', 'Active Incidents', incidents.length],
+              ['past', 'Earlier', past.length],
               ['hygiene', 'Hygiene', hygiene.length],
             ] as const
           ).map(([key, label, count]) => (
@@ -408,7 +414,7 @@ export function IncidentLensView({
                   </h3>
                   {totalIncidents === 0 && unread.length === 0 && (
                     <p>
-                      Zero CrashLoopBackOff, OOMKilled, NotReady nodes, degraded replicas, or Warning events
+                      Zero CrashLoopBackOff, OOMKilled, NotReady nodes, degraded replicas, or lasting Warning events
                       match this scope.
                     </p>
                   )}
@@ -480,6 +486,75 @@ export function IncidentLensView({
                   );
                 })
               )}
+            </section>
+          )}
+
+          {categoryFilter === 'past' && past.length === 0 && (
+            <div className="empty-state" style={{ padding: 18 }}>
+              <h3>{totalPast > 0 ? 'No earlier warnings match the filter' : 'No earlier warnings'}</h3>
+            </div>
+          )}
+
+          {(categoryFilter === 'all' || categoryFilter === 'past') && past.length > 0 && (
+            <section className="hygiene-group" style={{ flexShrink: 0 }} aria-label="Earlier warnings">
+              <button
+                type="button"
+                className="hygiene-group-header"
+                aria-expanded={pastOpen}
+                onClick={() => setPastShown(!pastOpen)}
+              >
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    {pastOpen ? (
+                      <ChevronDown size={15} aria-hidden="true" />
+                    ) : (
+                      <ChevronRight size={15} aria-hidden="true" />
+                    )}
+                    <strong style={{ fontSize: '0.9rem' }}>Earlier warnings</strong>
+                    <span className="status-pill stale tabular">{past.length}</span>
+                  </div>
+                  <span style={{ fontSize: '0.79rem', color: 'var(--wackops-ink-muted)', paddingLeft: 23 }}>
+                    Nothing shows that these problems still last, so they do not count as incidents. Kubernetes keeps
+                    events for about an hour.
+                  </span>
+                </div>
+              </button>
+              {pastOpen &&
+                past.map((f) => (
+                  <div key={f.id} className="hygiene-item-row">
+                    <div style={{ minWidth: 0, flex: 1, overflowWrap: 'anywhere' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                        <strong>{f.title}</strong>
+                        {f.severity === 'critical' && <span className="status-pill stale">Was critical</span>}
+                        {f.target.namespace && (
+                          <span className="status-pill stale mono" style={{ fontSize: '0.71rem' }}>
+                            {f.target.namespace}
+                          </span>
+                        )}
+                        {f.lastSeen && (
+                          <span className="tabular" style={{ color: 'var(--wackops-ink-muted)' }}>
+                            {formatRelativeTime(f.lastSeen)} ago
+                          </span>
+                        )}
+                      </div>
+                      <div style={{ marginTop: 3, color: 'var(--wackops-ink-muted)' }}>{f.summary}</div>
+                      <div style={{ marginTop: 3 }}>{f.guidance}</div>
+                    </div>
+                    {/* Without a version, the object was not found or not read */}
+                    {f.target.resourceVersion && (
+                      <button
+                        type="button"
+                        className="btn btn-quiet"
+                        style={{ flexShrink: 0, padding: '3px 9px' }}
+                        aria-label={`Inspect ${f.target.kind} ${f.target.name}`}
+                        onClick={() => onSelectResource(f.target)}
+                      >
+                        <Eye size={13} aria-hidden="true" />
+                        Inspect
+                      </button>
+                    )}
+                  </div>
+                ))}
             </section>
           )}
 

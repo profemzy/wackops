@@ -554,6 +554,9 @@ impl DemoCluster {
                 involved_name: "ledger-worker-7c4d9-x9q2".into(),
                 involved_namespace: Some("payments".into()),
                 source_component: Some("kubelet".into()),
+                involved_api_version: None,
+                involved_uid: None,
+                is_series: false,
             },
             EventSummary {
                 uid: "demo-ev-2".into(),
@@ -567,6 +570,9 @@ impl DemoCluster {
                 involved_name: "checkout-api".into(),
                 involved_namespace: Some("payments".into()),
                 source_component: Some("deployment-controller".into()),
+                involved_api_version: None,
+                involved_uid: None,
+                is_series: false,
             },
         ];
 
@@ -870,6 +876,7 @@ fn base_resource(
         status_label: status.into(),
         health,
         created_at: Some(created),
+        ready_since: None,
         age_seconds: Some((Utc::now() - created).num_seconds().max(0)),
         labels: BTreeMap::new(),
         annotations: BTreeMap::new(),

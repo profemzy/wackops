@@ -1332,6 +1332,59 @@ describe('WackOps UI truthfulness and safety invariants', () => {
     expect(screen.queryByText(/No active runtime incidents/i)).not.toBeInTheDocument();
   });
 
+  it('lists warnings that are over apart from active incidents', async () => {
+    const base = buildMockApi({ offline: false });
+    const { getIncidents } = base;
+    base.getIncidents = async (...args) => ({
+      ...(await getIncidents(...args)),
+      data: {
+        findings: [
+          {
+            id: 'event:Pod:shop:web-0:Unhealthy',
+            category: 'past',
+            severity: 'critical',
+            title: 'Unhealthy: Pod web-0',
+            summary: 'Readiness probe failed',
+            target: {
+              contextId: 'test-ctx-a',
+              apiVersion: 'v1',
+              kind: 'Pod',
+              plural: 'pods',
+              namespace: 'shop',
+              name: 'web-0',
+              uid: 'uid-web-0',
+              resourceVersion: null,
+            },
+            evidence: [],
+            guidance: 'The Pod no longer exists.',
+            isHeuristicAdvice: false,
+            firstSeen: null,
+            lastSeen: new Date(Date.now() - 32 * 60_000).toISOString(),
+            occurrenceCount: 2,
+          },
+        ],
+        unread: [],
+      },
+    });
+    setApiClientForTesting(base);
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: /^Incident Lens/i }));
+    expect(await screen.findByText('No active runtime incidents detected')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Active Incidents, 0' })).toBeInTheDocument();
+    expect(screen.queryByText('The Pod no longer exists.')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Earlier warnings/ }));
+    expect(screen.getByText('The Pod no longer exists.')).toBeInTheDocument();
+    expect(screen.getByText('32m ago')).toBeInTheDocument();
+    expect(screen.getByText('Was critical')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Inspect Pod web-0' })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Active Incidents, 0' }));
+    expect(screen.queryByRole('button', { name: /Earlier warnings/ })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Earlier, 1' }));
+    expect(screen.getByText('The Pod no longer exists.')).toBeInTheDocument();
+  });
+
   it('dismisses Keyboard shortcuts dialog on Escape, keeps Projects empty by default, and groups Incident Lens hygiene rules', async () => {
     const base = buildMockApi({ offline: false });
     base.getIncidents = async (id, g, scope) => ({

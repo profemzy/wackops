@@ -1067,6 +1067,19 @@ pub fn project_dynamic_object(
         }
     }
 
+    let ready_since = data
+        .pointer("/status/conditions")
+        .and_then(Value::as_array)
+        .filter(|_| kind == "Pod")
+        .and_then(|conditions| {
+            conditions.iter().find(|c| {
+                c.get("type").and_then(Value::as_str) == Some("Ready")
+                    && c.get("status").and_then(Value::as_str) == Some("True")
+            })
+        })
+        .and_then(|c| DateTime::parse_from_rfc3339(c.get("lastTransitionTime")?.as_str()?).ok())
+        .map(|t| t.to_utc());
+
     ResourceSummary {
         resource_ref: ResourceRef {
             context_id: context_id.clone(),
@@ -1081,6 +1094,7 @@ pub fn project_dynamic_object(
         status_label,
         health,
         created_at,
+        ready_since,
         age_seconds,
         labels,
         annotations,

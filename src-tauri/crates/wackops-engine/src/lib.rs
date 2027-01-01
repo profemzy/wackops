@@ -3586,11 +3586,25 @@ fn find_incidents(
         error: error.clone().unwrap_or_else(unreadable_error),
     })
     .collect();
+    let complete_kinds: Vec<(&str, &str)> = [
+        (("", "Pod"), pods.state),
+        (("", "Node"), nodes.state),
+        (("apps", "Deployment"), deployments.state),
+        (("batch", "Job"), jobs.state),
+    ]
+    .into_iter()
+    .filter(|(_, state)| is_current(*state))
+    .map(|(kind, _)| kind)
+    .collect();
     let findings = pods.data.take().map(|mut all| {
         for other in [nodes, deployments, jobs] {
             all.extend(other.data.unwrap_or_default());
         }
-        analyze_incidents(&all, events.data.as_deref().unwrap_or_default())
+        analyze_incidents(
+            &all,
+            events.data.as_deref().unwrap_or_default(),
+            &complete_kinds,
+        )
     });
     (findings, unread)
 }
@@ -4791,6 +4805,16 @@ mod tests {
                         "apiVersion": "v1", "kind": "PodList", "metadata": {}, "items": [pod]
                     });
                     ("200 OK", pods)
+                } else if resource.ends_with("/events") {
+                    let events = serde_json::json!({
+                        "apiVersion": "v1", "kind": "EventList", "metadata": {}, "items": [{
+                            "metadata": {}, "type": "Warning", "reason": "BackOff",
+                            "message": "Back-off restarting failed container",
+                            "lastTimestamp": (Utc::now() - chrono::Duration::minutes(2)).to_rfc3339(),
+                            "involvedObject": { "apiVersion": "v1", "kind": "Pod", "namespace": "default", "name": "deleted-0" }
+                        }]
+                    });
+                    ("200 OK", events)
                 } else {
                     let empty = serde_json::json!({
                         "apiVersion": "v1", "kind": "List", "metadata": {}, "items": []
@@ -4895,7 +4919,16 @@ mod tests {
         assert_eq!(home.incidents_unread, ["Nodes", "Jobs"]);
 
         let (lens, home) = analyze(&[]).await;
-        assert!(lens.data.unwrap().unread.is_empty());
+        let report = lens.data.unwrap();
+        assert!(report.unread.is_empty());
+        let past: Vec<&str> = report
+            .findings
+            .iter()
+            .filter(|f| f.category == FindingCategory::Past)
+            .map(|f| f.target.name.as_str())
+            .collect();
+        assert_eq!(past, ["deleted-0"]);
+        assert_eq!(home.incident_count, Some(1));
         assert!(home.incidents_unread.is_empty());
 
         let (_, home) = analyze(&["/nodes", "/deployments"]).await;
@@ -4943,7 +4976,8 @@ mod tests {
         assert_eq!(report.unread[0].resource, "Pods");
         let home = engine.build_home_overview(&ctx, generation, &scope).await;
         assert_eq!(home.connection_state, RequestState::Stale);
-        assert_eq!(home.incident_count, Some(1));
+        // The warning about a deleted Pod counts again, because its absence is no longer certain
+        assert_eq!(home.incident_count, Some(2));
         assert_eq!(home.incidents_unread, ["Pods", "Jobs"]);
     }
 
