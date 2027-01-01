@@ -326,7 +326,15 @@ function buildMockApi(options?: { offline?: boolean }): WackOpsApi {
       generation: g,
       scope,
       state: 'live',
-      data: { totals: null, nodes: [], waiting: [], workloads: [], unread: [] },
+      data: {
+        totals: null,
+        nodes: [],
+        waiting: [],
+        workloads: [],
+        podsComplete: true,
+        servicesComplete: true,
+        unread: [],
+      },
       lastSuccessAt: null,
       error: null,
       durationMs: 2,
@@ -1588,7 +1596,7 @@ describe('WackOps UI truthfulness and safety invariants', () => {
     const { getHomeOverview } = api;
     api.getHomeOverview = async (...args) => ({
       ...(await getHomeOverview(...args)),
-      gpus: { allocatable: 4, requested: 3, largestFree: 1 },
+      gpus: { allocatable: 4, requested: 3, largestFree: 1, freeShares: 0 },
     });
     setApiClientForTesting(api);
     render(<App />);

@@ -18,6 +18,8 @@ fn is_gpu_resource(name: &str) -> bool {
             | "intel.com/gpu"
             | "intel.com/xe"
     ) || name.starts_with("nvidia.com/mig-")
+        // AMD can name partitions after their compute and memory mode, such as cpx_nps4
+        || (name.starts_with("amd.com/") && name.contains("_nps"))
 }
 
 fn gpu_counts(resources: Option<&Value>) -> GpuCounts {
@@ -45,9 +47,7 @@ pub fn node_facts(data: &Value) -> GpuFacts {
 pub fn pod_facts(data: &Value) -> GpuFacts {
     let text = |pointer| data.pointer(pointer).and_then(Value::as_str);
     let scheduled = condition(data, "PodScheduled");
-    let server = containers(data, "containers")
-        .iter()
-        .find_map(|c| ai_server(c.get("image")?.as_str()?));
+    let server = containers(data, "containers").iter().find_map(server_of);
     GpuFacts::Pod(PodGpuFacts {
         requests: pod_requests(data),
         finished: matches!(text("/status/phase"), Some("Succeeded" | "Failed")),
@@ -96,22 +96,26 @@ fn containers<'a>(data: &'a Value, field: &str) -> &'a [Value] {
         .map_or(&[], Vec::as_slice)
 }
 
+fn container_requests(container: &Value) -> GpuCounts {
+    let mut counts = gpu_counts(container.pointer("/resources/limits"));
+    counts.extend(gpu_counts(container.pointer("/resources/requests")));
+    counts
+}
+
+fn is_sidecar(init_container: &Value) -> bool {
+    init_container.get("restartPolicy").and_then(Value::as_str) == Some("Always")
+}
+
 /// Kubernetes reserves the larger of what the containers need together and what any init container
 /// needs. Init containers that keep running (sidecars) count toward both.
 fn pod_requests(data: &Value) -> GpuCounts {
-    let requests = |c: &Value| {
-        let mut counts = gpu_counts(c.pointer("/resources/limits"));
-        counts.extend(gpu_counts(c.pointer("/resources/requests")));
-        counts
-    };
     let mut running = GpuCounts::new();
     let mut peak = GpuCounts::new();
     for c in containers(data, "initContainers") {
-        let sidecar = c.get("restartPolicy").and_then(Value::as_str) == Some("Always");
-        for (name, count) in requests(c) {
+        for (name, count) in container_requests(c) {
             let before = running.entry(name.clone()).or_default();
             let needed = *before + count;
-            if sidecar {
+            if is_sidecar(c) {
                 *before = needed;
             }
             let peak = peak.entry(name).or_default();
@@ -119,7 +123,7 @@ fn pod_requests(data: &Value) -> GpuCounts {
         }
     }
     for c in containers(data, "containers") {
-        for (name, count) in requests(c) {
+        for (name, count) in container_requests(c) {
             *running.entry(name).or_default() += count;
         }
     }
@@ -129,6 +133,10 @@ fn pod_requests(data: &Value) -> GpuCounts {
     }
     peak.retain(|_, count| *count > 0);
     peak
+}
+
+fn server_of(container: &Value) -> Option<&'static str> {
+    ai_server(container.get("image")?.as_str()?)
 }
 
 fn ai_server(image: &str) -> Option<&'static str> {
@@ -153,6 +161,20 @@ fn copies_model_files(container: &str) -> bool {
         || (container.starts_with("stage-") && container.contains("artifact"))
 }
 
+/// The container that loads the model. A proxy can be listed before it.
+fn main_container(data: &Value) -> Option<&Value> {
+    let all = containers(data, "containers");
+    let named = |c: &&Value| {
+        let name = c.get("name").and_then(Value::as_str);
+        matches!(name, Some("kserve-container" | "main"))
+    };
+    all.iter()
+        .find(|c| server_of(c).is_some())
+        .or_else(|| all.iter().find(|c| !container_requests(c).is_empty()))
+        .or_else(|| all.iter().find(named))
+        .or_else(|| all.first())
+}
+
 fn start_steps(data: &Value, is_ai_server: bool) -> Vec<StartStep> {
     let status = |field: &str, name: &str| {
         data.pointer(&format!("/status/{field}"))?
@@ -164,12 +186,13 @@ fn start_steps(data: &Value, is_ai_server: bool) -> Vec<StartStep> {
 
     let mut steps: Vec<StartStep> = containers(data, "initContainers")
         .iter()
+        .filter(|c| !is_sidecar(c))
         .filter_map(name_of)
         .filter(|name| copies_model_files(name))
         .map(|name| file_step(status("initContainerStatuses", &name), name))
         .collect();
     if (is_ai_server || !steps.is_empty())
-        && let Some(name) = containers(data, "containers").first().and_then(name_of)
+        && let Some(name) = main_container(data).and_then(name_of)
     {
         let ready_at = condition(data, "Ready")
             .filter(|c| c.get("status").and_then(Value::as_str) == Some("True"))

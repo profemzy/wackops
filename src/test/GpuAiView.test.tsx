@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { resetApiClient, setApiClientForTesting, type WackOpsApi } from '@/api/client';
 import { describeStart, GpuAiView } from '@/views/GpuAiView';
 import type {
@@ -7,6 +7,7 @@ import type {
   GpuNode,
   GpuOverview,
   GpuPod,
+  GpuWorkload,
   NamespaceScope,
   RequestState,
   ResourceRef,
@@ -34,6 +35,7 @@ function gpuPod(name: string, changes: Partial<GpuPod> = {}): GpuPod {
     target: ref('Pod', name),
     service: null,
     gpus: 1,
+    requests: { 'nvidia.com/gpu': 1 },
     ready: true,
     health: 'healthy',
     statusLabel: 'Running',
@@ -47,6 +49,7 @@ function gpuNode(changes: Partial<GpuNode> = {}): GpuNode {
     target: ref('Node', 'gpu-1'),
     health: 'healthy',
     statusLabel: 'Ready',
+    acceptsPods: true,
     model: 'NVIDIA A100',
     family: 'ampere',
     memoryMib: 24564,
@@ -54,7 +57,7 @@ function gpuNode(changes: Partial<GpuNode> = {}): GpuNode {
     cudaVersion: null,
     gpuCount: 4,
     sharing: 'exclusive',
-    slots: [{ resource: 'nvidia.com/gpu', capacity: 4, allocatable: 4, requested: 2 }],
+    slots: [{ resource: 'nvidia.com/gpu', unit: 'gpu', capacity: 4, allocatable: 4, requested: 2 }],
     pods: [],
     platform: [],
     ...changes,
@@ -62,12 +65,35 @@ function gpuNode(changes: Partial<GpuNode> = {}): GpuNode {
 }
 
 const empty: GpuOverview = {
-  totals: { allocatable: 0, requested: 0, largestFree: 0 },
+  totals: { allocatable: 0, requested: 0, largestFree: 0, freeShares: 0 },
   nodes: [],
   waiting: [],
   workloads: [],
+  podsComplete: true,
+  servicesComplete: true,
   unread: [],
 };
+
+const forbidden = {
+  code: 'FORBIDDEN',
+  message: 'access is forbidden',
+  httpStatus: 403,
+  retryable: false,
+  nextStep: null,
+  correlationId: 'c',
+};
+
+function workload(name: string, changes: Partial<GpuWorkload> = {}): GpuWorkload {
+  return {
+    target: ref('InferenceService', name),
+    health: 'healthy',
+    statusLabel: 'Ready',
+    server: 'vLLM',
+    loadFailure: null,
+    pods: { total: 1, ready: 1, gpus: 1, nodes: ['gpu-1'], runtimeClass: null, start: [] },
+    ...changes,
+  };
+}
 
 function show(data: GpuOverview | null, state: RequestState = 'live') {
   setApiClientForTesting({
@@ -98,7 +124,7 @@ function show(data: GpuOverview | null, state: RequestState = 'live') {
 
 /** The card of one number at the top of the view. */
 async function card(label: string): Promise<HTMLElement> {
-  return (await screen.findByText(label)).closest<HTMLElement>('.card')!;
+  return (await screen.findByText(label, { selector: '.kpi-label span' })).closest<HTMLElement>('.card')!;
 }
 
 afterEach(resetApiClient);
@@ -107,7 +133,7 @@ describe('GPU & AI view', () => {
   it('shows who holds each GPU, what is free and which Pods waste or wait for one', async () => {
     const { onSelectResource } = show({
       ...empty,
-      totals: { allocatable: 4, requested: 2, largestFree: 2 },
+      totals: { allocatable: 4, requested: 2, largestFree: 2, freeShares: 0 },
       nodes: [
         gpuNode({
           pods: [
@@ -116,45 +142,43 @@ describe('GPU & AI view', () => {
           ],
         }),
       ],
-      waiting: [gpuPod('big-job', { gpus: 4, ready: false, unscheduledReason: '0/2 nodes are available' })],
+      waiting: [gpuPod('big-job', { gpus: 4, requests: { 'nvidia.com/gpu': 4 }, ready: false, unscheduledReason: '0/2 nodes are available' })],
     });
 
     const inUse = await card('GPUs in use');
     expect(inUse).toHaveTextContent('2 / 4');
-    expect(inUse).toHaveTextContent('A new Pod can get up to 2');
-    expect(await card('Held but not ready')).toHaveTextContent('1 Pod starting or failing');
+    expect(inUse).toHaveTextContent('Up to 2 free on one node');
+    expect(await card('Held but not ready')).toHaveTextContent('By 1 Pod that does not serve');
     const node = screen.getByRole('region', { name: 'GPU node gpu-1' });
     expect(within(node).getByText('2 free')).toBeInTheDocument();
     expect(within(node).getByText('CrashLoopBackOff · 1 GPU')).toBeInTheDocument();
     expect(within(node).getByText('24 GiB memory each')).toBeInTheDocument();
     expect(screen.getByText('0/2 nodes are available')).toBeInTheDocument();
+    expect(screen.getByText('asks for 4 × nvidia.com/gpu')).toBeInTheDocument();
 
     fireEvent.click(within(node).getByText('chat'));
     expect(onSelectResource).toHaveBeenCalledWith(expect.objectContaining({ name: 'chat-predictor-0' }));
   });
 
   it('never shows a number for what it could not read', async () => {
-    const error = {
-      code: 'FORBIDDEN',
-      message: 'pods is forbidden',
-      httpStatus: 403,
-      retryable: false,
-      nextStep: null,
-      correlationId: 'c',
-    };
     show({
       ...empty,
-      totals: { allocatable: 4, requested: null, largestFree: null },
+      totals: { allocatable: 4, requested: null, largestFree: null, freeShares: null },
       nodes: [
-        gpuNode({ slots: [{ resource: 'nvidia.com/gpu', capacity: 4, allocatable: 4, requested: null }] }),
+        gpuNode({ slots: [{ resource: 'nvidia.com/gpu', unit: 'gpu', capacity: 4, allocatable: 4, requested: null }] }),
       ],
-      unread: [{ resource: 'Pods in other namespaces', error }],
+      waiting: [gpuPod('mine', { ready: false })],
+      podsComplete: false,
+      servicesComplete: false,
+      unread: [{ resource: 'Pods in other namespaces', error: forbidden }],
     });
     expect(await card('GPUs in use')).toHaveTextContent('-- / 4');
     expect(await card('Held but not ready')).toHaveTextContent('--');
-    expect(await card('Waiting for a GPU')).toHaveTextContent('--');
+    expect(within(await card('Waiting for a GPU')).getByText('1+')).toBeInTheDocument();
+    expect(await card('AI services ready')).toHaveTextContent('--Could not be read');
+    expect(screen.getByText('No AI services or GPU Pods in what could be read')).toBeInTheDocument();
     expect(screen.getByText('Use by other Pods is unknown')).toBeInTheDocument();
-    expect(screen.getByText(/pods is forbidden/)).toBeInTheDocument();
+    expect(screen.getByText(/access is forbidden/)).toBeInTheDocument();
   });
 
   it('explains a cluster without GPUs instead of showing empty numbers', async () => {
@@ -172,30 +196,117 @@ describe('GPU & AI view', () => {
     expect(await card('GPUs in use')).toHaveTextContent('--');
   });
 
+  it('counts ready AI services and opens the one that is selected', async () => {
+    const { onSelectResource } = show({
+      ...empty,
+      workloads: [workload('chat'), workload('embeddings', { health: 'danger', statusLabel: 'Not Ready' })],
+    });
+    expect(await card('AI services ready')).toHaveTextContent('1 / 2');
+    fireEvent.click(screen.getByText('embeddings'));
+    expect(onSelectResource).toHaveBeenCalledWith(expect.objectContaining({ name: 'embeddings' }));
+  });
+
+  it('does not offer free GPUs of a node that takes no new Pods', async () => {
+    show({
+      ...empty,
+      nodes: [
+        gpuNode({ target: ref('Node', 'down'), statusLabel: 'NotReady', acceptsPods: false }),
+        gpuNode({ target: ref('Node', 'drained'), statusLabel: 'Ready,SchedulingDisabled', acceptsPods: false }),
+      ],
+    });
+    expect(await screen.findByText('Node is not ready')).toBeInTheDocument();
+    expect(screen.getByText('Node is cordoned')).toBeInTheDocument();
+    expect(screen.queryByText('Available to Pods')).not.toBeInTheDocument();
+  });
+
+  it('shows nodes with a problem first and the rest on request', async () => {
+    const healthy = Array.from({ length: 14 }, (_, i) => gpuNode({ target: ref('Node', `gpu-${i}`) }));
+    show({ ...empty, nodes: [...healthy, gpuNode({ target: ref('Node', 'broken'), slots: [] })] });
+    const names = () =>
+      screen.getAllByRole('region', { name: /^GPU node/ }).map((n) => n.getAttribute('aria-label'));
+    await screen.findByRole('region', { name: 'GPU node broken' });
+    expect(names()).toHaveLength(12);
+    expect(names()[0]).toBe('GPU node broken');
+    fireEvent.click(screen.getByRole('button', { name: 'Show all 15 GPU nodes' }));
+    expect(names()).toHaveLength(15);
+  });
+
+  it('keeps the data during a refresh and drops the late answer of another cluster', async () => {
+    const answers: Array<() => void> = [];
+    setApiClientForTesting({
+      getGpuOverview: (contextId, generation, scope) =>
+        new Promise((resolve) => {
+          const data = { ...empty, workloads: [workload(`model-${contextId}-${generation}`)] };
+          answers.push(() =>
+            resolve({ contextId, generation, scope, state: 'live', data, lastSuccessAt: null, error: null, durationMs: 1 }),
+          );
+        }),
+    } as Partial<WackOpsApi> as WackOpsApi);
+    const view = (id: string, generation: number) => (
+      <GpuAiView
+        context={{ ...context, id }}
+        generation={generation}
+        scope={allNamespaces}
+        onSelectResource={vi.fn()}
+        onNavigate={vi.fn()}
+      />
+    );
+    const { rerender } = render(view('a', 1));
+    await act(async () => answers[0]!());
+    expect(screen.getByText('model-a-1')).toBeInTheDocument();
+
+    rerender(view('a', 2));
+    expect(screen.getByText('model-a-1')).toBeInTheDocument();
+    rerender(view('b', 3));
+    expect(screen.queryByText('model-a-1')).not.toBeInTheDocument();
+    await act(async () => answers[2]!());
+    await act(async () => answers[1]!());
+    expect(screen.getByText('model-b-3')).toBeInTheDocument();
+    expect(screen.queryByText('model-a-2')).not.toBeInTheDocument();
+  });
+
   it('names shares, partitions and GPUs that Kubernetes cannot use', async () => {
     show({
       ...empty,
-      totals: { allocatable: 9, requested: 0, largestFree: 4 },
+      totals: { allocatable: 9, requested: 2, largestFree: 0, freeShares: 7 },
       nodes: [
         gpuNode({
           target: ref('Node', 'shared'),
           gpuCount: 1,
           sharing: 'timeSlicing',
-          slots: [{ resource: 'nvidia.com/gpu', capacity: 4, allocatable: 4, requested: 0 }],
+          slots: [{ resource: 'nvidia.com/gpu', unit: 'share', capacity: 4, allocatable: 4, requested: 0 }],
         }),
         gpuNode({
           target: ref('Node', 'mig'),
           sharing: 'mig',
-          slots: [{ resource: 'nvidia.com/mig-1g.10gb', capacity: 7, allocatable: 5, requested: 2 }],
+          slots: [{ resource: 'nvidia.com/mig-1g.10gb', unit: 'partition', capacity: 7, allocatable: 5, requested: 2 }],
         }),
         gpuNode({ target: ref('Node', 'unplugged'), sharing: null, slots: [] }),
       ],
     });
+    expect(await card('GPUs and shares in use')).toHaveTextContent('7 shares free');
     const node = async (name: string) => within(await screen.findByRole('region', { name: `GPU node ${name}` }));
     expect((await node('shared')).getByText('Time-slicing, 4 shares of 1 GPU.')).toBeInTheDocument();
     expect((await node('mig')).getByText('3 × 1g.10gb free')).toBeInTheDocument();
     expect((await node('mig')).getByText('2 × 1g.10gb not usable')).toBeInTheDocument();
-    expect((await node('unplugged')).getByText(/Kubernetes does not offer it to Pods/)).toBeInTheDocument();
+    expect((await node('unplugged')).getByText(/Kubernetes does not offer it to new Pods/)).toBeInTheDocument();
+  });
+
+  it('still shows who holds the GPUs when the device plugin is down', async () => {
+    show({
+      ...empty,
+      totals: { allocatable: 0, requested: 1, largestFree: 0, freeShares: 0 },
+      nodes: [
+        gpuNode({
+          slots: [{ resource: 'nvidia.com/gpu', unit: 'gpu', capacity: 0, allocatable: 0, requested: 1 }],
+          pods: [gpuPod('trainer')],
+        }),
+      ],
+    });
+    expect(await card('GPUs in use')).toHaveTextContent('1 / 0Held, but no longer offered to new Pods');
+    const node = within(screen.getByRole('region', { name: 'GPU node gpu-1' }));
+    expect(node.getByText('trainer')).toBeInTheDocument();
+    expect(node.getByText(/Check the device plugin/)).toBeInTheDocument();
   });
 });
 

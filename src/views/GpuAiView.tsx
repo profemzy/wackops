@@ -13,6 +13,9 @@ import type {
   GpuOverview,
   GpuPod,
   GpuSharing,
+  GpuSlots,
+  GpuTotals,
+  GpuUnit,
   GpuWorkload,
   NamespaceScope,
   RequestState,
@@ -36,8 +39,11 @@ interface GpuAiViewProps {
   ) => void;
 }
 
-const ROW_HEIGHT = 54;
+const ROW_HEIGHT = 58;
 const MAX_VISIBLE_ROWS = 10;
+/** Table header and borders. */
+const TABLE_FRAME_HEIGHT = 37;
+const NODES_SHOWN_FIRST = 12;
 
 const SHARING: Record<GpuSharing, { label: string; detail: string }> = {
   exclusive: { label: 'Not shared', detail: 'Each GPU belongs to one Pod at a time.' },
@@ -53,10 +59,46 @@ function plural(count: number, noun: string): string {
   return `${count} ${noun}${count === 1 ? '' : 's'}`;
 }
 
-/** What one slot of the node stands for. */
-function slotNoun(sharing: GpuSharing | null): string {
-  if (sharing === 'mig') return 'partition';
-  return sharing === 'timeSlicing' || sharing === 'mps' ? 'share' : 'GPU';
+/** Why a number is missing. */
+function missingReason(state: RequestState): string {
+  if (state === 'loading' || state === 'idle') return 'Loading...';
+  if (state === 'offline') return 'Offline';
+  if (state === 'unauthorized') return 'No access';
+  return 'Could not be read';
+}
+
+function needsAttention(node: GpuNode): boolean {
+  return (
+    !node.acceptsPods ||
+    node.health !== 'healthy' ||
+    node.slots.every((s) => s.capacity === 0) ||
+    node.slots.some((s) => s.allocatable < s.capacity) ||
+    node.pods.some((p) => !p.ready) ||
+    node.platform.some((p) => p.health !== 'healthy')
+  );
+}
+
+const UNIT_NOUN: Record<GpuUnit, string> = { gpu: 'GPU', share: 'share', partition: 'partition' };
+
+/** What a Pod holds on this node, such as "2 GPUs". */
+function describeHeld(pod: GpuPod, node: GpuNode): string {
+  return Object.entries(pod.requests)
+    .map(([resource, count]) => {
+      const unit = node.slots.find((s) => s.resource === resource)?.unit ?? 'gpu';
+      return plural(count, UNIT_NOUN[unit]);
+    })
+    .join(' + ');
+}
+
+function describeFree(totals: GpuTotals): string {
+  const { allocatable, requested, largestFree, freeShares } = totals;
+  if (largestFree === null || freeShares === null) return 'Not all Pods could be read';
+  if (allocatable === 0) return requested ? 'Held, but no longer offered to new Pods' : 'No node offers a GPU';
+  const parts = [
+    largestFree > 0 ? `Up to ${largestFree} free on one node` : null,
+    freeShares > 0 ? `${plural(freeShares, 'share')} free` : null,
+  ].filter((part) => part !== null);
+  return parts.join(', ') || 'None free for a new Pod';
 }
 
 function sum(values: number[]): number {
@@ -73,9 +115,10 @@ function formatMemory(mib: number): string {
   return `${Math.round((mib / 1024) * 10) / 10} GiB`;
 }
 
-/** `nvidia.com/mig-1g.10gb` is a 1g.10gb partition. Other resources stand for a whole GPU or a share. */
-function partitionName(resource: string): string | null {
-  return resource.split('/mig-')[1] ?? null;
+/** `nvidia.com/mig-1g.10gb` is a 1g.10gb partition. Other names say nothing about the size. */
+function slotUnit(slot: GpuSlots): string {
+  const name = slot.resource.split('/')[1] ?? '';
+  return slot.unit === 'partition' && name !== 'gpu' ? ` × ${name.replace(/^mig-/, '')}` : '';
 }
 
 /** What happened in a start, in words. */
@@ -107,7 +150,7 @@ export function describeStart(start: StartStep[]): string | null {
 
 function StartTimeline({ start }: { start: StartStep[] }) {
   const text = describeStart(start);
-  if (!text) return <span className="cell-secondary">-</span>;
+  if (!text) return <span className="cell-secondary">Not known</span>;
   return (
     <>
       <div className="gpu-start-bar" aria-hidden="true">
@@ -119,7 +162,7 @@ function StartTimeline({ start }: { start: StartStep[] }) {
           />
         ))}
       </div>
-      <div className="gpu-cell-sub" title={stepList(start)}>
+      <div className="gpu-cell-sub wrap" title={stepList(start)}>
         {text}
       </div>
     </>
@@ -134,14 +177,13 @@ function stepList(start: StartStep[]): string {
 
 function HolderTile({
   pod,
-  noun,
+  held,
   onSelect,
 }: {
   pod: GpuPod;
-  noun: string;
+  held: string;
   onSelect: (ref: ResourceRef) => void;
 }) {
-  const held = plural(pod.gpus, noun);
   return (
     <button
       type="button"
@@ -168,8 +210,14 @@ function HolderTile({
 function NodeCard({ node, onSelect }: { node: GpuNode; onSelect: (ref: ResourceRef) => void }) {
   const sharing = node.sharing ? SHARING[node.sharing] : null;
   const allocatable = sum(node.slots.map((s) => s.allocatable));
+  const offered = node.slots.some((s) => s.capacity > 0);
+  const onlyPartitions = offered && node.slots.every((s) => s.unit === 'partition');
   const facts = [
-    node.gpuCount !== null ? plural(node.gpuCount, 'GPU') : null,
+    node.gpuCount !== null
+      ? plural(node.gpuCount, 'GPU')
+      : onlyPartitions
+        ? plural(sum(node.slots.map((s) => s.capacity)), 'partition')
+        : null,
     node.memoryMib !== null ? `${formatMemory(node.memoryMib)} memory each` : null,
     node.driverVersion ? `Driver ${node.driverVersion}` : null,
     node.cudaVersion ? `CUDA ${node.cudaVersion}` : null,
@@ -192,19 +240,20 @@ function NodeCard({ node, onSelect }: { node: GpuNode; onSelect: (ref: ResourceR
         <HealthBadge health={node.health} label={node.statusLabel} />
       </div>
 
-      {node.slots.length === 0 ? (
+      {!offered && (
         <p className="gpu-node-note warning">
           <TriangleAlert size={13} aria-hidden="true" />
-          This node has a GPU, but Kubernetes does not offer it to Pods. Check that the device plugin runs here.
+          This node has a GPU, but Kubernetes does not offer it to new Pods. Check the device plugin, unless this
+          cluster assigns GPUs in another way, such as DRA or passthrough to virtual machines.
         </p>
-      ) : (
+      )}
+      {(offered || node.pods.length > 0) && (
         <div className="gpu-tiles">
           {node.pods.map((pod) => (
-            <HolderTile key={pod.target.uid} pod={pod} noun={slotNoun(node.sharing)} onSelect={onSelect} />
+            <HolderTile key={pod.target.uid} pod={pod} held={describeHeld(pod, node)} onSelect={onSelect} />
           ))}
           {node.slots.map((slot) => {
-            const partition = partitionName(slot.resource);
-            const unit = partition ? ` × ${partition}` : '';
+            const unit = slotUnit(slot);
             const free = slot.requested === null ? null : slot.allocatable - slot.requested;
             const lost = slot.capacity - slot.allocatable;
             return [
@@ -221,7 +270,11 @@ function NodeCard({ node, onSelect }: { node: GpuNode; onSelect: (ref: ResourceR
                 >
                   <span className="gpu-tile-name">{`${free}${unit} free`}</span>
                   <span className="gpu-tile-sub">
-                    {node.statusLabel.includes('SchedulingDisabled') ? 'Node is cordoned' : 'Available to Pods'}
+                    {node.acceptsPods
+                      ? 'Available to Pods'
+                      : node.statusLabel.includes('SchedulingDisabled')
+                        ? 'Node is cordoned'
+                        : 'Node is not ready'}
                   </span>
                 </div>
               ) : null,
@@ -279,7 +332,7 @@ const WORKLOAD_COLUMNS: ColumnDef<GpuWorkload>[] = [
     id: 'name',
     header: 'Workload',
     sortable: true,
-    width: '31%',
+    width: '30%',
     sortValue: (w) => w.target.name,
     render: (w) => (
       <>
@@ -302,7 +355,7 @@ const WORKLOAD_COLUMNS: ColumnDef<GpuWorkload>[] = [
       <>
         <HealthBadge health={w.health} label={w.statusLabel} />
         {w.loadFailure && (
-          <div className="gpu-cell-sub danger" title={w.loadFailure}>
+          <div className="gpu-cell-sub wrap danger" title={w.loadFailure}>
             {w.loadFailure}
           </div>
         )}
@@ -313,13 +366,13 @@ const WORKLOAD_COLUMNS: ColumnDef<GpuWorkload>[] = [
     id: 'gpus',
     header: 'GPUs',
     type: 'number',
-    width: '9%',
+    width: '11%',
     render: (w) => <span className="tabular">{w.pods?.gpus ?? '--'}</span>,
   },
   {
     id: 'pods',
     header: 'Ready',
-    width: '15%',
+    width: '14%',
     render: (w) =>
       w.pods ? (
         <>
@@ -336,7 +389,7 @@ const WORKLOAD_COLUMNS: ColumnDef<GpuWorkload>[] = [
     id: 'start',
     header: 'Last start',
     width: '26%',
-    render: (w) => <StartTimeline start={w.pods?.start ?? []} />,
+    render: (w) => (w.pods ? <StartTimeline start={w.pods.start} /> : '--'),
   },
 ];
 
@@ -352,8 +405,12 @@ export function GpuAiView({
   const [state, setState] = useState<RequestState>('idle');
   const [overview, setOverview] = useState<GpuOverview | null>(null);
   const [error, setError] = useState<ErrorDetail | null>(null);
+  const [lastSuccessAt, setLastSuccessAt] = useState<string | null>(null);
+  const [allNodesShown, setAllNodesShown] = useState(false);
   const seqRef = useRef(0);
   const prevQueryRef = useRef<string | null>(null);
+
+  const shown = allowsNumericCount(state) ? overview : null;
 
   const load = async () => {
     if (!context) {
@@ -363,11 +420,13 @@ export function GpuAiView({
     const contextId = context.id;
     const seq = ++seqRef.current;
     const query = `${contextId}|${scope.kind === 'single' ? scope.namespace : scope.kind}`;
-    if (prevQueryRef.current !== query) {
+    const refreshing = prevQueryRef.current === query && shown !== null;
+    if (!refreshing) {
       prevQueryRef.current = query;
       setOverview(null);
+      setAllNodesShown(false);
     }
-    setState('loading');
+    setState(refreshing ? 'refreshing' : 'loading');
     setError(null);
     try {
       const res = await getApi().getGpuOverview(contextId, generation, scope);
@@ -375,6 +434,7 @@ export function GpuAiView({
       setState(res.state);
       setError(res.error);
       setOverview(res.data);
+      setLastSuccessAt(res.lastSuccessAt);
       onFreshness?.(contextId, res.state, res.lastSuccessAt, res.error);
     } catch (err) {
       if (seq !== seqRef.current) return;
@@ -399,16 +459,16 @@ export function GpuAiView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [context?.id, generation, scope.kind, scope.kind === 'single' ? scope.namespace : '']);
 
-  const shown = allowsNumericCount(state) ? overview : null;
   const totals = shown?.totals ?? null;
-  const podsKnown = totals !== null && totals.requested !== null;
-  const nodes = shown?.nodes ?? [];
+  const usageKnown = totals !== null && totals.requested !== null;
+  const nodes = [...(shown?.nodes ?? [])].sort((a, b) => Number(needsAttention(b)) - Number(needsAttention(a)));
+  const visibleNodes = allNodesShown ? nodes : nodes.slice(0, NODES_SHOWN_FIRST);
   const waiting = shown?.waiting ?? [];
   const workloads = shown?.workloads ?? [];
   const unread = shown?.unread ?? [];
   const idleHolders = nodes.flatMap((n) => n.pods).filter((p) => !p.ready);
   const idleGpus = sum(idleHolders.map((p) => p.gpus));
-  const sharedNodes = nodes.some((n) => slotNoun(n.sharing) !== 'GPU');
+  const sharedNodes = nodes.some((n) => n.slots.some((s) => s.unit !== 'gpu'));
   const services = workloads.filter((w) => w.target.kind !== 'Pod');
   const servicesReady = services.filter((w) => w.health === 'healthy').length;
   const nothingFound =
@@ -424,17 +484,18 @@ export function GpuAiView({
             workloads are from <strong>{scopeLabel(scope)}</strong>.
           </p>
         </div>
-        <button type="button" className="btn" onClick={() => void load()} disabled={!context}>
+        <button type="button" className="btn" onClick={() => void load()} disabled={!context || state === 'refreshing'}>
           <RefreshCw size={14} aria-hidden="true" />
           Refresh
         </button>
       </div>
 
       <RequestStateBanner
-        state={state}
+        state={state === 'refreshing' ? 'live' : state}
         resourceLabel="GPUs and AI workloads"
         scopeText={scopeLabel(scope)}
         error={error}
+        lastSuccessAt={lastSuccessAt}
         onRetry={() => void load()}
         onOpenRbac={() => onNavigate('rbac')}
       />
@@ -480,15 +541,7 @@ export function GpuAiView({
                 </div>
                 <div className="kpi-value">{totals ? `${totals.requested ?? '--'} / ${totals.allocatable}` : '--'}</div>
                 <div className="kpi-sub">
-                  {totals === null
-                    ? 'Not available'
-                    : totals.largestFree === null
-                      ? 'Use by other namespaces is unknown'
-                      : totals.allocatable === 0
-                        ? 'No node offers a GPU'
-                        : totals.largestFree === 0
-                          ? 'None free for a new Pod'
-                          : `A new Pod can get up to ${totals.largestFree}`}
+                  {totals === null ? missingReason(state) : describeFree(totals)}
                 </div>
               </div>
               <div className="card">
@@ -496,12 +549,14 @@ export function GpuAiView({
                   <span>Held but not ready</span>
                   <CircleDashed size={15} aria-hidden="true" />
                 </div>
-                <div className={`kpi-value${idleGpus > 0 ? ' warning' : ''}`}>{podsKnown ? idleGpus : '--'}</div>
+                <div className={`kpi-value${usageKnown && idleGpus > 0 ? ' warning' : ''}`}>
+                  {usageKnown ? idleGpus : '--'}
+                </div>
                 <div className="kpi-sub">
-                  {!podsKnown
-                    ? 'Not available'
+                  {!usageKnown
+                    ? missingReason(state)
                     : idleGpus > 0
-                      ? `${plural(idleHolders.length, 'Pod')} starting or failing`
+                      ? `By ${plural(idleHolders.length, 'Pod')} that ${idleHolders.length === 1 ? 'does' : 'do'} not serve`
                       : 'Every held GPU has a ready Pod'}
                 </div>
               </div>
@@ -511,14 +566,14 @@ export function GpuAiView({
                   <Hourglass size={15} aria-hidden="true" />
                 </div>
                 <div className={`kpi-value${waiting.length > 0 ? ' warning' : ''}`}>
-                  {podsKnown ? waiting.length : '--'}
+                  {shown?.podsComplete ? waiting.length : waiting.length > 0 ? `${waiting.length}+` : '--'}
                 </div>
                 <div className="kpi-sub">
-                  {!podsKnown
-                    ? 'Not available'
-                    : waiting.length > 0
-                      ? `${plural(waiting.length, 'Pod')} without a node, asking for ${sum(waiting.map((p) => p.gpus))}`
-                      : 'Every Pod has a node'}
+                  {waiting.length > 0
+                    ? `${plural(waiting.length, 'Pod')} without a node, asking for ${sum(waiting.map((p) => p.gpus))}`
+                    : shown?.podsComplete
+                      ? 'No GPU Pod is waiting'
+                      : missingReason(state)}
                 </div>
               </div>
               <div className="card">
@@ -526,30 +581,17 @@ export function GpuAiView({
                   <span>AI services ready</span>
                   <Rocket size={15} aria-hidden="true" />
                 </div>
-                <div className="kpi-value">{shown ? `${servicesReady} / ${services.length}` : '--'}</div>
+                <div className="kpi-value">{shown?.servicesComplete ? `${servicesReady} / ${services.length}` : '--'}</div>
                 <div className="kpi-sub">
-                  {shown && services.length === 0 ? 'No KServe, NIM or Ray services found' : 'KServe, NIM and Ray'}
+                  {!shown?.servicesComplete
+                    ? missingReason(state)
+                    : services.length === 0
+                      ? 'No KServe, NIM or Ray services'
+                      : 'KServe, NIM and Ray'}
                 </div>
               </div>
             </div>
           </div>
-
-          {nodes.length > 0 && (
-            <>
-              <div className="gpu-section-head">
-                <h2>
-                  <MemoryStick size={15} aria-hidden="true" />
-                  GPU nodes
-                </h2>
-                <p>Kubernetes knows which Pod holds a GPU, but not its load, memory in use or temperature.</p>
-              </div>
-              <div className="gpu-nodes">
-                {nodes.map((node) => (
-                  <NodeCard key={node.target.uid} node={node} onSelect={onSelectResource} />
-                ))}
-              </div>
-            </>
-          )}
 
           {waiting.length > 0 && (
             <>
@@ -569,11 +611,43 @@ export function GpuAiView({
                     >
                       {pod.target.namespace}/{pod.target.name}
                     </button>
-                    <span className="tabular">needs {plural(pod.gpus, 'GPU')}</span>
+                    <span className="tabular">
+                      asks for{' '}
+                      {Object.entries(pod.requests)
+                        .map(([resource, count]) => `${count} × ${resource}`)
+                        .join(', ')}
+                    </span>
                     <p>{pod.unscheduledReason ?? 'The scheduler has not given a reason yet.'}</p>
                   </li>
                 ))}
               </ul>
+            </>
+          )}
+
+          {nodes.length > 0 && (
+            <>
+              <div className="gpu-section-head">
+                <h2>
+                  <MemoryStick size={15} aria-hidden="true" />
+                  GPU nodes
+                </h2>
+                <p>Kubernetes knows which Pod holds a GPU, but not its load, memory in use or temperature.</p>
+              </div>
+              <div className="gpu-nodes">
+                {visibleNodes.map((node) => (
+                  <NodeCard key={node.target.uid} node={node} onSelect={onSelectResource} />
+                ))}
+              </div>
+              {visibleNodes.length < nodes.length && (
+                <button
+                  type="button"
+                  className="btn"
+                  style={{ alignSelf: 'flex-start' }}
+                  onClick={() => setAllNodesShown(true)}
+                >
+                  Show all {nodes.length} GPU nodes
+                </button>
+              )}
             </>
           )}
 
@@ -589,7 +663,7 @@ export function GpuAiView({
                 className="gpu-workloads"
                 style={
                   workloads.length > 0
-                    ? { height: Math.min(workloads.length, MAX_VISIBLE_ROWS) * ROW_HEIGHT + 36 }
+                    ? { height: Math.min(workloads.length, MAX_VISIBLE_ROWS) * ROW_HEIGHT + TABLE_FRAME_HEIGHT }
                     : undefined
                 }
               >
@@ -603,7 +677,11 @@ export function GpuAiView({
                   rowHeight={ROW_HEIGHT}
                   emptyContent={
                     <div className="empty-state">
-                      <h3>No AI services or GPU Pods in {scopeLabel(scope)}</h3>
+                      <h3>
+                        {unread.length > 0
+                          ? 'No AI services or GPU Pods in what could be read'
+                          : `No AI services or GPU Pods in ${scopeLabel(scope)}`}
+                      </h3>
                     </div>
                   }
                 />

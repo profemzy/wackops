@@ -528,12 +528,18 @@ export interface GpuTotals {
   allocatable: number;
   /** `null` if not all Pods could be read. */
   requested: number | null;
-  /** The most GPUs that one new Pod could get, because a Pod cannot use GPUs of two nodes. */
+  /** The most whole GPUs that are free on one node, because a Pod cannot use GPUs of two nodes. */
   largestFree: number | null;
+  /** Free shares and partitions. More than one rarely helps a Pod, and is often refused. */
+  freeShares: number | null;
 }
+
+/** What a Pod gets when it asks for one of a resource. */
+export type GpuUnit = 'gpu' | 'share' | 'partition';
 
 export interface GpuSlots {
   resource: string;
+  unit: GpuUnit;
   capacity: number;
   allocatable: number;
   requested: number | null;
@@ -544,6 +550,7 @@ export interface GpuPod {
   target: ResourceRef;
   service: string | null;
   gpus: number;
+  requests: Record<string, number>;
   ready: boolean;
   health: HealthStatus;
   statusLabel: string;
@@ -563,6 +570,8 @@ export interface GpuNode {
   target: ResourceRef;
   health: HealthStatus;
   statusLabel: string;
+  /** Whether the scheduler can place new Pods here. */
+  acceptsPods: boolean;
   model: string | null;
   family: string | null;
   memoryMib: number | null;
@@ -611,6 +620,10 @@ export interface GpuOverview {
   nodes: GpuNode[];
   waiting: GpuPod[];
   workloads: GpuWorkload[];
+  /** Whether the Pods of all namespaces could be read. */
+  podsComplete: boolean;
+  /** Whether every kind of AI service that the cluster has could be read. */
+  servicesComplete: boolean;
   unread: UnreadSource[];
 }
 

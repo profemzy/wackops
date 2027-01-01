@@ -1230,10 +1230,7 @@ export function App() {
                       badgeText = String(activeCounts.workloadsTotal);
                     } else if (itemRoute === 'gpu' && activeCounts.gpus) {
                       const { requested, allocatable } = activeCounts.gpus;
-                      badgeText =
-                        requested === null || allocatable === 0
-                          ? String(allocatable)
-                          : `${requested}/${allocatable}`;
+                      if (requested !== null && allocatable > 0) badgeText = `${requested}/${allocatable}`;
                     }
                   }
                   return (

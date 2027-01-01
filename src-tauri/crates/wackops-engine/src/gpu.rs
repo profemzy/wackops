@@ -63,7 +63,9 @@ impl WackOpsEngine {
                 _ => "Pods",
             };
             overview.unread.push(unread(name, pods.error.clone()));
+            overview.pods_complete = false;
         }
+        overview.services_complete = unread_services.is_empty();
         overview.unread.extend(unread_services);
 
         let duration_ms = start.elapsed().as_millis() as u64;
@@ -142,10 +144,9 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use wackops_domain::{
-        GpuSharing, GpuTotals, GpuWorkload, StartStep, StartStepKind, StartStepState,
+        GpuNode, GpuSharing, GpuTotals, GpuUnit, GpuWorkload, HealthStatus, StartStep,
+        StartStepKind, StartStepState,
     };
-
-    const SERVICES: &str = "/apis/serving.kserve.io/v1beta1/inferenceservices";
 
     /// An API server with these objects. Any other path is not found, except that `denied` ones
     /// are forbidden.
@@ -154,6 +155,8 @@ mod tests {
         nodes: Vec<Value>,
         pods: Vec<Value>,
         services: Option<Vec<Value>>,
+        ray_clusters: Option<Vec<Value>>,
+        nim_services: Option<Vec<Value>>,
         denied: Vec<&'static str>,
     }
 
@@ -174,6 +177,29 @@ mod tests {
                 })
             };
             let groups = |items: Vec<Value>| json!({ "kind": "APIGroupDiscoveryList", "apiVersion": "apidiscovery.k8s.io/v2", "metadata": {}, "items": items });
+            let custom = [
+                (
+                    "serving.kserve.io",
+                    "v1beta1",
+                    "inferenceservices",
+                    "InferenceService",
+                    &self.services,
+                ),
+                (
+                    "ray.io",
+                    "v1",
+                    "rayclusters",
+                    "RayCluster",
+                    &self.ray_clusters,
+                ),
+                (
+                    "apps.nvidia.com",
+                    "v1alpha1",
+                    "nimservices",
+                    "NIMService",
+                    &self.nim_services,
+                ),
+            ];
             let in_payments: Vec<Value> = self
                 .pods
                 .iter()
@@ -186,9 +212,9 @@ mod tests {
                     resource("", "v1", "nodes", "Node", "Cluster"),
                     resource("", "v1", "pods", "Pod", "Namespaced"),
                 ]}]})])),
-                ("/apis".into(), groups(self.services.iter().map(|_| json!({
-                    "metadata": { "name": "serving.kserve.io" }, "versions": [{ "version": "v1beta1", "resources": [
-                        resource("serving.kserve.io", "v1beta1", "inferenceservices", "InferenceService", "Namespaced")
+                ("/apis".into(), groups(custom.iter().filter(|(.., items)| items.is_some()).map(|(group, version, plural, kind, _)| json!({
+                    "metadata": { "name": group }, "versions": [{ "version": version, "resources": [
+                        resource(group, version, plural, kind, "Namespaced")
                     ]}]
                 })).collect())),
                 ("/api/v1/nodes".into(), list(&self.nodes)),
@@ -197,8 +223,10 @@ mod tests {
                 ("/apis/apiextensions.k8s.io/v1/customresourcedefinitions".into(), list(&[])),
                 ("/api/v1/namespaces".into(), list(&[])),
             ]);
-            if let Some(services) = &self.services {
-                answers.insert(SERVICES.into(), list(services));
+            for (group, version, plural, _, items) in &custom {
+                if let Some(items) = items {
+                    answers.insert(format!("/apis/{group}/{version}/{plural}"), list(items));
+                }
             }
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("http://{}", listener.local_addr().unwrap());
@@ -341,6 +369,14 @@ mod tests {
             .unwrap_or_else(|| panic!("{name} is not listed"))
     }
 
+    fn gpu_node<'a>(overview: &'a GpuOverview, name: &str) -> &'a GpuNode {
+        overview
+            .nodes
+            .iter()
+            .find(|n| n.target.name == name)
+            .unwrap_or_else(|| panic!("{name} is not listed"))
+    }
+
     fn rtx_labels() -> Value {
         json!({
             "nvidia.com/gpu.present": "true", "nvidia.com/gpu.product": "NVIDIA-GeForce-RTX-4090",
@@ -400,6 +436,7 @@ mod tests {
             allocatable: 1,
             requested: Some(1),
             largest_free: Some(0),
+            free_shares: Some(0),
         };
         assert_eq!(overview.totals, Some(totals));
         assert!(overview.unread.is_empty() && overview.waiting.is_empty());
@@ -513,6 +550,7 @@ mod tests {
             ],
             services: Some(Vec::new()),
             denied,
+            ..Default::default()
         };
 
         // The use of a node counts all namespaces, and the workloads only the one in scope
@@ -541,6 +579,7 @@ mod tests {
             .map(|u| u.resource.as_str())
             .collect();
         assert_eq!(unread, ["Pods in other namespaces", "InferenceService"]);
+        assert!(!overview.pods_complete && !overview.services_complete);
 
         let overview = cluster(vec!["/api/v1/nodes"])
             .connect()
@@ -631,13 +670,7 @@ mod tests {
         }
         .overview()
         .await;
-        let found = |name: &str| {
-            overview
-                .nodes
-                .iter()
-                .find(|n| n.target.name == name)
-                .unwrap()
-        };
+        let found = |name: &str| gpu_node(&overview, name);
 
         let amd = found("amd");
         assert_eq!(amd.model.as_deref(), Some("AMD Instinct MI300X"));
@@ -667,6 +700,145 @@ mod tests {
         let lost = &found("lost").slots[0];
         assert_eq!((lost.capacity, lost.allocatable), (2, 0));
         assert!(found("unplugged").slots.is_empty());
+    }
+
+    #[tokio::test]
+    async fn pods_keep_their_gpus_while_the_device_plugin_is_down() {
+        // The kubelet sets the count to 0 when the device plugin is gone
+        let overview = Cluster {
+            nodes: vec![node("gpu-1", json!({ "nvidia.com/gpu": "0" }), json!({}))],
+            pods: vec![pod(
+                "ai",
+                "trainer",
+                "gpu-1",
+                json!({ "nvidia.com/gpu": "1" }),
+            )],
+            ..Default::default()
+        }
+        .overview()
+        .await;
+        let gpu = gpu_node(&overview, "gpu-1");
+        assert_eq!(gpu.pods[0].target.name, "trainer");
+        assert_eq!(
+            (gpu.slots[0].capacity, gpu.slots[0].requested),
+            (0, Some(1))
+        );
+        let totals = overview.totals.unwrap();
+        assert_eq!((totals.allocatable, totals.requested), (0, Some(1)));
+        assert_eq!(totals.largest_free, Some(0));
+    }
+
+    #[tokio::test]
+    async fn shares_and_partitions_do_not_count_as_free_gpus() {
+        let overview = Cluster {
+            nodes: vec![
+                node("gke", json!({ "nvidia.com/gpu": "16" }), json!({
+                    "cloud.google.com/gke-accelerator": "nvidia-tesla-t4",
+                    "cloud.google.com/gke-gpu-sharing-strategy": "time-sharing",
+                    "cloud.google.com/gke-max-shared-clients-per-gpu": "8"
+                })),
+                node("split", json!({ "nvidia.com/gpu": "56" }), json!({
+                    "nvidia.com/gpu.product": "NVIDIA-A100-SXM4-40GB-MIG-1g.5gb",
+                    "nvidia.com/gpu.count": "56", "nvidia.com/gpu.memory": "4864",
+                    "nvidia.com/mig.strategy": "single"
+                })),
+                node("partly-split", json!({ "nvidia.com/gpu": "2", "nvidia.com/mig-1g.10gb": "7" }), json!({
+                    "nvidia.com/gpu.product": "NVIDIA-H100-80GB-HBM3", "nvidia.com/gpu.count": "3"
+                })),
+                node("amd", json!({ "amd.com/cpx_nps4": "8" }), json!({})),
+            ],
+            ..Default::default()
+        }
+        .overview()
+        .await;
+
+        let gke = gpu_node(&overview, "gke");
+        assert_eq!(gke.sharing, Some(GpuSharing::TimeSlicing));
+        assert_eq!(
+            (gke.gpu_count, gke.slots[0].unit),
+            (Some(2), GpuUnit::Share)
+        );
+        let split = gpu_node(&overview, "split");
+        assert_eq!(split.sharing, Some(GpuSharing::Mig));
+        assert_eq!(
+            (split.gpu_count, split.slots[0].unit),
+            (None, GpuUnit::Partition)
+        );
+        let units: Vec<_> = gpu_node(&overview, "partly-split")
+            .slots
+            .iter()
+            .map(|s| s.unit)
+            .collect();
+        assert_eq!(units, [GpuUnit::Gpu, GpuUnit::Partition]);
+        let amd = gpu_node(&overview, "amd");
+        assert_eq!((amd.slots[0].unit, amd.sharing), (GpuUnit::Partition, None));
+        let totals = overview.totals.unwrap();
+        assert_eq!(
+            (totals.largest_free, totals.free_shares),
+            (Some(2), Some(16 + 56 + 7 + 8))
+        );
+    }
+
+    #[tokio::test]
+    async fn reads_the_state_of_ray_clusters_and_nim_services() {
+        let state = |name: &str, state: &str| service(name, json!({ "state": state }));
+        let overview = Cluster {
+            ray_clusters: Some(vec![
+                state("ray-ok", "ready"),
+                state("ray-bad", "failed"),
+                state("ray-off", "suspended"),
+            ]),
+            nim_services: Some(vec![
+                state("nim-ok", "Ready"),
+                state("nim-bad", "NotReady"),
+                state("nim-new", "Pending"),
+            ]),
+            ..Default::default()
+        }
+        .overview()
+        .await;
+        for (name, health) in [
+            ("ray-ok", HealthStatus::Healthy),
+            ("ray-bad", HealthStatus::Danger),
+            ("ray-off", HealthStatus::Info),
+            ("nim-ok", HealthStatus::Healthy),
+            ("nim-bad", HealthStatus::Danger),
+            ("nim-new", HealthStatus::Warning),
+        ] {
+            assert_eq!(workload(&overview, name).health, health, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn names_the_gpu_software_and_ignores_sidecars_in_the_start() {
+        let mut served = predictor("chat", "gpu-1");
+        let agent = json!({ "name": "model-agent", "restartPolicy": "Always" });
+        let init = served["spec"]["initContainers"].as_array_mut().unwrap();
+        init.push(agent);
+        let overview = Cluster {
+            nodes: vec![node("gpu-1", json!({ "nvidia.com/gpu": "1" }), json!({}))],
+            pods: vec![
+                served,
+                daemon_pod("a", "nvidia-device-plugin", "gpu-1"),
+                daemon_pod("b", "nvidia-device-plugin-gpu-feature-discovery", "gpu-1"),
+                daemon_pod("c", "nvidia-device-plugin-mps-control-daemon", "gpu-1"),
+            ],
+            ..Default::default()
+        }
+        .overview()
+        .await;
+        let roles: Vec<&str> = overview.nodes[0]
+            .platform
+            .iter()
+            .map(|p| p.role.as_str())
+            .collect();
+        assert_eq!(roles, ["Device plugin", "Feature discovery", "MPS"]);
+        let start = &overview.workloads[0].pods.as_ref().unwrap().start;
+        let steps: Vec<&str> = start.iter().map(|s| s.container.as_str()).collect();
+        assert_eq!(
+            steps,
+            ["stage-model-artifact", "stage-mmproj-artifact", "main"]
+        );
     }
 
     #[tokio::test]
@@ -710,12 +882,35 @@ mod tests {
         };
         let not_ready = json!({ "conditions": [{ "type": "Ready", "status": "False" }] });
         let crashed = json!({ "terminated": { "exitCode": 137 } });
+        // Istio can put its proxy before the model server
+        let mut behind_proxy = loading("behind-proxy", json!({}));
+        let proxy = json!({ "name": "istio-proxy", "image": "istio/proxyv2:1" });
+        let spec = behind_proxy["spec"]["containers"].as_array_mut().unwrap();
+        spec.insert(0, proxy);
+        let started = behind_proxy["status"]["containerStatuses"][0]["state"].clone();
+        behind_proxy["status"]["containerStatuses"] = json!([
+            { "name": "istio-proxy", "ready": true, "restartCount": 0, "state": started },
+            { "name": "main", "ready": false, "restartCount": 4, "lastState": crashed.clone(),
+              "state": { "waiting": { "reason": "CrashLoopBackOff" } } }
+        ]);
+        let mut failed_sibling = loading("mixed", crashed.clone());
+        failed_sibling["metadata"]["name"] = json!("mixed-predictor-1");
+        failed_sibling["metadata"]["uid"] = json!("pod-mixed-1");
         let overview = Cluster {
             nodes: vec![node("gpu-1", json!({ "nvidia.com/gpu": "3" }), json!({}))],
-            pods: vec![failing, loading("loading", json!({})), loading("crashing", crashed)],
+            pods: vec![
+                failing,
+                loading("loading", json!({})),
+                loading("crashing", crashed.clone()),
+                behind_proxy,
+                loading("mixed", json!({})),
+                failed_sibling,
+            ],
             services: Some(vec![
                 service("loading", not_ready.clone()),
-                service("crashing", not_ready),
+                service("crashing", not_ready.clone()),
+                service("behind-proxy", not_ready.clone()),
+                service("mixed", not_ready),
                 service("broken", json!({
                     "conditions": [{ "type": "Ready", "status": "False" }],
                     "modelStatus": {
@@ -761,10 +956,18 @@ mod tests {
             (load.state, load.exit_code),
             (StartStepState::Running, Some(137))
         );
+        let behind_proxy = workload(&overview, "behind-proxy");
+        assert_eq!(behind_proxy.status_label, "Not Ready");
+        let load = behind_proxy.pods.as_ref().unwrap().start.last().unwrap();
+        assert_eq!(
+            (load.container.as_str(), load.state, load.exit_code),
+            ("main", StartStepState::Failed, Some(137))
+        );
+        assert_eq!(workload(&overview, "mixed").status_label, "Not Ready");
         let paused = workload(&overview, "paused");
         assert_eq!(
             (paused.status_label.as_str(), paused.health),
-            ("Stopped", wackops_domain::HealthStatus::Info)
+            ("Stopped", HealthStatus::Info)
         );
         assert_eq!(paused.pods.as_ref().unwrap().total, 0);
     }

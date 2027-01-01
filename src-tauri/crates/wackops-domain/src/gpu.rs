@@ -75,10 +75,22 @@ pub enum GpuSharing {
     Mig,
 }
 
+/// What a Pod gets when it asks for one of a resource.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GpuUnit {
+    Gpu,
+    /// Use of a GPU together with other Pods.
+    Share,
+    /// A part of a GPU with its own memory.
+    Partition,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GpuSlots {
     pub resource: String,
+    pub unit: GpuUnit,
     pub capacity: i64,
     pub allocatable: i64,
     /// `None` if not all Pods could be read.
@@ -93,6 +105,7 @@ pub struct GpuPod {
     /// The AI service that the Pod belongs to.
     pub service: Option<String>,
     pub gpus: i64,
+    pub requests: GpuCounts,
     pub ready: bool,
     pub health: HealthStatus,
     pub status_label: String,
@@ -114,13 +127,15 @@ pub struct GpuNode {
     pub target: ResourceRef,
     pub health: HealthStatus,
     pub status_label: String,
+    /// Whether the scheduler can place new Pods here.
+    pub accepts_pods: bool,
     pub model: Option<String>,
     pub family: Option<String>,
     /// Memory of one GPU.
     pub memory_mib: Option<i64>,
     pub driver_version: Option<String>,
     pub cuda_version: Option<String>,
-    /// Physical GPUs. The slots can be more if Pods share GPUs.
+    /// Physical GPUs, if known. The slots can be more if Pods share GPUs.
     pub gpu_count: Option<i64>,
     pub sharing: Option<GpuSharing>,
     pub slots: Vec<GpuSlots>,
@@ -134,8 +149,10 @@ pub struct GpuTotals {
     pub allocatable: i64,
     /// `None` if not all Pods could be read.
     pub requested: Option<i64>,
-    /// The most GPUs that one new Pod could get, because a Pod cannot use GPUs of two nodes.
+    /// The most whole GPUs that are free on one node, because a Pod cannot use GPUs of two nodes.
     pub largest_free: Option<i64>,
+    /// Free shares and partitions. More than one rarely helps a Pod, and is often refused.
+    pub free_shares: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -171,6 +188,10 @@ pub struct GpuOverview {
     pub nodes: Vec<GpuNode>,
     pub waiting: Vec<GpuPod>,
     pub workloads: Vec<GpuWorkload>,
+    /// Whether the Pods of all namespaces could be read.
+    pub pods_complete: bool,
+    /// Whether every kind of AI service that the cluster has could be read.
+    pub services_complete: bool,
     pub unread: Vec<UnreadSource>,
 }
 

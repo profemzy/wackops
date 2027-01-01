@@ -1567,6 +1567,10 @@ textarea {
 .gpu-node-facts .card-link-btn,
 .gpu-waiting .card-link-btn {
   margin-left: -10px;
+  min-width: 0;
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .gpu-section-head {
@@ -1724,6 +1728,10 @@ textarea {
   color: var(--wackops-ink-muted);
 }
 
+.gpu-node-note svg {
+  flex-shrink: 0;
+}
+
 .gpu-node-note.warning {
   display: flex;
   align-items: center;
@@ -1789,6 +1797,14 @@ textarea {
   color: var(--wackops-ink-muted);
 }
 
+.gpu-cell-sub.wrap {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-height: 1.3;
+  white-space: normal;
+}
+
 .gpu-cell-sub.danger {
   color: var(--wackops-danger-text);
 }
@@ -1811,7 +1827,7 @@ textarea {
 }
 
 .gpu-start-step.waiting {
-  background: var(--wackops-border-subtle);
+  background: var(--wackops-border-control);
 }
 
 .gpu-start-step.running {

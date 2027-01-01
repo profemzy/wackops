@@ -1048,11 +1048,11 @@ pub fn project_dynamic_object(
                 status_label = "Observed".to_string();
             }
             health = match status_label.as_str() {
-                "Ready" | "Healthy" | "Synced" | "Bound" | "Running" | "Established"
+                // KubeRay writes its states in lower case
+                "Ready" | "ready" | "Healthy" | "Synced" | "Bound" | "Running" | "Established"
                 | "Available" => HealthStatus::Healthy,
-                "Degraded" | "Failed" | "Error" | "Not Ready" | "Not Available" => {
-                    HealthStatus::Danger
-                }
+                "Degraded" | "Failed" | "failed" | "Error" | "Not Ready" | "NotReady"
+                | "Not Available" => HealthStatus::Danger,
                 "Progressing" | "Pending" | "OutOfSync" => HealthStatus::Warning,
                 _ => HealthStatus::Info,
             };
