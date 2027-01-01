@@ -50,6 +50,7 @@ describe('BlastRadiusSection', () => {
     expect(first).toHaveTextContent('The update will wait.');
     expect(within(first!).getByRole('img', { name: 'Warning' })).toBeInTheDocument();
     expect(second).toHaveTextContent('Replaces 1 Pod.');
+    expect(screen.getByRole('status')).toHaveTextContent('The update will wait.');
 
     answer(async () => ({ ...empty, warnings: ['The new Pod has to wait.'] }));
     render(<BlastRadiusSection previewId="p2" />);

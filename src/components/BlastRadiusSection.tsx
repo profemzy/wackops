@@ -60,15 +60,32 @@ export function BlastRadiusReport({
 }) {
   return (
     <>
-      <p role="status" className="blast-radius-note">
-        {!state && 'Checking...'}
-        {state?.status === 'failed' && `Could not be checked: ${state.error}`}
-        {state?.status === 'ready' && state.radius && summaryOf(state.radius)}
-      </p>
+      <div role="status">
+        <p className="blast-radius-note">
+          {!state && 'Checking...'}
+          {state?.status === 'failed' && `Could not be checked: ${state.error}`}
+          {state?.status === 'ready' && state.radius && summaryOf(state.radius)}
+        </p>
+        {state?.status === 'ready' && state.radius && <Warnings of={state.radius} />}
+      </div>
       {state?.status === 'ready' && state.radius && (
         <Result key={state.question} radius={state.radius} onSelect={onSelect} />
       )}
     </>
+  );
+}
+
+function Warnings({ of: { warnings } }: { of: BlastRadius }) {
+  if (warnings.length === 0) return null;
+  return (
+    <ul className="blast-radius-list" aria-label="Warnings">
+      {warnings.map((warning) => (
+        <li key={warning} className="loss">
+          <AlertTriangle size={14} role="img" aria-label="Warning" />
+          <span>{warning}</span>
+        </li>
+      ))}
+    </ul>
   );
 }
 
@@ -101,16 +118,6 @@ function Result({ radius, onSelect }: { radius: BlastRadius; onSelect?: (ref: Re
 
   return (
     <>
-      {radius.warnings.length > 0 && (
-        <ul className="blast-radius-list">
-          {radius.warnings.map((warning) => (
-            <li key={warning} className="loss">
-              <AlertTriangle size={14} role="img" aria-label="Warning" />
-              <span>{warning}</span>
-            </li>
-          ))}
-        </ul>
-      )}
       {radius.facts.length > 0 && (
         <ul className="blast-radius-facts">
           {radius.facts.map((fact) => (

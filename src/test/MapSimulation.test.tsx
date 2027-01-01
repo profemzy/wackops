@@ -140,5 +140,9 @@ describe('simulating a change in the Dependency Map', () => {
     answers.delete!(stopped);
     await waitFor(() => expect(screen.queryByText('Stops 1 running Pod.')).not.toBeInTheDocument());
     expect(button(/^Service web in shop, Ready$/)).toBeInTheDocument();
+    // The reason for the last change does not stay for the next one
+    fireEvent.click(button('Scale to 0'));
+    expect(screen.getByText('Checking...')).toBeInTheDocument();
+    expect(screen.queryByText(/Could not be checked/)).not.toBeInTheDocument();
   });
 });

@@ -505,6 +505,12 @@ mod tests {
                     });
                     let mut rest = vec![0; length.unwrap_or(0).saturating_sub(body.len())];
                     let _ = socket.read_exact(&mut rest).await;
+                    // A dry run of a whole manifest answers with what it got
+                    let sent = [body.as_bytes(), rest.as_slice()].concat();
+                    let sent = serde_json::from_slice::<Value>(&sent).ok().filter(|sent| {
+                        head.starts_with("PATCH ")
+                            && sent.pointer("/spec/template/spec/containers").is_some()
+                    });
                     let mut path = request.split([' ', '?']).nth(1).unwrap_or("").to_string();
                     let target = request.split(' ').nth(1).unwrap_or("");
                     for query in ["app%3Dnvidia-dcgm-exporter", "dcgm-exporter%2C"] {
@@ -520,8 +526,8 @@ mod tests {
                     let refusal = |code: u16, reason: &str| json!({ "kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Failure", "code": code, "reason": reason, "message": reason });
                     let (status, body) = if denied.contains(&path.as_str()) {
                         ("403 Forbidden", refusal(403, "Forbidden"))
-                    } else if let Some(answer) = answers.get(&path) {
-                        ("200 OK", answer.clone())
+                    } else if let Some(answer) = sent.or_else(|| answers.get(&path).cloned()) {
+                        ("200 OK", answer)
                     } else {
                         ("404 Not Found", refusal(404, "NotFound"))
                     };
@@ -1953,7 +1959,14 @@ mod tests {
 
     #[tokio::test]
     async fn a_preview_warns_if_a_restart_will_wait_for_a_gpu() {
-        let warnings = async |kind: MutationKind, keeps_gpus: bool, denied, elsewhere: bool| {
+        let deployment = |container: Value| {
+            json!({
+                "apiVersion": "apps/v1", "kind": "Deployment",
+                "metadata": { "name": "chat", "namespace": "ai", "uid": "chat" },
+                "spec": { "replicas": 1, "template": { "spec": { "containers": [container] } } }
+            })
+        };
+        let warnings = async |kind: MutationKind, yaml: Option<Value>, denied| {
             let metadata = |name: &str| json!({ "name": name, "namespace": "ai", "uid": name });
             let mut set = metadata("rs-v1");
             set["ownerReferences"] = json!([{
@@ -1965,19 +1978,16 @@ mod tests {
                 "v1",
             )];
             let mut cluster = gpu_cluster(Vec::new());
-            if elsewhere {
-                // Another namespace holds the GPU of the second node
-                cluster.nodes.push(node("gpu-2", gpus("1"), rtx_labels()));
-                pods.push(pod("payments", "fraud", "gpu-2", gpus("1")));
-            }
+            // Another namespace holds the GPU of the second node
+            cluster.nodes.push(node("gpu-2", gpus("1"), rtx_labels()));
+            pods.push(pod("payments", "fraud", "gpu-2", gpus("1")));
             let Connected {
                 engine, context, ..
             } = Cluster {
                 pods,
-                deployments: Some(vec![json!({
-                    "apiVersion": "apps/v1", "kind": "Deployment", "metadata": metadata("chat"),
-                    "spec": { "replicas": 1, "template": { "spec": { "containers": [{ "name": "main", "image": "example/app:1" }] } } }
-                })]),
+                deployments: Some(vec![deployment(
+                    json!({ "name": "main", "image": "app:1" }),
+                )]),
                 replica_sets: Some(vec![json!({ "metadata": set, "spec": { "replicas": 1 } })]),
                 denied,
                 ..cluster
@@ -1998,34 +2008,33 @@ mod tests {
                 },
                 mutation_kind: kind,
                 desired_replicas: Some(2),
-                yaml_content: None,
+                yaml_content: yaml.map(|y| y.to_string()),
                 config_map_data: None,
                 target_revision: None,
                 preview_id: None,
                 ai_attribution: None,
             };
             let preview = engine.preview_action(request).await.unwrap();
-            let id = &preview.preview_id;
-            let mut previews = engine.pending_previews.write().await;
-            previews.get_mut(id).unwrap().keeps_gpus &= keeps_gpus;
-            drop(previews);
-            let radius = engine.get_blast_radius(id).await.unwrap();
+            let radius = engine.get_blast_radius(&preview.preview_id).await.unwrap();
             radius.unwrap().warnings.join(" ")
         };
-        let waits = warnings(MutationKind::Restart, true, vec![], true).await;
+        let waits = warnings(MutationKind::Restart, None, vec![]).await;
         assert!(waits.starts_with("The update will wait"), "{waits}");
-        let more = warnings(MutationKind::Scale, true, vec![], true).await;
-        assert!(
-            more.starts_with("The new Pod needs 1 x nvidia.com/gpu"),
-            "{more}"
-        );
+        let more = warnings(MutationKind::Scale, None, vec![]).await;
+        assert!(more.starts_with("The new Pod has to wait"), "{more}");
         for path in ["/api/v1/nodes", "/api/v1/pods"] {
-            let unknown = warnings(MutationKind::Restart, true, vec![path], true).await;
+            let unknown = warnings(MutationKind::Restart, None, vec![path]).await;
             assert!(unknown.contains("It is unknown if"), "{path}: {unknown}");
         }
+        let edited = async |container| {
+            warnings(MutationKind::ApplyYaml, Some(deployment(container)), vec![]).await
+        };
+        let image = edited(json!({ "name": "main", "image": "app:2" })).await;
+        assert!(image.starts_with("The update will wait"), "{image}");
         // The new Pods can ask for fewer GPUs
-        let fewer = warnings(MutationKind::Restart, false, vec![], true).await;
-        assert_eq!(fewer, "");
+        let resources = json!({ "limits": { "cpu": "1" } });
+        let fewer = edited(json!({ "name": "main", "image": "app:2", "resources": resources }));
+        assert_eq!(fewer.await, "");
     }
 
     #[tokio::test]
