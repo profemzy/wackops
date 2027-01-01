@@ -431,13 +431,13 @@ pub fn project_dynamic_object(
                 .unwrap_or(false);
             match ready_status {
                 Some("True") => {
-                    status_label = if unschedulable {
-                        "Ready,SchedulingDisabled".to_string()
-                    } else if !pressure.is_empty() {
-                        format!("Ready,{}", pressure.join(","))
-                    } else {
-                        "Ready".to_string()
-                    };
+                    let mut parts = vec!["Ready"];
+                    // First, because narrow columns cut off the end
+                    parts.extend(pressure.iter().map(String::as_str));
+                    if unschedulable {
+                        parts.push("SchedulingDisabled");
+                    }
+                    status_label = parts.join(",");
                     health = if unschedulable || !pressure.is_empty() {
                         HealthStatus::Warning
                     } else {
@@ -1534,6 +1534,24 @@ mod tests {
             "test fixture must mirror Kubernetes List item with omitted apiVersion/kind"
         );
         obj
+    }
+
+    #[test]
+    fn a_cordoned_node_still_shows_its_pressure() {
+        let label = |pressure: &str| {
+            let node = dyn_obj_without_types(json!({
+                "metadata": { "name": "node-1", "uid": "node-1" },
+                "spec": { "unschedulable": true },
+                "status": { "conditions": [
+                    { "type": "DiskPressure", "status": pressure },
+                    { "type": "Ready", "status": "True" }
+                ] }
+            }));
+            project_dynamic_object(&ContextId::new("live"), "v1", "Node", "nodes", &node)
+                .status_label
+        };
+        assert_eq!(label("False"), "Ready,SchedulingDisabled");
+        assert_eq!(label("True"), "Ready,DiskPressure,SchedulingDisabled");
     }
 
     #[test]

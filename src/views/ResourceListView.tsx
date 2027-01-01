@@ -588,7 +588,7 @@ export function ResourceListView({
           sortable: true,
           width: '31%',
           sortValue: (r) => r.statusLabel,
-          render: (r) => <HealthBadge health={r.health} label={r.statusLabel} />,
+          render: (r) => <HealthBadge health={r.health} label={r.statusLabel} title={r.statusLabel} />,
         });
       } else if (isService) {
         compactCols.push({
@@ -669,9 +669,9 @@ export function ResourceListView({
         id: 'status',
         header: 'Status',
         sortable: true,
-        width: plural === 'nodes' ? '9%' : isPodList ? '12%' : '11%',
+        width: plural === 'nodes' ? '16%' : isPodList ? '12%' : '11%',
         sortValue: (r) => r.statusLabel,
-        render: (r) => <HealthBadge health={r.health} label={r.statusLabel} />,
+        render: (r) => <HealthBadge health={r.health} label={r.statusLabel} title={r.statusLabel} />,
       });
     }
 
@@ -736,7 +736,7 @@ export function ResourceListView({
           id: 'roles',
           header: 'Roles',
           sortable: true,
-          width: '16%',
+          width: '11%',
           sortValue: (r) => r.summaryFields['Roles'] ?? '',
           render: (r) => (
             <span title={r.summaryFields['Roles'] ?? undefined}>
@@ -749,9 +749,13 @@ export function ResourceListView({
           header: 'CPU',
           sortable: true,
           type: 'number',
-          width: '8%',
+          width: '7%',
           sortValue: (r) => parseCpuCores(r.summaryFields['CPU Capacity']),
-          render: (r) => <span className="tabular">{r.summaryFields['CPU Capacity'] ?? '-'}</span>,
+          render: (r) => (
+            <span className="tabular" title={r.summaryFields['CPU Capacity'] ?? undefined}>
+              {r.summaryFields['CPU Capacity'] ?? '-'}
+            </span>
+          ),
         },
         {
           id: 'memory',
@@ -775,9 +779,13 @@ export function ResourceListView({
           id: 'version',
           header: 'Version',
           sortable: true,
-          width: '14%',
+          width: '12%',
           sortValue: (r) => r.summaryFields['Version'] ?? '',
-          render: (r) => <span className="mono">{r.summaryFields['Version'] ?? '-'}</span>,
+          render: (r) => (
+            <span className="mono" title={r.summaryFields['Version'] ?? undefined}>
+              {r.summaryFields['Version'] ?? '-'}
+            </span>
+          ),
         },
         {
           id: 'ip',
@@ -837,8 +845,12 @@ export function ResourceListView({
           width: '12%',
           sortValue: (r) => r.summaryFields['Type'] ?? r.statusLabel,
           render: (r) => (
-            <span className="status-pill stale mono" style={{ fontSize: '0.73rem' }}>
-              {r.summaryFields['Type'] ?? r.statusLabel}
+            <span
+              className="status-pill stale mono"
+              style={{ fontSize: '0.73rem' }}
+              title={r.summaryFields['Type'] ?? r.statusLabel}
+            >
+              <span>{r.summaryFields['Type'] ?? r.statusLabel}</span>
             </span>
           ),
         },
@@ -1044,7 +1056,7 @@ export function ResourceListView({
       id: 'actions',
       header: 'Actions',
       type: 'actions',
-      width: isPodList ? '11%' : plural === 'nodes' ? '6%' : '7%',
+      width: isPodList ? '11%' : '7%',
       render: (r) => (
         <span className="row-actions-inline" onClick={(e) => e.stopPropagation()}>
           {isPodList && (

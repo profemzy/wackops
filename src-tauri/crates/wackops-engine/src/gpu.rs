@@ -728,20 +728,44 @@ mod tests {
         assert_eq!(totals.largest_free, Some(0));
     }
 
+    #[test]
+    fn the_gpu_software_of_the_demo_cluster_is_healthy() {
+        let (pods, others): (Vec<_>, Vec<_>) = crate::demo::DemoCluster::primary()
+            .resources
+            .into_iter()
+            .partition(|r| r.resource_ref.kind == "Pod");
+        let nodes: Vec<_> = others
+            .into_iter()
+            .filter(|r| r.resource_ref.kind == "Node")
+            .collect();
+        let overview =
+            build_gpu_overview(Some(&nodes), PodsRead::AllNamespaces(&pods), &[], |_| true);
+        let [software] = overview.nodes[0].platform.as_slice() else {
+            panic!("one GPU software Pod: {:?}", overview.nodes[0].platform)
+        };
+        assert_eq!(software.health, HealthStatus::Healthy);
+    }
+
     #[tokio::test]
     async fn pods_on_a_dead_node_do_not_count_as_ready() {
         // The node no longer reports, so the containers keep their last state
         let mut lost = predictor("chat", "gpu-1");
         lost["status"]["conditions"][0]["status"] = json!("False");
+        let mut plugin = daemon_pod("plugin", "nvidia-device-plugin", "gpu-1");
+        plugin["status"]["conditions"][0]["status"] = json!("False");
         let overview = Cluster {
             nodes: vec![node("gpu-1", json!({ "nvidia.com/gpu": "1" }), json!({}))],
-            pods: vec![lost],
+            pods: vec![lost, plugin],
             ..Default::default()
         }
         .overview()
         .await;
         assert!(!overview.nodes[0].pods[0].ready);
-        assert_eq!(overview.workloads[0].pods.as_ref().unwrap().ready, 0);
+        assert_eq!(overview.nodes[0].platform[0].health, HealthStatus::Warning);
+        let row = &overview.workloads[0];
+        assert_eq!(row.pods.as_ref().unwrap().ready, 0);
+        assert_eq!(row.status_label, "Running");
+        assert_eq!(row.health, HealthStatus::Warning);
     }
 
     #[tokio::test]

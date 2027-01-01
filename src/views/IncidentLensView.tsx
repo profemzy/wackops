@@ -87,7 +87,7 @@ export function IncidentLensView({
   const [search, setSearch] = useState('');
   const [nsFilter, setNsFilter] = useState('all');
   const [categoryFilter, setCategoryFilter] = useState<'all' | 'incident' | 'past' | 'hygiene'>('all');
-  /** `null` until the user opens or closes the earlier warnings. */
+  /** `null` until the user opens or closes the earlier warnings. A new filter or search resets it. */
   const [pastShown, setPastShown] = useState<boolean | null>(null);
   const [collapsedRules, setCollapsedRules] = useState<Record<string, boolean>>({});
   const searchInputRef = useRef<HTMLInputElement>(null);
@@ -260,14 +260,20 @@ export function IncidentLensView({
           aria-label="Filter incident and hygiene findings"
           placeholder="Filter by pod, rule, or namespace (/ to filter)..."
           value={search}
-          onChange={(e) => setSearch(e.target.value)}
+          onChange={(e) => {
+            setSearch(e.target.value);
+            setPastShown(null);
+          }}
         />
         {availableNamespaces.length > 1 && (
           <select
             className="select mono"
             aria-label="Filter findings by namespace"
             value={nsFilter}
-            onChange={(e) => setNsFilter(e.target.value)}
+            onChange={(e) => {
+              setNsFilter(e.target.value);
+              setPastShown(null);
+            }}
           >
             <option value="all">All namespaces ({availableNamespaces.length})</option>
             {availableNamespaces.map((ns) => (
@@ -292,7 +298,10 @@ export function IncidentLensView({
               className="segmented-btn"
               aria-pressed={categoryFilter === key}
               aria-label={shown ? `${label}, ${count}` : label}
-              onClick={() => setCategoryFilter(key)}
+              onClick={() => {
+                setCategoryFilter(key);
+                setPastShown(null);
+              }}
             >
               <span>{label}</span>
               <span className="seg-count" aria-hidden="true">

@@ -985,6 +985,7 @@ fn gpu_resources(ctx_id: &ContextId, now: DateTime<Utc>) -> Vec<ResourceSummary>
                     "resources": { "requests": { "cpu": "50m" }, "limits": { "memory": "128Mi" } } }] },
                 "status": {
                     "phase": "Running", "podIP": "10.42.3.2",
+                    "conditions": [{ "type": "Ready", "status": "True" }],
                     "containerStatuses": [{ "name": "plugin", "image": "nvcr.io/nvidia/k8s-device-plugin:v0.18.0", "ready": true, "restartCount": 0,
                         "state": { "running": { "startedAt": ago(42 * 86_400) } } }]
                 }
