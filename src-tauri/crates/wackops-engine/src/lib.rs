@@ -5265,6 +5265,38 @@ mod tests {
                 .contains("the last 2 of the 2 lines loaded in the app")
         );
 
+        // A check-up sends the counts and the findings that the interface has just read
+        let scope = NamespaceScope::AllNamespaces;
+        let overview = engine.build_home_overview(&ctx_a, gen1, &scope).await;
+        let report = engine
+            .get_incidents(&ctx_a, gen1, &scope)
+            .await
+            .data
+            .unwrap();
+        let attachments = serde_json::from_value(serde_json::json!([
+            { "kind": "clusterOverview", "scope": &scope, "overview": overview },
+            { "kind": "incidents", "findings": report.findings }
+        ]));
+        let check = engine
+            .prepare_ai_prompt(PrepareAiPromptRequest {
+                context_id: ctx_a.clone(),
+                generation: gen1,
+                task_kind: serde_json::from_value(serde_json::json!("checkCluster")).unwrap(),
+                profile_id: Some(prof.id.clone()),
+                user_prompt: "What is wrong?".into(),
+                attachments: attachments.unwrap(),
+                disabled_attachment_ids: Vec::new(),
+                scrub_network_and_pii: None,
+            })
+            .await
+            .unwrap();
+        let text = |i: usize| check.attachments[i].redacted_preview.as_str();
+        assert!(text(0).starts_with("Scope: All namespaces\nKubernetes: v"));
+        assert!(text(0).contains("\nNodes: ") && !text(0).contains("could not be read"));
+        assert!(
+            text(1).starts_with("Found: ") && text(1).contains("\nActive now:\n- [Critical] [")
+        );
+
         // A follow-up carries the conversation as the interface sends it, without secrets
         let conversation = serde_json::from_value(serde_json::json!({
             "kind": "conversation",

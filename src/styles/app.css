@@ -3532,6 +3532,10 @@ dialog::backdrop {
   gap: 10px;
 }
 
+.ai-card:focus-visible {
+  outline-offset: -2px;
+}
+
 .ai-card-header {
   display: flex;
   align-items: center;

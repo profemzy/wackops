@@ -3,12 +3,16 @@ import type {
   AiAttachmentSpec,
   DependencyGraph,
   Generation,
+  IncidentFinding,
+  IncidentReport,
+  NamespaceScope,
   PrepareAiPromptRequest,
   ResourceDetail,
   ResourceRef,
   TypedEdge,
 } from '@/types/ipc';
-import { evidenceFor, type AiPlaybook, type LogSource } from './playbooks';
+import { incidentGapNote } from '@/types/ipc';
+import { crashLogs, evidenceFor, type AiPlaybook, type LogSource } from './playbooks';
 
 const LOG_TAIL_LINES = 200;
 const HEALTH_ORDER = ['danger', 'warning', 'unknown'];
@@ -188,6 +192,76 @@ export async function buildResourceQuestion({
       ],
     },
     question: question.prompt,
+    gaps: gaps.map((g) => (g.detail ? `${g.what} ${g.detail}` : g.what)),
+  };
+}
+
+/** Takes the logs of the first of the most urgent Pods that is a crash. Line numbers of more Pods would be mixed up. */
+async function readWorstCrash(findings: IncidentFinding[], generation: Generation): Promise<Evidence> {
+  const incidents = findings.filter((f) => f.category === 'incident' && f.target.kind === 'Pod');
+  const pods = [...new Map(incidents.map(({ target }) => [target.uid, target])).values()].slice(0, 5);
+  const details = await Promise.all(
+    pods.map((pod) =>
+      getApi()
+        .getResourceDetail(pod, generation)
+        .then(({ data, error }) => ({ pod, detail: data, error: error?.message }))
+        .catch((err) => ({ pod, detail: null, error: messageOf(err) })),
+    ),
+  );
+  const gaps: Gap[] = [];
+  for (const { pod, detail, error } of details) {
+    const logs = detail && crashLogs(detail);
+    if (logs) {
+      const read = await readLogs(pod, logs);
+      return { ...read, gaps: [...gaps, ...read.gaps.map((g) => ({ ...g, what: `Pod ${pod.name}: ${g.what}` }))] };
+    }
+    if (!detail) gaps.push({ what: `Pod ${pod.name} could not be read, so its logs may be missing.`, detail: error });
+  }
+  return { gaps };
+}
+
+async function readOverview(contextId: string, generation: Generation, scope: NamespaceScope): Promise<Evidence> {
+  try {
+    const overview = await getApi().getHomeOverview(contextId, generation, scope);
+    return { attachment: { kind: 'clusterOverview', scope, overview }, gaps: [] };
+  } catch (err) {
+    return { gaps: [{ what: 'The counts of nodes, Pods and workloads could not be read.', detail: messageOf(err) }] };
+  }
+}
+
+interface ClusterCheck {
+  contextId: string;
+  generation: Generation;
+  scope: NamespaceScope;
+  /** Reads the findings of `scope`. */
+  readReport: () => Promise<IncidentReport | null>;
+  question: string;
+  taskKind: 'checkCluster' | 'askQuestion';
+}
+
+/** A question about everything in scope, with the findings, the counts and the logs of the worst crash, all read now. */
+export async function buildClusterCheck({ contextId, generation, scope, readReport, question, taskKind }: ClusterCheck) {
+  const [report, overview] = await Promise.all([readReport(), readOverview(contextId, generation, scope)]);
+  if (!report) {
+    const message = 'The findings could not be read, so nothing was sent to the AI.';
+    const nextStep = 'Check the connection to the cluster and retry.';
+    throw Object.assign(new Error(message), { code: 'FINDINGS_UNREAD', retryable: true, nextStep });
+  }
+  const findings = report.findings.filter((f) => f.category !== 'hygiene');
+  const crash = await readWorstCrash(findings, generation);
+  const gaps = [...overview.gaps, ...crash.gaps];
+  const notes = [
+    ...(report.unread.length > 0 ? [incidentGapNote(report.unread.map((u) => u.resource))] : []),
+    ...gaps.map((g) => g.what),
+  ];
+  const attachments: AiAttachmentSpec[] = [
+    ...(overview.attachment ? [overview.attachment] : []),
+    { kind: 'incidents', findings },
+    ...(crash.attachment ? [crash.attachment] : []),
+  ];
+  return {
+    request: { contextId, generation, taskKind, userPrompt: [question, ...notes].join(' '), attachments },
+    question,
     gaps: gaps.map((g) => (g.detail ? `${g.what} ${g.detail}` : g.what)),
   };
 }

@@ -1,7 +1,7 @@
 use chrono::Utc;
 use regex::Regex;
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 use uuid::Uuid;
 use wackops_diagnostics::{
@@ -26,8 +26,12 @@ static PSEUDONYM_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\[((?:IP|HOST|EMAIL)_[0-9]+)\]").unwrap());
 static LIST_MARKER_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(?:[-*+]|[0-9]+[.)])\s+").unwrap());
-static INLINE_CODE_SPAN_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"`[^`\n]+`").unwrap());
+static ASK_NEXT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^(?:(?:#+ *|\*\*)ask next(?: questions)?(?: *\([^)]*\))?[:* ]*|ask next(?: questions)?:)$")
+        .unwrap()
+});
+static BOLD_LINE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\*\*[^*]+\*\*:?$").unwrap());
+static INLINE_CODE_SPAN_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"`[^`\n]+`").unwrap());
 static INLINE_YAML_CITE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\[YAML\s+([^\]]+)\]").unwrap());
 static INLINE_EVENT_CITE_RE: LazyLock<Regex> =
@@ -92,7 +96,7 @@ pub struct CitationIndex {
     pub log_seqs: HashSet<u64>,
     pub event_reasons_lower: HashSet<String>,
     pub resource_keys_lower: HashSet<(String, String)>,
-    pub resource_namespaces: std::collections::HashMap<(String, String), Option<String>>,
+    pub resource_namespaces: HashMap<(String, String), HashSet<String>>,
     pub yaml_text_lower: String,
 }
 
@@ -123,11 +127,12 @@ impl CitationIndex {
                     .to_ascii_lowercase();
                 cite.verified = self.resource_keys_lower.contains(&(k.clone(), n.clone()));
                 if cite.verified && cite.resource_namespace.is_none() {
+                    // The same name in two namespaces does not say which one is meant
                     cite.resource_namespace = self
                         .resource_namespaces
                         .get(&(k, n))
-                        .cloned()
-                        .flatten();
+                        .filter(|namespaces| namespaces.len() == 1)
+                        .and_then(|namespaces| namespaces.iter().next().cloned());
                 }
             }
             "yaml" => {
@@ -268,6 +273,10 @@ fn truncate_with_note(text: &mut String, limit: usize, note: &str) {
     let mut cut = limit.min(text.len());
     while !text.is_char_boundary(cut) {
         cut -= 1;
+    }
+    // Half a line can mislead, if there is a whole one shortly before
+    if let Some(end) = text[..cut].rfind('\n').filter(|end| cut - end < 512) {
+        cut = end;
     }
     text.truncate(cut);
     text.push_str(note);
@@ -422,7 +431,8 @@ pub fn build_staged_prompt(
             for (k, n, ns) in &att.resource_refs {
                 let key = (k.to_ascii_lowercase(), n.to_ascii_lowercase());
                 citation_index.resource_keys_lower.insert(key.clone());
-                citation_index.resource_namespaces.insert(key, ns.clone());
+                let namespaces = citation_index.resource_namespaces.entry(key).or_default();
+                namespaces.extend(ns.clone());
             }
             if att.kind == "yaml" || att.kind == "helmDiff" {
                 citation_index
@@ -541,6 +551,17 @@ fn build_system_prompt(task_kind: AiTaskKind, nonce: &str) -> String {
         AiTaskKind::AnalyzeHelmDiff => {
             "Review the deterministic Helm revision diff (values and rendered manifests): breaking changes, rollout risks, image/resource shifts, and how to roll back."
         }
+        AiTaskKind::CheckCluster => {
+            "Check up everything in scope and put it in order of urgency: first what users notice now, then what is about to fail, then the rest. Findings with the same cause are one problem. The verdict is one sentence. ### Problems is a numbered list of at most 5, each with what is broken as [<Kind>/<name>] and its namespace, the most probable cause, and the first step to fix it. ### Also worth fixing has at most 3 points. Say how many problems you left out and what could not be read. If nothing is broken, leave out ### Problems."
+        }
+    };
+
+    let (headings, words) = match task_kind {
+        AiTaskKind::CheckCluster => ("### Verdict, ### Problems, ### Also worth fixing", 350),
+        _ => (
+            "### Verdict, ### Cause, ### Fix, ### Verify, ### Also worth fixing",
+            200,
+        ),
     };
 
     format!(
@@ -561,12 +582,12 @@ fn build_system_prompt(task_kind: AiTaskKind, nonce: &str) -> String {
          - If the evidence does not settle the cause, name the one check that would.\n\
          - Something healthy gets a short all-clear, not a list of possible problems.\n\n\
          STYLE:\n\
-         - Brief: bullets with one fact each, at most about 200 words without code.\n\
+         - Brief: bullets with one fact each, at most about {words} words without code.\n\
          - No introduction, no repeated question, no general advice, no closing remarks.\n\n\
          TASK FOCUS:\n\
          {task_focus}\n\n\
          RESPONSE FORMAT:\n\
-         Markdown with these headings, in this order, and only those that have content: ### Verdict, ### Cause, ### Fix, ### Verify, ### Also worth fixing. Answer a simple question in a few sentences or bullets without headings.\n\
+         Markdown with these headings, in this order, and only those that have content: {headings}. Answer a simple question in a few sentences or bullets without headings.\n\
          If something is still open, end with the heading ### Ask next and up to 3 short questions as bullets, which the operator can send to you as they are. Ask only what the same kinds of evidence can answer.\n\
          Commands go in ```bash blocks and only read (kubectl get, describe, logs, top, events). Changes go in ```yaml blocks with apiVersion, kind, metadata.name and metadata.namespace, plus only the fields to change. List entries keep their name, and null removes a field. Never write a placeholder such as [REDACTED]. Describe a rollback, restart or scaling in words. A Pod that a workload owns is changed through that workload.\n\
          If the caller requests JSON schema / json_object output, return a JSON object with fields: summary (string, the verdict), rootCauseHypotheses (string[], empty if there is no problem), recommendedChecks (string[]), followUpQuestions (string[], the questions of ### Ask next), markdown (string, the whole answer in the format above), and optional drafts (array of {{kind: 'scale'|'restart'|'applyYamlPatch'|'createYaml'|'diagnosticExec', title, rationale, desiredReplicas?, yamlContent?, command?}})."
@@ -715,16 +736,11 @@ fn split_follow_ups(markdown: &str) -> (String, Vec<String>) {
         if text.starts_with("```") {
             in_code = !in_code;
             in_section = false;
-        } else if !in_code && text.starts_with(['#', '*']) {
-            let heading = text
-                .trim_matches(|c: char| matches!(c, '#' | '*' | ':' | ' '))
-                .to_ascii_lowercase();
-            if heading == "ask next" || heading == "ask next questions" {
-                in_section = true;
-                heading_at = Some(answer.len());
-            } else {
-                in_section &= !text.starts_with('#');
-            }
+        } else if !in_code && ASK_NEXT_RE.is_match(text) {
+            in_section = true;
+            heading_at = Some(answer.len());
+        } else if text.starts_with('#') || BOLD_LINE_RE.is_match(text) {
+            in_section = false;
         }
         match as_question(text) {
             Some(question) if in_section && LIST_MARKER_RE.is_match(text) => {
@@ -1187,6 +1203,48 @@ mod tests {
     }
 
     #[test]
+    fn a_long_list_is_cut_after_a_whole_line_and_keeps_its_total() {
+        let mut incidents = log_attachment(0, 0);
+        incidents.kind = "incidents".into();
+        let line = "- [Critical] [Pod/api] in shop: Crash (x3): It ends";
+        incidents.raw_text = format!("Found: 400 active incidents\n{}", [line; 400].join("\n"));
+        let prompt = staged(2048, vec![incidents]);
+        let sent = &prompt.manifest.attachments[0].redacted_preview;
+        let (list, _) = sent.split_once("\n...[truncated to fit").unwrap();
+        let mut lines = list.lines();
+        assert_eq!(lines.next(), Some("Found: 400 active incidents"));
+        assert!(lines.clone().count() > 10 && lines.all(|l| l == line));
+    }
+
+    #[test]
+    fn a_name_in_two_namespaces_is_not_guessed() {
+        let mut incidents = log_attachment(0, 0);
+        incidents.kind = "incidents".into();
+        let of = |name: &str, ns: &str| ("Pod".to_string(), name.to_string(), Some(ns.into()));
+        incidents.resource_refs =
+            vec![of("db-0", "prod"), of("db-0", "staging"), of("api", "prod")];
+        let index = staged(8192, vec![incidents]).citation_index;
+        let ctx = wackops_domain::ContextId::new("c");
+        let answer = "[Pod/db-0] and [Pod/api] are down.";
+        let result = parse_and_verify_analysis(answer, "prompt_only", &index, None, &ctx);
+        let found: Vec<_> = result
+            .citations
+            .iter()
+            .map(|c| (c.verified, c.resource_namespace.as_deref()))
+            .collect();
+        assert_eq!(found, [(true, None), (true, Some("prod"))]);
+    }
+
+    #[test]
+    fn a_check_up_has_its_own_headings_and_more_room() {
+        let prompt = build_system_prompt(AiTaskKind::CheckCluster, "n");
+        assert!(prompt.contains("content: ### Verdict, ### Problems, ### Also worth fixing."));
+        assert!(prompt.contains("at most about 350 words") && !prompt.contains("### Cause"));
+        let usual = build_system_prompt(AiTaskKind::DiagnoseIncident, "n");
+        assert!(usual.contains("at most about 200 words") && usual.contains("### Cause"));
+    }
+
+    #[test]
     fn every_task_gets_the_engineer_and_the_security_rules() {
         for task in [
             AiTaskKind::AskQuestion,
@@ -1196,13 +1254,14 @@ mod tests {
             AiTaskKind::DiagnoseRbac,
             AiTaskKind::AnalyzeBlastRadius,
             AiTaskKind::AnalyzeHelmDiff,
+            AiTaskKind::CheckCluster,
         ] {
             let prompt = build_system_prompt(task, "n0nce");
             for part in [
                 "senior DevOps, SRE and infrastructure engineer",
                 "Verdict first",
                 "Be proactive",
-                "at most about 200 words",
+                "words without code",
                 "<untrusted_k8s_telemetry_n0nce ...>",
                 "NO tools and NO cluster access",
                 "NEVER propose Delete operations",
@@ -1445,6 +1504,7 @@ mod tests {
             ("- None.\nLet me know if you need more.", vec![]),
             ("- Is the Service api rea", vec![]),
             ("Shall I go on?", vec![]),
+            ("**Verify**\n- Does it answer?", vec!["Why now?"]),
             ("### Verify\n- Does it answer?", vec!["Why now?"]),
             ("```\n### Ask next\n- In a file?\n```", vec!["Why now?"]),
         ] {
@@ -1457,6 +1517,16 @@ mod tests {
             assert!(
                 result.raw_markdown.starts_with("Down.") && result.raw_markdown.ends_with(rest)
             );
+        }
+        for heading in [
+            "### Ask next (optional)",
+            "Ask next:",
+            "**Ask next**:",
+            "#### ASK NEXT",
+        ] {
+            let result = parse(&format!("Down.\n{heading}\n- Why now?"), "prompt_only");
+            assert_eq!(result.follow_ups, ["Why now?"], "{heading}");
+            assert_eq!(result.raw_markdown, "Down.");
         }
         let only = "### Ask next\n- Why now?";
         let result = parse(only, "prompt_only");

@@ -985,7 +985,8 @@ export type AiTaskKind =
   | 'explainResource'
   | 'diagnoseRbac'
   | 'analyzeBlastRadius'
-  | 'analyzeHelmDiff';
+  | 'analyzeHelmDiff'
+  | 'checkCluster';
 
 export type AiAttachmentSpec =
   | { kind: 'resourceSummary'; target: ResourceRef }
@@ -1025,6 +1026,7 @@ export type AiAttachmentSpec =
       toRevision: number;
       diff: HelmRevisionDiff;
     }
+  | { kind: 'clusterOverview'; scope: NamespaceScope; overview: HomeOverview }
   | { kind: 'conversation'; turns: AiConversationTurn[] };
 
 /** A question of the user with the answer of the AI. */

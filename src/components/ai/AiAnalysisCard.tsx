@@ -112,6 +112,11 @@ export function AiAnalysisCard({
   const [liveStatus, setLiveStatus] = useState('');
   const stillGeneratingTimerRef = useRef<number | null>(null);
   const prevStreamingRef = useRef(false);
+  const cardRef = useRef<HTMLElement>(null);
+  useEffect(() => {
+    // The card replaces the button that was pressed, so the keyboard continues here
+    if (document.activeElement === document.body) cardRef.current?.focus({ preventScroll: true });
+  }, []);
 
   // Narrator-safe, throttled lifecycle-only aria-live announcements (NEVER on streaming prose)
   useEffect(() => {
@@ -322,7 +327,7 @@ export function AiAnalysisCard({
   };
 
   return (
-    <article className="ai-card" aria-label={`AI analysis: ${title}`}>
+    <article ref={cardRef} tabIndex={-1} className="ai-card" aria-label={`AI analysis: ${title}`}>
       {/* Single polite lifecycle-only status announcer for screen readers / Narrator */}
       <div role="status" aria-live="polite" className="visually-hidden">
         {liveStatus}

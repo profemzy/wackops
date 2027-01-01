@@ -21,7 +21,8 @@ use wackops_domain::{
     ActivityEntry, AiAnswerEnd, AiAttachmentSpec, AiAuthMode, AiConnectionTestResult,
     AiContextEgressPolicy, AiContextPolicyEntry, AiModelsResult, AiProviderProfile,
     AiProviderProfileInput, AiRequestDetails, AiSettings, AiStreamEnvelope, AiStreamPayload,
-    ContextId, ErrorDetail, PrepareAiPromptRequest, PreparedPromptManifest, ResourceRef,
+    ContextId, ErrorDetail, FindingCategory, HomeOverview, IncidentFinding, NamespaceScope,
+    PrepareAiPromptRequest, PreparedPromptManifest, RequestState, ResourceRef,
 };
 
 pub(crate) const MANIFEST_TTL: Duration = Duration::from_secs(300);
@@ -757,42 +758,41 @@ impl WackOpsEngine {
                         resource_refs: vec![("Pod".into(), pod_name, Some(namespace))],
                     });
                 }
-                AiAttachmentSpec::Incidents { findings } => {
-                    let mut lines = Vec::new();
-                    let mut refs = Vec::new();
-                    let mut reasons = Vec::new();
-                    for f in findings.into_iter().take(25) {
-                        refs.push((
-                            f.target.kind.clone(),
-                            f.target.name.clone(),
-                            f.target.namespace.clone(),
-                        ));
-                        lines.push(format!(
-                            "- [{:?}] [{}/{}] {} (x{}): {}",
-                            f.severity,
-                            f.target.kind,
-                            f.target.name,
-                            f.title,
-                            f.occurrence_count,
-                            f.summary
-                        ));
-                        for ev in f.evidence.into_iter().take(4) {
-                            if ev.source.eq_ignore_ascii_case("Event") {
-                                reasons.push(ev.field.clone());
-                            }
-                            lines.push(format!("    evidence({}.{}): {}", ev.source, ev.field, ev.message));
-                        }
-                    }
+                AiAttachmentSpec::ClusterOverview { scope, overview } => {
                     att_inputs.push(ContextAttachmentInput {
-                        id: format!("incidents-{idx}"),
-                        label: format!("Active incidents ({})", refs.len()),
-                        kind: "incidents".into(),
-                        priority: 1,
-                        raw_text: lines.join("\n"),
+                        id: format!("overview-{idx}"),
+                        label: "Cluster overview".into(),
+                        kind: "overview".into(),
+                        priority: 0,
+                        raw_text: overview_text(&overview, &scope),
                         raw_json: None,
                         log_seqs: Vec::new(),
-                        event_reasons: reasons,
-                        resource_refs: refs,
+                        event_reasons: Vec::new(),
+                        resource_refs: Vec::new(),
+                    });
+                }
+                AiAttachmentSpec::Incidents { findings } => {
+                    let (raw_text, shown, found) = findings_text(&findings);
+                    let is_event = |source: &str| source.eq_ignore_ascii_case("Event");
+                    att_inputs.push(ContextAttachmentInput {
+                        id: format!("incidents-{idx}"),
+                        label: format!("Incidents ({found})"),
+                        kind: "incidents".into(),
+                        priority: 1,
+                        raw_text,
+                        raw_json: None,
+                        log_seqs: Vec::new(),
+                        event_reasons: shown
+                            .iter()
+                            .flat_map(|f| f.evidence.iter().take(MAX_EVIDENCE))
+                            .filter(|e| is_event(&e.source))
+                            .map(|e| e.field.clone())
+                            .collect(),
+                        resource_refs: shown
+                            .iter()
+                            .map(|f| &f.target)
+                            .map(|r| (r.kind.clone(), r.name.clone(), r.namespace.clone()))
+                            .collect(),
                     });
                 }
                 AiAttachmentSpec::RbacDenial {
@@ -1397,6 +1397,142 @@ impl WackOpsEngine {
     }
 }
 
+const MAX_EVIDENCE: usize = 4;
+
+/// Active incidents first, then warnings about problems that are over, and how many there are of
+/// both. Hygiene advice is not listed.
+fn findings_text(findings: &[IncidentFinding]) -> (String, Vec<&IncidentFinding>, usize) {
+    const MAX_ACTIVE: usize = 25;
+    const MAX_PAST: usize = 8;
+    /// The evidence of more incidents would take the room of other incidents.
+    const WITH_EVIDENCE: usize = 10;
+    let count = |category| findings.iter().filter(|f| f.category == category).count();
+    let (active, past) = (
+        count(FindingCategory::Incident),
+        count(FindingCategory::Past),
+    );
+    // The total comes first, because a long list is cut at its end
+    let mut lines = vec![format!(
+        "Found: {active} active incidents, {past} recent warnings about problems that are over. The most urgent come first."
+    )];
+    let mut shown = Vec::new();
+    for (category, heading, max) in [
+        (FindingCategory::Incident, "Active now:", MAX_ACTIVE),
+        (
+            FindingCategory::Past,
+            "Over, but warned about recently:",
+            MAX_PAST,
+        ),
+    ] {
+        let of_category: Vec<_> = findings.iter().filter(|f| f.category == category).collect();
+        if of_category.is_empty() {
+            continue;
+        }
+        lines.push(heading.to_string());
+        for f in of_category.iter().take(max) {
+            let namespace = f.target.namespace.as_deref().unwrap_or("<cluster>");
+            lines.push(format!(
+                "- [{:?}] [{}/{}] in {namespace}: {} (x{}): {}",
+                f.severity, f.target.kind, f.target.name, f.title, f.occurrence_count, f.summary
+            ));
+            let evidence = if shown.len() < WITH_EVIDENCE {
+                MAX_EVIDENCE
+            } else {
+                0
+            };
+            for e in f.evidence.iter().take(evidence) {
+                lines.push(format!(
+                    "    evidence({}.{}): {}",
+                    e.source, e.field, e.message
+                ));
+            }
+            shown.push(*f);
+        }
+        lines.extend(left_out(of_category.len(), max));
+    }
+    (lines.join("\n"), shown, active + past)
+}
+
+fn overview_text(overview: &HomeOverview, scope: &NamespaceScope) -> String {
+    let count = |n: Option<usize>| n.map_or("unknown".into(), |n| n.to_string());
+    let read = |name: &str, state: RequestState, text: String| match state {
+        RequestState::Live | RequestState::Refreshing => format!("{name}: {text}"),
+        RequestState::Stale => format!("{name}: {text} (old, the latest read failed)"),
+        _ => format!("{name}: could not be read"),
+    };
+    let mut lines = vec![
+        format!("Scope: {}", scope.label()),
+        format!(
+            "Kubernetes: {}",
+            overview.kubernetes_version.as_deref().unwrap_or("unknown")
+        ),
+        read(
+            "Nodes",
+            overview.nodes_state,
+            format!(
+                "{} of {} ready",
+                count(overview.nodes_ready),
+                count(overview.nodes_total)
+            ),
+        ),
+        read(
+            "Pods",
+            overview.pods_state,
+            format!(
+                "{} (running {}, pending {}, failing {}, completed {})",
+                count(overview.pods_total),
+                count(overview.pods_running),
+                count(overview.pods_pending),
+                count(overview.pods_failing),
+                count(overview.pods_succeeded)
+            ),
+        ),
+        read(
+            "Deployments",
+            overview.workloads_state,
+            format!(
+                "{} of {} degraded",
+                count(overview.workloads_degraded),
+                count(overview.workloads_total)
+            ),
+        ),
+        format!(
+            "Number of other workloads, without their health: StatefulSets {}, DaemonSets {}, CronJobs {}",
+            count(overview.statefulsets_total),
+            count(overview.daemonsets_total),
+            count(overview.cronjobs_total)
+        ),
+    ];
+    if let Some(gpus) = &overview.gpus {
+        let amount = |n: Option<i64>| n.map_or("unknown".into(), |n| n.to_string());
+        let totals = gpus.totals.as_ref();
+        lines.push(format!(
+            "GPUs: {} on {} nodes, requested {}, GPU Pods that wait for a node: {}",
+            amount(totals.map(|t| t.allocatable)),
+            gpus.gpu_nodes,
+            amount(totals.and_then(|t| t.requested)),
+            count(gpus.waiting.map(|w| w.pods))
+        ));
+        lines.push(match gpus.services {
+            Some(s) => format!("AI services: {} of {} ready", s.ready, s.total),
+            None => "AI services: not all could be read".into(),
+        });
+    }
+    if !overview.incidents_unread.is_empty() {
+        lines.push(format!(
+            "Incidents may be missing, because these could not be read: {}",
+            overview.incidents_unread.join(", ")
+        ));
+    }
+    if !overview.top_hygiene_rules.is_empty() {
+        lines.push("Most frequent hygiene advice (risks, not failures):".into());
+        for rule in &overview.top_hygiene_rules {
+            lines.push(format!("  - {} (x{})", rule.title, rule.count));
+        }
+    }
+    lines.join("\n")
+}
+
 /// Says that a list was cut, so that the AI does not take it for complete.
 fn left_out(total: usize, shown: usize) -> Option<String> {
     (total > shown).then(|| format!("  - ({} more, not listed)", total - shown))
@@ -1415,7 +1551,90 @@ fn parse_graph_node_ref(fallback_kind: &str, label: &str) -> (String, String, Op
 
 #[cfg(test)]
 mod tests {
-    use super::left_out;
+    use super::{NamespaceScope, findings_text, left_out, overview_text};
+    use serde_json::json;
+    use wackops_domain::{HomeOverview, IncidentFinding};
+
+    fn finding(category: &str, name: &str) -> IncidentFinding {
+        serde_json::from_value(json!({
+            "id": name, "category": category, "severity": "critical", "title": "Crash",
+            "summary": "It restarts", "guidance": "", "isHeuristicAdvice": false,
+            "firstSeen": null, "lastSeen": null, "occurrenceCount": 3,
+            "target": {
+                "contextId": "c", "apiVersion": "v1", "kind": "Pod", "plural": "pods",
+                "namespace": "shop", "name": name, "uid": name, "resourceVersion": null
+            },
+            "evidence": [{ "source": "Event", "field": "BackOff", "message": "m", "observedAt": null }]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn findings_say_what_is_over_and_what_is_not_listed() {
+        let mut findings = vec![finding("past", "old"), finding("hygiene", "advice")];
+        findings.extend((0..30).map(|i| finding("incident", &format!("api-{i}"))));
+        let (text, shown, found) = findings_text(&findings);
+        assert!(text.starts_with("Found: 30 active incidents, 1 recent warnings about"));
+        assert!(text.contains("\nActive now:\n- [Critical] [Pod/api-0] in shop: Crash (x3): It"));
+        assert_eq!(text.matches("evidence(").count(), 10);
+        assert!(text.contains("evidence(Event.BackOff): m"));
+        assert!(text.contains(
+            "(5 more, not listed)\nOver, but warned about recently:\n- [Critical] [Pod/old]"
+        ));
+        assert!(!text.contains("advice"));
+        assert_eq!((shown.len(), found), (26, 31));
+        assert!(
+            findings_text(&[])
+                .0
+                .starts_with("Found: 0 active incidents, 0 recent")
+        );
+    }
+
+    #[test]
+    fn an_overview_never_shows_unknown_as_a_number() {
+        let mut overview: HomeOverview = serde_json::from_value(json!({
+            "contextId": "c", "contextName": "n", "isDemo": false, "kubernetesVersion": "v1.31.0",
+            "connectionState": "live", "lastContactAt": null,
+            "nodesState": "unauthorized", "nodesTotal": 0, "nodesReady": 0,
+            "podsState": "live", "podsTotal": 9, "podsRunning": 7, "podsSucceeded": null,
+            "podsFailing": 2, "podsPending": 0,
+            "workloadsState": "stale", "workloadsTotal": 4, "workloadsDegraded": 1, "statefulsetsTotal": 6,
+            "eventsState": "live", "warningEvents": [], "recentActivity": [],
+            "incidentsUnread": ["Nodes"], "incidentCount": 1, "hygieneCount": 5,
+            "topHygieneRules": [{ "ruleKey": "r", "title": "No memory limit", "count": 5 }],
+            "gpus": null
+        }))
+        .unwrap();
+        let scope = NamespaceScope::Single {
+            namespace: "shop".into(),
+        };
+        let text = overview_text(&overview, &scope);
+        for line in [
+            "Scope: shop",
+            "Nodes: could not be read",
+            "Pods: 9 (running 7, pending 0, failing 2, completed unknown)",
+            "Deployments: 1 of 4 degraded (old, the latest read failed)",
+            "Number of other workloads, without their health: StatefulSets 6, DaemonSets unknown, CronJobs unknown",
+            "Incidents may be missing, because these could not be read: Nodes",
+            "  - No memory limit (x5)",
+        ] {
+            assert!(text.lines().any(|l| l == line), "{line}\n{text}");
+        }
+        assert!(!text.contains("GPU"));
+
+        overview.gpus = Some(
+            serde_json::from_value(json!({
+                "totals": null, "gpuNodes": 1, "units": [], "waiting": { "pods": 2, "gpus": 2 },
+                "services": { "total": 3, "ready": 1 }
+            }))
+            .unwrap(),
+        );
+        let text = overview_text(&overview, &scope);
+        assert!(text.contains(
+            "GPUs: unknown on 1 nodes, requested unknown, GPU Pods that wait for a node: 2"
+        ));
+        assert!(text.contains("AI services: 1 of 3 ready"));
+    }
 
     #[test]
     fn a_cut_list_says_how_much_is_missing() {

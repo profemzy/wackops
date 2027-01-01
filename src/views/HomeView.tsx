@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   ArrowRight,
   Box,
+  BrainCircuit,
   CheckCircle2,
   Layers,
   Server,
@@ -34,6 +35,8 @@ interface HomeViewProps {
   onSync: () => void;
   onEnableDemo: () => void;
   onSelectResource: (ref: ResourceRef) => void;
+  /** Only if the AI can be used. */
+  onCheckCluster?: () => void;
   onOverviewLoaded?: (overview: HomeOverview) => void;
   onFreshness: (
     contextId: string,
@@ -132,6 +135,7 @@ export function HomeView({
   onSync,
   onEnableDemo,
   onSelectResource,
+  onCheckCluster,
   onOverviewLoaded,
   onFreshness,
 }: HomeViewProps) {
@@ -290,6 +294,14 @@ export function HomeView({
             </span>
           </p>
         </div>
+        {onCheckCluster && contacted && (
+          <div className="toolbar-row">
+            <button type="button" className="btn btn-ai" onClick={onCheckCluster}>
+              <BrainCircuit size={14} aria-hidden="true" />
+              {scope.kind === 'single' ? 'Check Namespace' : 'Check Cluster'}
+            </button>
+          </div>
+        )}
       </div>
 
       <RequestStateBanner

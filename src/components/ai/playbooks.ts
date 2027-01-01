@@ -68,6 +68,11 @@ function crashedContainer(detail: ResourceDetail): ContainerSummary | undefined 
   );
 }
 
+/** The logs of the run that crashed, if there is one. */
+export function crashLogs(detail: ResourceDetail): LogSource | undefined {
+  return crashedContainer(detail) && podLogs(detail);
+}
+
 /** The logs that say most about the current state of a Pod: those of the run that failed, if there is one. */
 export function podLogs(detail: ResourceDetail): LogSource | undefined {
   const { containers } = detail.summary;

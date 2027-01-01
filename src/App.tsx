@@ -244,6 +244,7 @@ export function App() {
   const [aiProfiles, setAiProfiles] = useState<AiProviderProfile[]>([]);
   const [aiContextPolicies, setAiContextPolicies] = useState<AiContextPolicyEntry[]>([]);
   const [inspectorAiTrigger, setInspectorAiTrigger] = useState<InspectorAiTrigger | null>(null);
+  const [clusterCheckRequested, setClusterCheckRequested] = useState(false);
   const [externalRbacDenial, setExternalRbacDenial] = useState<ExternalRbacDenialTrigger | null>(null);
   const aiTriggerSeqRef = useRef(0);
   const aiStreamCtrlRef = useRef<{ streaming: boolean; stop: () => void }>({
@@ -1036,6 +1037,11 @@ export function App() {
     n.toLowerCase().includes(nsFilter.trim().toLowerCase()),
   );
 
+  const requestClusterCheck = () => {
+    handleNavigate('incidents');
+    setClusterCheckRequested(true);
+  };
+
   const triggerExplainIncident = useCallback((finding: IncidentFinding) => {
     setSelectedResource(finding.target);
     setRequestedInspectorTab('ai');
@@ -1544,6 +1550,7 @@ export function App() {
                 onSync={() => activeContext && void syncContextNow(activeContext.id, true)}
                 onEnableDemo={() => void handleEnableDemo()}
                 onSelectResource={handleOpenResource}
+                onCheckCluster={aiAvailability === 'ready' ? requestClusterCheck : undefined}
                 onOverviewLoaded={handleOverviewLoaded}
                 onFreshness={reportContextFreshness}
               />
@@ -1631,6 +1638,8 @@ export function App() {
                 selectedUid={selectedResource?.uid ?? null}
                 aiAvailability={aiAvailability}
                 onSelectResource={setSelectedResource}
+                checkRequested={clusterCheckRequested}
+                onCheckHandled={() => setClusterCheckRequested(false)}
                 onExplainIncident={triggerExplainIncident}
                 onPreviewMutation={(req) => void handlePreviewMutation(req)}
                 onOpenAiSettings={() => handleNavigate('settings')}

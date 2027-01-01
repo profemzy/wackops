@@ -1,7 +1,8 @@
 import { describe, expect, it, afterEach, vi } from 'vitest';
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { App } from '@/App';
 import { resetApiClient, setApiClientForTesting, type WackOpsApi } from '@/api/client';
+import { HomeView } from '@/views/HomeView';
 import type {
   ContextInfo,
   HomeOverview,
@@ -635,6 +636,78 @@ describe('WackOps UI truthfulness and safety invariants', () => {
     expect(asked.attachments).toContainEqual(
       expect.objectContaining({ kind: 'topologyNeighborhood', upstream: [expect.objectContaining({ id: 'e' })] }),
     );
+  });
+
+  it('checks the cluster from Home with one click, and not again when Incident Lens is opened later', async () => {
+    const api = buildMockApi({ offline: false });
+    const settings = await api.getAiSettings();
+    const profile = await api.saveAiProfile({ name: 'Local', model: 'm' } as Parameters<WackOpsApi['saveAiProfile']>[0]);
+    const { getIncidents } = api;
+    let loaded = () => {};
+    const prepareAiPrompt = vi.fn(async (_req: PrepareAiPromptRequest) => new Promise<never>(() => {}));
+    Object.assign(api, {
+      getAiSettings: async () => ({ ...settings, enabled: true }),
+      listAiProfiles: async () => [profile],
+      prepareAiPrompt,
+      getIncidents: async (...args: Parameters<WackOpsApi['getIncidents']>) => {
+        await new Promise<void>((resolve) => (loaded = resolve));
+        return getIncidents(...args);
+      },
+    });
+    setApiClientForTesting(api);
+    render(<App />);
+    const go = (name: string | RegExp) => fireEvent.click(screen.getByRole('button', { name }));
+    await screen.findByRole('button', { name: 'Check Cluster' });
+    go('Check Cluster');
+    await screen.findByRole('button', { name: /Re-analyze/ });
+    expect(prepareAiPrompt).not.toHaveBeenCalled();
+    await act(async () => loaded());
+    await waitFor(() => expect(prepareAiPrompt).toHaveBeenCalledTimes(1));
+    expect(prepareAiPrompt.mock.calls[0]![0]).toMatchObject({ taskKind: 'checkCluster' });
+
+    for (const leaveEarly of [false, true]) {
+      go(/^Home/);
+      if (leaveEarly) {
+        await screen.findByRole('button', { name: 'Check Cluster' });
+        go('Check Cluster');
+        go(/^Home/);
+      }
+      fireEvent.click(screen.getAllByRole('button', { name: /^Incident Lens/ })[0]!);
+      await act(async () => loaded());
+      await screen.findByRole('button', { name: 'Check Cluster' });
+      expect(prepareAiPrompt).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it('offers the check-up on Home only with contact to the cluster, and names its scope', async () => {
+    const show = async (api: WackOpsApi, scope: NamespaceScope) => {
+      cleanup();
+      setApiClientForTesting(api);
+      const noop = () => {};
+      const context = (await api.listContexts())[0]!;
+      const onFreshness = vi.fn();
+      render(
+        <HomeView
+          context={context}
+          generation={1}
+          scope={scope}
+          syncing={false}
+          onNavigate={noop}
+          onSync={noop}
+          onEnableDemo={noop}
+          onSelectResource={noop}
+          onCheckCluster={noop}
+          onFreshness={onFreshness}
+        />,
+      );
+      await waitFor(() => expect(onFreshness).toHaveBeenCalled());
+    };
+    await show(buildMockApi(), { kind: 'allNamespaces' });
+    await screen.findByRole('button', { name: 'Check Cluster' });
+    await show(buildMockApi(), { kind: 'single', namespace: 'payments' });
+    await screen.findByRole('button', { name: 'Check Namespace' });
+    await show(buildMockApi({ offline: true }), { kind: 'allNamespaces' });
+    expect(screen.queryByRole('button', { name: /^Check / })).not.toBeInTheDocument();
   });
 
   it('asks about a denied request once, and not again when the RBAC view is opened later', async () => {

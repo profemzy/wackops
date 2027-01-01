@@ -5,6 +5,7 @@ import { HealthBadge } from '@/components/StatusBadge';
 import { RequestStateBanner } from '@/components/RequestStateBanner';
 import { AiContextManifest } from '@/components/ai/AiContextManifest';
 import { AiAnalysisCard } from '@/components/ai/AiAnalysisCard';
+import { buildClusterCheck } from '@/components/ai/evidence';
 import { AiConversation } from '@/components/ai/AiConversation';
 import { useAiSession } from '@/components/ai/useAiSession';
 import type {
@@ -17,7 +18,6 @@ import type {
   IncidentReport,
   MutationRequest,
   NamespaceScope,
-  PrepareAiPromptRequest,
   RequestState,
   ResourceRef,
 } from '@/types/ipc';
@@ -30,6 +30,9 @@ interface IncidentLensViewProps {
   scope: NamespaceScope;
   selectedUid?: string | null;
   aiAvailability?: AiAvailability;
+  /** Starts the check-up. */
+  checkRequested?: boolean;
+  onCheckHandled?: () => void;
   onSelectResource: (ref: ResourceRef) => void;
   onExplainIncident?: (finding: IncidentFinding) => void;
   onPreviewMutation?: (req: MutationRequest) => void;
@@ -74,6 +77,8 @@ export function IncidentLensView({
   scope,
   selectedUid = null,
   aiAvailability = 'unconfigured',
+  checkRequested = false,
+  onCheckHandled,
   onSelectResource,
   onExplainIncident,
   onPreviewMutation,
@@ -112,41 +117,60 @@ export function IncidentLensView({
   }, []);
 
   const seqRef = useRef(0);
-  const prevCtxRef = useRef<string | null>(null);
-  const load = async () => {
+  const prevKeyRef = useRef<string | null>(null);
+  const loadingRef = useRef<Promise<IncidentReport | null> | null>(null);
+  const read = async (): Promise<IncidentReport | null> => {
     if (!context) {
       setReport(null);
-      return;
+      return null;
     }
     const targetCtxId = context.id;
+    const key = `${targetCtxId}\n${scope.kind}\n${scopeLabel(scope)}`;
     const seq = ++seqRef.current;
-    if (prevCtxRef.current !== targetCtxId) {
-      prevCtxRef.current = targetCtxId;
-      setReport(null);
-    }
-    setState('loading');
+    const isRefresh = prevKeyRef.current === key && report !== null;
+    prevKeyRef.current = key;
+    // The findings of another cluster or scope must not be shown as those of this one
+    if (!isRefresh) setReport(null);
+    setState(isRefresh ? 'refreshing' : 'loading');
     setError(null);
     try {
       const res = await getApi().getIncidents(targetCtxId, generation, scope);
-      if (seq !== seqRef.current || res.contextId !== targetCtxId) return;
-      setState(res.state);
-      setError(res.error);
-      setReport(res.data);
-      onFreshness?.(targetCtxId, res.state, res.lastSuccessAt, res.error);
+      if (res.contextId !== targetCtxId) return null;
+      if (seq === seqRef.current) {
+        setState(res.state);
+        setError(res.error);
+        setReport(res.data);
+        onFreshness?.(targetCtxId, res.state, res.lastSuccessAt, res.error);
+      }
+      // Findings of an earlier read would reach the AI as if they were true now
+      return res.state === 'live' ? res.data : null;
     } catch (err) {
-      if (seq !== seqRef.current) return;
-      setReport(null);
-      setState('error');
-      setError({
-        code: 'INCIDENTS_ERROR',
-        message: String(err),
-        httpStatus: null,
-        retryable: true,
-        nextStep: 'Retry incident analysis.',
-        correlationId: 'local',
-      });
+      if (seq === seqRef.current) {
+        setReport(null);
+        setState('error');
+        setError({
+          code: 'INCIDENTS_ERROR',
+          message: String(err),
+          httpStatus: null,
+          retryable: true,
+          nextStep: 'Retry incident analysis.',
+          correlationId: 'local',
+        });
+      }
+      return null;
     }
   };
+  const load = () => {
+    const loading = read();
+    loadingRef.current = loading;
+    void loading.finally(() => {
+      if (loadingRef.current === loading) loadingRef.current = null;
+    });
+    return loading;
+  };
+  // A retry must read with the current connection, not with that of the first try
+  const loadRef = useRef(load);
+  loadRef.current = load;
 
   useEffect(() => {
     void load();
@@ -206,17 +230,33 @@ export function IncidentLensView({
   const totalHygiene = findings.filter((f) => f.category === 'hygiene').length;
 
   const gapNote = unread.length > 0 ? incidentGapNote(unread.map((u) => u.resource)) : null;
-  const askAboutIncidents = (question: string, followsUp = false) => {
+  const askAboutCluster = (question: string, followsUp = false) => {
     if (!context) return;
-    const request: PrepareAiPromptRequest = {
-      contextId: context.id,
-      generation: effectiveAiGen,
-      taskKind: followsUp ? 'askQuestion' : 'diagnoseIncident',
-      userPrompt: [question, gapNote].filter(Boolean).join(' '),
-      attachments: [{ kind: 'incidents', findings: incidents }],
-    };
-    void aiSession.prepare(async () => ({ request, gaps: [], question }), { mode: followsUp ? 'followUp' : 'new' });
+    void aiSession.prepare(
+      (current) =>
+        buildClusterCheck({
+          contextId: context.id,
+          generation: current,
+          scope,
+          readReport: () => loadingRef.current ?? loadRef.current(),
+          question,
+          taskKind: followsUp ? 'askQuestion' : 'checkCluster',
+        }),
+      { mode: followsUp ? 'followUp' : 'new' },
+    );
   };
+  const checkCluster = () =>
+    askAboutCluster(
+      `Check up ${scope.kind === 'single' ? `the namespace ${scope.namespace}` : 'the cluster'}: what is wrong, what is most urgent, and how do I fix it?`,
+    );
+
+  // Home asks for the check-up
+  useEffect(() => {
+    if (!checkRequested) return;
+    onCheckHandled?.();
+    if (aiReady) checkCluster();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [checkRequested]);
 
   const toggleRule = (rule: string) => {
     setCollapsedRules((prev) => ({ ...prev, [rule]: !prev[rule] }));
@@ -238,19 +278,15 @@ export function IncidentLensView({
           </p>
         </div>
         <div className="toolbar-row">
-          {aiReady && shown && totalIncidents > 0 && context && (
+          {aiReady && shown && context && (
             <button
               type="button"
               className="btn btn-ai"
               disabled={aiSession.state.preparing || aiSession.state.streaming}
-              onClick={() =>
-                askAboutIncidents(
-                  `Synthesize the ${incidents.length} active runtime incident(s) in ${scopeLabel(scope)}, group correlated failures, and prioritize safe investigation steps.`,
-                )
-              }
+              onClick={checkCluster}
             >
               <BrainCircuit size={14} aria-hidden="true" />
-              Synthesize Incidents
+              {scope.kind === 'single' ? 'Check Namespace' : 'Check Cluster'}
             </button>
           )}
           <button type="button" className="btn" onClick={() => void load()} disabled={!context}>
@@ -342,6 +378,27 @@ export function IncidentLensView({
         </div>
       )}
 
+      {aiReady && (
+        <div className="ai-preparing">
+          <span role="status">{aiSession.state.preparing && 'Reading what the answer needs...'}</span>
+          {aiSession.state.preparing && (
+            <button type="button" className="btn btn-quiet" onClick={() => void aiSession.cancelQuestion()}>
+              Cancel
+            </button>
+          )}
+        </div>
+      )}
+
+      {aiSession.state.gaps.length > 0 && (
+        <div className="state-banner warning" role="status">
+          <ul className="ai-gaps" aria-label="Missing from this question">
+            {aiSession.state.gaps.map((gap) => (
+              <li key={gap}>{gap}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+
       {aiReady && <AiConversation turns={aiSession.state.turns} onStartOver={() => void aiSession.clear()} />}
 
       {aiReady &&
@@ -367,7 +424,7 @@ export function IncidentLensView({
           aiSession.state.streamText ||
           aiSession.state.errorDetail) && (
           <AiAnalysisCard
-            title={`Incident Synthesis (${scopeLabel(scope)})`}
+            title={`Check-up (${scopeLabel(scope)})`}
             question={aiSession.state.turns.length > 0 ? aiSession.state.question : null}
             modelLabel={aiSession.state.manifest?.model}
             endpointHost={aiSession.state.manifest?.endpointHost}
@@ -386,15 +443,26 @@ export function IncidentLensView({
             onStop={() => void aiSession.stopStream()}
             onRegenerate={() => void aiSession.regenerate()}
             onClear={() => void aiSession.clear()}
-            onAsk={(question) => askAboutIncidents(question, true)}
+            onAsk={(question) => askAboutCluster(question, true)}
             onClickCitation={(cite: AiCitation) => {
-              if (cite.kind === 'resource' && cite.resourceKind && cite.resourceName) {
-                const match = findings.find(
-                  (f) =>
-                    f.target.kind.toLowerCase() === cite.resourceKind?.toLowerCase() &&
-                    f.target.name.toLowerCase() === cite.resourceName?.toLowerCase(),
-                );
-                if (match) onSelectResource(match.target);
+              const logs = aiSession.lastRequest()?.attachments.find((a) => a.kind === 'podLogs');
+              const [kind, name, namespace] =
+                cite.kind === 'log' && logs
+                  ? ['Pod', logs.podName, logs.namespace]
+                  : [cite.resourceKind, cite.resourceName, cite.resourceNamespace];
+              if (!kind || !name) return;
+              const same = (a: string | null, b: string) => a?.toLowerCase() === b.toLowerCase();
+              const targets = findings
+                .map((f) => f.target)
+                .filter((t) => same(t.kind, kind) && same(t.name, name) && (!namespace || same(t.namespace, namespace)));
+              if (new Set(targets.map((t) => t.namespace)).size === 1) {
+                onSelectResource(targets[0]!);
+              } else if (targets.length > 1) {
+                // The answer does not say which one it means, so show them all
+                setNsFilter('all');
+                setCategoryFilter('all');
+                setSearch(name);
+                searchInputRef.current?.focus();
               }
             }}
             onPreviewDraftMutation={

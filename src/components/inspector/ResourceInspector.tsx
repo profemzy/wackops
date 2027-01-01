@@ -150,6 +150,7 @@ export function ResourceInspector({
   const aiSession = useAiSession(target?.contextId ?? null, effectiveAiGen);
   const [aiPromptInput, setAiPromptInput] = useState('');
   const [aiAsked, setAiAsked] = useState<AskedQuestion | null>(null);
+  const aiBoxRef = useRef<HTMLTextAreaElement>(null);
   const [citedLogs, setCitedLogs] = useState<(LogSource & { jump: number }) | null>(null);
   const [splitEvidence, setSplitEvidence] = useState(false);
   const [splitEvidenceTab, setSplitEvidenceTab] = useState<'logs' | 'yaml' | 'events'>('yaml');
@@ -429,9 +430,14 @@ export function ResourceInspector({
     if (aiAsked?.question.prompt === prompt) askResource(aiAsked);
     else askFollowUp(prompt);
   };
+  const cancelQuestion = () => {
+    void aiSession.cancelQuestion();
+    aiBoxRef.current?.focus();
+  };
   const startOver = () => {
     setAiAsked(null);
     void aiSession.clear();
+    aiBoxRef.current?.focus();
   };
   const aiBusy = aiSession.state.preparing || aiSession.state.streaming;
 
@@ -1502,6 +1508,7 @@ export function ResourceInspector({
 
                 <div style={{ display: 'flex', gap: 6 }}>
                   <textarea
+                    ref={aiBoxRef}
                     className="input"
                     rows={aiPromptInput.length > 110 ? 5 : 2}
                     style={{ flex: 1, resize: 'vertical', fontSize: '0.8rem' }}
@@ -1534,7 +1541,7 @@ export function ResourceInspector({
                 <div className="ai-preparing">
                   <span role="status">{aiSession.state.preparing && 'Reading what the answer needs...'}</span>
                   {aiSession.state.preparing && (
-                    <button type="button" className="btn btn-quiet" onClick={() => void aiSession.cancelQuestion()}>
+                    <button type="button" className="btn btn-quiet" onClick={cancelQuestion}>
                       Cancel
                     </button>
                   )}
@@ -1564,7 +1571,7 @@ export function ResourceInspector({
                     onSend={() =>
                       aiSession.state.manifest && void aiSession.sendManifest(aiSession.state.manifest)
                     }
-                    onCancel={() => void aiSession.cancelQuestion()}
+                    onCancel={cancelQuestion}
                   />
                 )}
 
