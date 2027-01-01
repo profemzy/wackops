@@ -7,7 +7,7 @@ use wackops_domain::{
     StartStepState,
 };
 
-fn is_gpu_resource(name: &str) -> bool {
+pub fn is_gpu_resource(name: &str) -> bool {
     matches!(
         name,
         "nvidia.com/gpu"
@@ -129,7 +129,7 @@ fn is_sidecar(init_container: &Value) -> bool {
 
 /// Kubernetes reserves the larger of what the containers need together and what any init container
 /// needs. Init containers that keep running (sidecars) count toward both.
-fn pod_requests(data: &Value) -> GpuCounts {
+pub fn pod_requests(data: &Value) -> GpuCounts {
     let mut running = GpuCounts::new();
     let mut peak = GpuCounts::new();
     for c in containers(data, "initContainers") {

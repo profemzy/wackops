@@ -5,6 +5,7 @@ pub mod gpu_live;
 pub mod helm;
 mod keda;
 pub mod kubeconfig;
+mod kueue;
 pub mod projection;
 mod relations;
 

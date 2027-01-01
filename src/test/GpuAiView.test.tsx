@@ -21,6 +21,8 @@ const empty: GpuOverview = {
   nodes: [],
   waiting: [],
   workloads: [],
+  queues: [],
+  queued: [],
   podsComplete: true,
   servicesComplete: true,
   unread: [],
@@ -162,6 +164,40 @@ describe('GPU & AI view', () => {
     expect(owned).toHaveTextContent('Managed by Argo CD: models');
     expect(within(owned).getByTitle(/^Managed by Argo CD: models\. Argo CD can undo a live change/)).toBeInTheDocument();
     expect(screen.getByText('embeddings').closest('tr')).not.toHaveTextContent('Managed by');
+  });
+
+  it('shows the queues of Kueue and what waits in them', async () => {
+    const queue = {
+      target: ref('ClusterQueue', 'research'),
+      health: 'healthy' as const,
+      statusLabel: 'Active',
+      quotas: [{ resource: 'nvidia.com/gpu', quota: 8, used: 9, borrowed: 1 }],
+      cohort: 'lab',
+      waiting: 2,
+      admitted: 3,
+      problem: null,
+    };
+    const held = {
+      ...queue,
+      target: ref('ClusterQueue', 'held'),
+      quotas: [{ resource: 'nvidia.com/gpu', quota: 4, used: null, borrowed: 0 }],
+      cohort: null,
+      waiting: null,
+      admitted: null,
+      problem: 'It is stopped.',
+    };
+    const train = { target: ref('Workload', 'job-train'), owner: 'Job train', requests: { 'nvidia.com/gpu': 4 }, queue: 'team-a', reason: 'not enough quota' };
+    const bare = { target: ref('Workload', 'bare'), owner: null, requests: { 'nvidia.com/gpu': 1 }, queue: null, reason: null };
+    const { onSelectResource } = show({ ...empty, queues: [queue, held], queued: [train, bare] });
+    const queues = within(await screen.findByRole('list', { name: 'GPU queues' })).getAllByRole('listitem');
+    expect(queues[0]).toHaveTextContent('researchActive9 of 8 × nvidia.com/gpu in use, 1 borrowed2 waiting, 3 admitted. Shares quota in cohort lab.');
+    expect(queues[1]).toHaveTextContent('heldActiveunknown of 4 × nvidia.com/gpu in useIt is stopped. Unknown waiting, unknown admitted.');
+    const waiting = within(screen.getByRole('list', { name: 'Waiting in a queue' })).getAllByRole('listitem');
+    expect(waiting[0]).toHaveTextContent('ai/job-trainwaits in queue team-a for 4 × nvidia.com/gpu (Job train)not enough quota');
+    expect(waiting[1]).toHaveTextContent('ai/barewaits for 1 × nvidia.com/gpuKueue has not given a reason yet.');
+    fireEvent.click(screen.getByRole('button', { name: 'research' }));
+    fireEvent.click(screen.getByRole('button', { name: 'ai/job-train' }));
+    expect(onSelectResource.mock.calls.map(([target]) => target.name)).toEqual(['research', 'job-train']);
   });
 
   it('shows what KEDA does with a workload', async () => {

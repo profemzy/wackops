@@ -1,5 +1,6 @@
 use crate::gpu::{condition, node_facts, pod_facts, service_facts, template_facts};
 use crate::keda::{scaler_facts, scaler_status};
+use crate::kueue::{cluster_queue, queue_status, workload};
 use chrono::{DateTime, Utc};
 use kube::api::DynamicObject;
 use serde_json::{Value, json};
@@ -1021,6 +1022,19 @@ pub fn project_dynamic_object(
             } else {
                 HealthStatus::Warning
             };
+        }
+        "ClusterQueue" | "LocalQueue" | "Workload"
+            if api_version.starts_with("kueue.x-k8s.io/") =>
+        {
+            let (label, state_health, facts) = match kind.as_str() {
+                "ClusterQueue" => cluster_queue(data),
+                "Workload" => workload(data),
+                _ => {
+                    let (label, state_health) = queue_status(data);
+                    (label, state_health, None)
+                }
+            };
+            (status_label, health, gpu) = (label.to_string(), state_health, facts);
         }
         "ScaledObject" if api_version.starts_with("keda.sh/") => {
             let facts = scaler_facts(data, &annotations);

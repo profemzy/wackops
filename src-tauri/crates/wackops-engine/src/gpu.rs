@@ -7,7 +7,7 @@ use wackops_domain::{
     UnreadSource,
 };
 use wackops_graph::{
-    PodsRead, add_scaling, build_gpu_overview, describe_gpu_node, describe_gpu_pod,
+    PodsRead, add_queues, add_scaling, build_gpu_overview, describe_gpu_node, describe_gpu_pod,
 };
 use wackops_kube::KubeError;
 use wackops_kube::client::{get_resource_summary, list_pods_on_node};
@@ -30,8 +30,25 @@ fn is_scaler(kind: &ApiResourceDescriptor) -> bool {
     (kind.group.as_str(), kind.kind.as_str()) == ("keda.sh", "ScaledObject")
 }
 
+fn is_queueing(kind: &ApiResourceDescriptor) -> bool {
+    kind.group == "kueue.x-k8s.io" && matches!(kind.kind.as_str(), "ClusterQueue" | "Workload")
+}
+
 fn is_scaled(kind: &ApiResourceDescriptor) -> bool {
     kind.group == "apps" && matches!(kind.kind.as_str(), "Deployment" | "StatefulSet")
+}
+
+/// Objects in scope that the cluster may not know, next to Nodes and Pods.
+#[derive(Default)]
+struct AiObjects {
+    services: Vec<ResourceSummary>,
+    unread_services: Vec<UnreadSource>,
+    /// KEDA ScaledObjects, and the Deployments and StatefulSets that they can scale.
+    scalers: Vec<ResourceSummary>,
+    scaled: Vec<ResourceSummary>,
+    /// Kueue ClusterQueues and Workloads.
+    queues: Vec<ResourceSummary>,
+    unread: Vec<UnreadSource>,
 }
 
 impl WackOpsEngine {
@@ -43,7 +60,7 @@ impl WackOpsEngine {
     ) -> ScopedResponse<GpuOverview> {
         let start = Instant::now();
         let all = NamespaceScope::AllNamespaces;
-        let (nodes, pods, (services, unread_services, (scalers, workloads, unread_scaling))) = tokio::join!(
+        let (nodes, pods, found) = tokio::join!(
             self.list_resources(
                 context_id,
                 generation,
@@ -53,29 +70,7 @@ impl WackOpsEngine {
             ),
             // A GPU can be held from any namespace
             self.list_resources(context_id, generation, "pods", Some("v1"), &all),
-            async {
-                let kinds = self.list_api_resources(context_id, generation).await;
-                let Some(kinds) = kinds.data else {
-                    let unread = vec![unread("AI services", kinds.error)];
-                    return (Vec::new(), unread, Default::default());
-                };
-                let list = async |is_wanted: fn(&ApiResourceDescriptor) -> bool| {
-                    let wanted = kinds.iter().filter(|d| is_wanted(d));
-                    self.list_installed(wanted, context_id, generation, scope)
-                        .await
-                };
-                let scaling = async {
-                    let (scalers, mut failed) = list(is_scaler).await;
-                    if scalers.is_empty() {
-                        return (scalers, Vec::new(), failed);
-                    }
-                    let (workloads, unread) = list(is_scaled).await;
-                    failed.extend(unread);
-                    (scalers, workloads, failed)
-                };
-                let ((services, failed), scaling) = tokio::join!(list(is_ai_service), scaling);
-                (services, failed, scaling)
-            },
+            self.read_ai_objects(context_id, generation, scope),
         );
         // Without access to all namespaces, the one in scope still shows its own workloads
         let scoped_pods = match scope {
@@ -91,10 +86,18 @@ impl WackOpsEngine {
             (None, Some(Some(pods))) => PodsRead::Partial(pods),
             _ => PodsRead::Unread,
         };
-        let mut overview = build_gpu_overview(nodes.data.as_deref(), read, &services, |pod| {
-            scope.matches_namespace(pod.resource_ref.namespace.as_deref())
-        });
-        add_scaling(&mut overview, read, &services, &scalers, &workloads);
+        let mut overview =
+            build_gpu_overview(nodes.data.as_deref(), read, &found.services, |pod| {
+                scope.matches_namespace(pod.resource_ref.namespace.as_deref())
+            });
+        add_scaling(
+            &mut overview,
+            read,
+            &found.services,
+            &found.scalers,
+            &found.scaled,
+        );
+        add_queues(&mut overview, &found.queues);
         if !is_current(nodes.state) {
             overview.unread.push(unread("Nodes", nodes.error.clone()));
         }
@@ -106,9 +109,9 @@ impl WackOpsEngine {
             overview.unread.push(unread(name, pods.error.clone()));
             overview.pods_complete = false;
         }
-        overview.services_complete = unread_services.is_empty();
-        overview.unread.extend(unread_services);
-        overview.unread.extend(unread_scaling);
+        overview.services_complete = found.unread_services.is_empty();
+        overview.unread.extend(found.unread_services);
+        overview.unread.extend(found.unread);
 
         let duration_ms = start.elapsed().as_millis() as u64;
         let pods: &Listed = scoped_pods.as_ref().unwrap_or(&pods);
@@ -132,6 +135,46 @@ impl WackOpsEngine {
             pods.last_success_at,
             duration_ms,
         )
+    }
+
+    async fn read_ai_objects(
+        &self,
+        context_id: &ContextId,
+        generation: Generation,
+        scope: &NamespaceScope,
+    ) -> AiObjects {
+        let kinds = self.list_api_resources(context_id, generation).await;
+        let Some(kinds) = kinds.data else {
+            return AiObjects {
+                unread_services: vec![unread("AI services", kinds.error)],
+                ..Default::default()
+            };
+        };
+        let list = async |is_wanted: fn(&ApiResourceDescriptor) -> bool| {
+            let wanted = kinds.iter().filter(|d| is_wanted(d));
+            self.list_installed(wanted, context_id, generation, scope)
+                .await
+        };
+        let scaling = async {
+            let (scalers, mut failed) = list(is_scaler).await;
+            if scalers.is_empty() {
+                return (scalers, Vec::new(), failed);
+            }
+            let (scaled, unread) = list(is_scaled).await;
+            failed.extend(unread);
+            (scalers, scaled, failed)
+        };
+        let ((services, unread_services), (scalers, scaled, mut unread), (queues, unread_queues)) =
+            tokio::join!(list(is_ai_service), scaling, list(is_queueing));
+        unread.extend(unread_queues);
+        AiObjects {
+            services,
+            unread_services,
+            scalers,
+            scaled,
+            queues,
+            unread,
+        }
     }
 
     /// GPUs of one Node, or the ones that a Pod uses.
@@ -294,6 +337,10 @@ impl WackOpsEngine {
         scope: &NamespaceScope,
     ) -> (Vec<ResourceSummary>, Vec<UnreadSource>) {
         let lists = join_all(kinds.map(async |d| {
+            let scope = match d.namespaced {
+                true => scope,
+                false => &NamespaceScope::ClusterScoped,
+            };
             let list = self
                 .list_resources(
                     context_id,
@@ -324,7 +371,7 @@ mod tests {
     use super::*;
     use crate::tests::prod_kubeconfig;
     use serde_json::{Value, json};
-    use std::collections::HashMap;
+    use std::collections::{BTreeSet, HashMap};
     use std::sync::{Arc, Mutex};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -348,6 +395,8 @@ mod tests {
         deployments: Option<Vec<Value>>,
         replica_sets: Option<Vec<Value>>,
         scalers: Option<Vec<Value>>,
+        queues: Option<Vec<Value>>,
+        queued: Option<Vec<Value>>,
         denied: Vec<&'static str>,
         /// What the exporter in each of these Pods answers. It never answers if this is empty.
         metrics: HashMap<&'static str, String>,
@@ -400,6 +449,20 @@ mod tests {
                     "ScaledObject",
                     &self.scalers,
                 ),
+                (
+                    "kueue.x-k8s.io",
+                    "v1beta2",
+                    "clusterqueues",
+                    "ClusterQueue",
+                    &self.queues,
+                ),
+                (
+                    "kueue.x-k8s.io",
+                    "v1beta2",
+                    "workloads",
+                    "Workload",
+                    &self.queued,
+                ),
                 ("apps", "v1", "deployments", "Deployment", &self.deployments),
                 (
                     "apps",
@@ -411,7 +474,11 @@ mod tests {
             ];
             let mut api_groups: Vec<Value> = Vec::new();
             for (group, version, plural, kind, items) in &custom {
-                let api = resource(group, version, plural, kind, "Namespaced");
+                let scope = match *kind {
+                    "ClusterQueue" => "Cluster",
+                    _ => "Namespaced",
+                };
+                let api = resource(group, version, plural, kind, scope);
                 let known = api_groups
                     .iter_mut()
                     .find(|g| g["metadata"]["name"] == *group);
@@ -891,6 +958,118 @@ mod tests {
             let unread: Vec<_> = overview.unread.iter().map(|u| &u.resource).collect();
             assert_eq!(unread, [kind]);
             assert!(overview.services_complete, "{kind}");
+        }
+    }
+
+    #[tokio::test]
+    async fn shows_the_queues_of_kueue_and_what_waits_in_them() {
+        let queue = |name: &str, resource: &str| {
+            json!({
+                "metadata": { "name": name, "uid": format!("queue-{name}") },
+                "spec": { "resourceGroups": [{ "flavors": [{ "name": "main", "resources": [
+                    { "name": resource, "nominalQuota": "4" }
+                ] }] }] },
+                "status": { "pendingWorkloads": 3, "conditions": [{ "type": "Active", "status": "True" }] }
+            })
+        };
+        let workload = |namespace: &str, name: &str, owner: Option<(&str, &str)>, count: Value| {
+            let owners = owner.map(|(kind, name)| {
+                json!({ "apiVersion": "v1", "kind": kind, "name": name, "uid": format!("pod-{name}"), "controller": true })
+            });
+            let container = json!({ "name": "main", "resources": { "requests": count } });
+            json!({
+                "metadata": {
+                    "name": name, "namespace": namespace, "uid": format!("workload-{name}"),
+                    "ownerReferences": owners.into_iter().collect::<Vec<_>>()
+                },
+                "spec": { "queueName": "team-a", "podSets": [
+                    { "count": 2, "template": { "spec": { "containers": [container] } } }
+                ] },
+                "status": { "conditions": [
+                    { "type": "QuotaReserved", "status": "False", "reason": "Pending", "message": "not enough quota" }
+                ] }
+            })
+        };
+        let mut running = workload("ai", "running", None, gpus("1"));
+        running["status"] = json!({ "conditions": [{ "type": "Admitted", "status": "True" }] });
+        let cluster = |denied| Cluster {
+            queues: Some(vec![
+                queue("web", "cpu"),
+                queue("research", "nvidia.com/gpu"),
+            ]),
+            queued: Some(vec![
+                workload("payments", "job-train", Some(("Job", "train")), gpus("2")),
+                workload("ai", "pod-notebook", Some(("Pod", "notebook")), gpus("1")),
+                workload(
+                    "ai",
+                    "job-report",
+                    Some(("Job", "report")),
+                    json!({ "cpu": "1" }),
+                ),
+                workload("ai", "bare", None, gpus("1")),
+                running.clone(),
+            ]),
+            denied,
+            ..gpu_cluster(vec![waiting("ai", "notebook", "1", "SchedulingGated")])
+        };
+        let connected = cluster(vec![]).connect().await;
+        let overview = connected.overview(&NamespaceScope::AllNamespaces).await;
+        let queues: Vec<_> = overview.queues.iter().map(|q| &q.target.name).collect();
+        assert_eq!(queues, ["research"]);
+        assert_eq!(overview.queues[0].status_label, "Active");
+        assert_eq!(overview.queues[0].facts.quotas[0].quota, 4);
+        let queued: Vec<_> = overview
+            .queued
+            .iter()
+            .map(|w| {
+                (
+                    w.target.name.as_str(),
+                    w.owner.as_deref(),
+                    w.requests["nvidia.com/gpu"],
+                )
+            })
+            .collect();
+        assert_eq!(
+            queued,
+            [("bare", None, 2), ("job-train", Some("Job train"), 4)]
+        );
+        assert_eq!(
+            overview.queued[0].reason.as_deref(),
+            Some("not enough quota")
+        );
+        let notebook = overview.waiting[0].unscheduled_reason.as_deref();
+        assert_eq!(notebook, Some("Waits in queue team-a. not enough quota"));
+        assert!(overview.unread.is_empty());
+
+        // The queues belong to no namespace, what waits in them does
+        let ai = NamespaceScope::Single {
+            namespace: "ai".into(),
+        };
+        connected.overview(&ai).await;
+        let requests = connected.requests.lock().unwrap().clone();
+        let of_kueue = requests.iter().filter(|r| r.contains("kueue"));
+        let of_kueue: BTreeSet<_> = of_kueue.map(String::as_str).collect();
+        let base = "/apis/kueue.x-k8s.io/v1beta2";
+        let expected = ["clusterqueues", "namespaces/ai/workloads", "workloads"];
+        assert_eq!(
+            of_kueue,
+            expected
+                .iter()
+                .map(|path| format!("{base}/{path}"))
+                .collect::<Vec<_>>()
+                .iter()
+                .map(String::as_str)
+                .collect()
+        );
+
+        for (path, kind) in [
+            ("/apis/kueue.x-k8s.io/v1beta2/clusterqueues", "ClusterQueue"),
+            ("/apis/kueue.x-k8s.io/v1beta2/workloads", "Workload"),
+        ] {
+            let connected = cluster(vec![path]).connect().await;
+            let overview = connected.overview(&NamespaceScope::AllNamespaces).await;
+            let unread: Vec<_> = overview.unread.iter().map(|u| &u.resource).collect();
+            assert_eq!(unread, [kind]);
         }
     }
 

@@ -652,12 +652,47 @@ export interface GpuWorkload {
   pods: WorkloadPods | null;
 }
 
+export interface QueueQuota {
+  resource: string;
+  quota: number;
+  /** `null` until Kueue reports it. */
+  used: number | null;
+  /** The part of `used` that belongs to other queues of its cohort. */
+  borrowed: number;
+}
+
+export interface GpuQueue {
+  target: ResourceRef;
+  health: HealthStatus;
+  statusLabel: string;
+  quotas: QueueQuota[];
+  cohort: string | null;
+  /** Of all its workloads, also ones without GPUs. */
+  waiting: number | null;
+  admitted: number | null;
+  /** Why it does not admit workloads, as Kueue reports it. */
+  problem: string | null;
+}
+
+export interface QueuedWorkload {
+  target: ResourceRef;
+  /** What the workload stands for, such as `Job train`. */
+  owner: string | null;
+  requests: Record<string, number>;
+  queue: string | null;
+  reason: string | null;
+}
+
 export interface GpuOverview {
   /** `null` if the nodes could not be read. */
   totals: GpuTotals | null;
   nodes: GpuNode[];
   waiting: GpuPod[];
   workloads: GpuWorkload[];
+  /** Kueue ClusterQueues with a quota for GPUs. */
+  queues: GpuQueue[];
+  /** What waits in a queue and asks for GPUs, without Pods that already are in `waiting`. */
+  queued: QueuedWorkload[];
   /** Whether the Pods of all namespaces could be read. */
   podsComplete: boolean;
   /** Whether every kind of AI service that the cluster has could be read. */

@@ -105,6 +105,24 @@ impl DemoCluster {
             printer_columns: Vec::new(),
         });
 
+        for (kind, plural, namespaced) in [
+            ("ClusterQueue", "clusterqueues", false),
+            ("Workload", "workloads", true),
+        ] {
+            descriptors.push(ApiResourceDescriptor {
+                group: "kueue.x-k8s.io".into(),
+                version: "v1beta2".into(),
+                api_version: "kueue.x-k8s.io/v1beta2".into(),
+                kind: kind.into(),
+                plural: plural.into(),
+                namespaced,
+                verbs: vec!["get".into(), "list".into(), "watch".into(), "patch".into()],
+                is_crd: true,
+                category: "Custom Resources".into(),
+                printer_columns: Vec::new(),
+            });
+        }
+
         descriptors.push(ApiResourceDescriptor {
             group: "keda.sh".into(),
             version: "v1alpha1".into(),
@@ -1029,6 +1047,32 @@ fn gpu_resources(ctx_id: &ContextId, now: DateTime<Utc>) -> Vec<ResourceSummary>
             }),
         ),
         (
+            "ClusterQueue",
+            json!({
+                "metadata": { "name": "training", "uid": "demo-queue-training", "resourceVersion": "1001",
+                    "creationTimestamp": ago(20 * 86_400) },
+                "spec": { "resourceGroups": [{ "coveredResources": ["nvidia.com/gpu"], "flavors": [
+                    { "name": "a100", "resources": [{ "name": "nvidia.com/gpu", "nominalQuota": "1" }] }
+                ] }] },
+                "status": {
+                    "pendingWorkloads": 1, "admittedWorkloads": 0,
+                    "flavorsUsage": [{ "name": "a100", "resources": [{ "name": "nvidia.com/gpu", "total": "0", "borrowed": "0" }] }],
+                    "conditions": [{ "type": "Active", "status": "True", "reason": "Ready", "message": "Can admit new workloads" }]
+                }
+            }),
+        ),
+        (
+            "Workload",
+            json!({
+                "metadata": meta("job-evaluate-7d2f1", json!({})),
+                "spec": { "queueName": "research", "podSets": [
+                    { "name": "main", "count": 1, "template": { "spec": { "containers": [{ "name": "main", "resources": resources(2) }] } } }
+                ] },
+                "status": { "conditions": [{ "type": "QuotaReserved", "status": "False", "reason": "Pending",
+                    "message": "couldn't assign flavors to pod set main: insufficient quota for nvidia.com/gpu in flavor a100, request > maximum capacity (2 > 1)" }] }
+            }),
+        ),
+        (
             "ScaledObject",
             json!({
                 "metadata": meta("transcribe", json!({})),
@@ -1135,6 +1179,8 @@ fn gpu_resources(ctx_id: &ContextId, now: DateTime<Utc>) -> Vec<ResourceSummary>
                 "Pod" => ("v1", "pods"),
                 "Deployment" => ("apps/v1", "deployments"),
                 "ScaledObject" => ("keda.sh/v1alpha1", "scaledobjects"),
+                "ClusterQueue" => ("kueue.x-k8s.io/v1beta2", "clusterqueues"),
+                "Workload" => ("kueue.x-k8s.io/v1beta2", "workloads"),
                 _ => ("serving.kserve.io/v1beta1", "inferenceservices"),
             };
             let object = serde_json::from_value(object).expect("demo objects are valid");

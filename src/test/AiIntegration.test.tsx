@@ -257,6 +257,8 @@ function buildMinimalMockApi(overrides: Partial<WackOpsApi> = {}): WackOpsApi {
         nodes: [],
         waiting: [],
         workloads: [],
+        queues: [],
+        queued: [],
         podsComplete: true,
         servicesComplete: true,
         unread: [],

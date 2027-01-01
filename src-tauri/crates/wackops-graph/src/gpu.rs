@@ -5,10 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use wackops_domain::{
     AI_SERVICE_KINDS, AiServiceCount, AiServiceKind, ContextId, FindingCategory, FindingEvidence,
     FindingSeverity, GpuCounts, GpuFacts, GpuLive, GpuNode, GpuNodeReadings, GpuOverview,
-    GpuPlatformPod, GpuPod, GpuPodDetails, GpuSharing, GpuSlots, GpuSummary, GpuTotals, GpuUnit,
-    GpuWorkload, HealthStatus, IncidentFinding, LONGEST_PLAUSIBLE_LOAD_SECONDS, PodGpuFacts,
-    ResourceRef, ResourceSummary, StartStep, StartStepState, WaitingGpuPods, WorkloadPods,
-    WorkloadScaler,
+    GpuPlatformPod, GpuPod, GpuPodDetails, GpuQueue, GpuSharing, GpuSlots, GpuSummary, GpuTotals,
+    GpuUnit, GpuWorkload, HealthStatus, IncidentFinding, LONGEST_PLAUSIBLE_LOAD_SECONDS,
+    PodGpuFacts, QueuedWorkload, ResourceRef, ResourceSummary, StartStep, StartStepState,
+    WaitingGpuPods, WorkloadPods, WorkloadScaler,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -254,6 +254,8 @@ pub fn build_gpu_overview(
             .cloned()
             .collect(),
         workloads,
+        queues: Vec::new(),
+        queued: Vec::new(),
         pods_complete: pods.all().is_some(),
         services_complete: true,
         unread: Vec::new(),
@@ -323,6 +325,54 @@ pub fn add_scaling(
             pods: Some(summarize_pods(&[])),
         })
     }));
+}
+
+/// Adds the Kueue queues with GPUs, and what waits in them. `objects` are ClusterQueues and Workloads.
+pub fn add_queues(overview: &mut GpuOverview, objects: &[ResourceSummary]) {
+    for object in objects {
+        match &object.gpu {
+            Some(GpuFacts::Queue(facts)) if !facts.quotas.is_empty() => {
+                overview.queues.push(GpuQueue {
+                    target: object.resource_ref.clone(),
+                    health: object.health,
+                    status_label: object.status_label.clone(),
+                    facts: facts.clone(),
+                });
+            }
+            Some(GpuFacts::Queued(facts)) if !facts.requests.is_empty() => {
+                let owners = &object.owner_refs;
+                let is_own = |pod: &&mut GpuPod| owners.iter().any(|o| o.uid == pod.target.uid);
+                let mut own_pods = overview.waiting.iter_mut().filter(is_own).peekable();
+                if own_pods.peek().is_none() {
+                    overview.queued.push(QueuedWorkload {
+                        target: object.resource_ref.clone(),
+                        owner: owners.first().map(|o| format!("{} {}", o.kind, o.name)),
+                        requests: facts.requests.clone(),
+                        queue: facts.queue.clone(),
+                        reason: facts.reason.clone(),
+                    });
+                    continue;
+                }
+                // Kubernetes only says that something holds these Pods back
+                for pod in own_pods {
+                    let queue = facts.queue.as_deref().unwrap_or("without a name");
+                    let reason = facts
+                        .reason
+                        .as_deref()
+                        .unwrap_or("Kueue gives no reason yet.");
+                    pod.unscheduled_reason = Some(format!("Waits in queue {queue}. {reason}"));
+                }
+            }
+            _ => {}
+        }
+    }
+    overview
+        .queues
+        .sort_by(|a, b| a.target.name.cmp(&b.target.name));
+    overview.queued.sort_by(|a, b| {
+        let key = |w: &QueuedWorkload| (w.target.namespace.clone(), w.target.name.clone());
+        key(a).cmp(&key(b))
+    });
 }
 
 fn workload_scaler(scaler: &ResourceSummary) -> Option<WorkloadScaler> {

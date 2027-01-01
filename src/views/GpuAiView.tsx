@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Boxes, CircleDashed, Cpu, GitBranch, Hourglass, MemoryStick, RefreshCw, Rocket } from 'lucide-react';
+import { Boxes, CircleDashed, Cpu, GitBranch, Hourglass, ListOrdered, MemoryStick, RefreshCw, Rocket } from 'lucide-react';
 import { getApi } from '@/api/client';
 import { DataTable, type ColumnDef } from '@/components/DataTable';
 import { LiveGpus, LiveSwitch } from '@/components/GpuLiveData';
@@ -11,6 +11,8 @@ import { useGpuLive, type GpuLiveState } from '@/components/useGpuLive';
 import {
   describeFree,
   describeNode,
+  describeQueue,
+  describeQuota,
   describeScaler,
   describeWaiting,
   listRequests,
@@ -272,6 +274,8 @@ export function GpuAiView({
   const nodes = [...(shown?.nodes ?? [])].sort((a, b) => Number(needsAttention(b)) - Number(needsAttention(a)));
   const visibleNodes = allNodesShown ? nodes : nodes.slice(0, NODES_SHOWN_FIRST);
   const waiting = shown?.waiting ?? [];
+  const queues = shown?.queues ?? [];
+  const queued = shown?.queued ?? [];
   const workloads = shown?.workloads ?? [];
   const unread = shown?.unread ?? [];
   const idleHolders = nodes.flatMap((n) => n.pods).filter((p) => !p.ready);
@@ -280,7 +284,7 @@ export function GpuAiView({
   const services = workloads.filter((w) => w.target.kind !== 'Pod');
   const servicesReady = services.filter((w) => w.health === 'healthy').length;
   const nothingFound =
-    totals !== null && nodes.length === 0 && waiting.length === 0 && workloads.length === 0 && unread.length === 0;
+    totals !== null && [nodes, waiting, workloads, queues, queued, unread].every((list) => list.length === 0);
 
   return (
     <div className="main-scroll">
@@ -400,6 +404,53 @@ export function GpuAiView({
               </div>
             </div>
           </div>
+
+          {(queues.length > 0 || queued.length > 0) && (
+            <>
+              <div className="gpu-section-head">
+                <h2>
+                  <ListOrdered size={15} aria-hidden="true" />
+                  GPU queues (Kueue)
+                </h2>
+              </div>
+              <ul className="gpu-waiting" aria-label="GPU queues">
+                {queues.map((queue) => (
+                  <li key={queue.target.uid} className="card">
+                    <button type="button" className="card-link-btn mono" onClick={() => onSelectResource(queue.target)}>
+                      {queue.target.name}
+                    </button>
+                    <HealthBadge health={queue.health} label={queue.statusLabel} />
+                    {queue.quotas.map((quota) => (
+                      <span key={quota.resource} className="tabular">
+                        {describeQuota(quota)}
+                      </span>
+                    ))}
+                    <p>{[queue.problem, describeQueue(queue)].filter(Boolean).join(' ')}</p>
+                  </li>
+                ))}
+              </ul>
+              {queued.length > 0 && (
+                <ul className="gpu-waiting" aria-label="Waiting in a queue">
+                  {queued.map((workload) => (
+                    <li key={workload.target.uid} className="card">
+                      <button
+                        type="button"
+                        className="card-link-btn mono"
+                        onClick={() => onSelectResource(workload.target)}
+                      >
+                        {workload.target.namespace}/{workload.target.name}
+                      </button>
+                      <span className="tabular">
+                        waits{workload.queue ? ` in queue ${workload.queue}` : ''} for {listRequests(workload.requests)}
+                        {workload.owner ? ` (${workload.owner})` : ''}
+                      </span>
+                      <p>{workload.reason ?? 'Kueue has not given a reason yet.'}</p>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </>
+          )}
 
           {waiting.length > 0 && (
             <>

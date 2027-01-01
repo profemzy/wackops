@@ -32,6 +32,8 @@ pub enum GpuFacts {
         server: Option<String>,
     },
     Scaler(ScalerFacts),
+    Queue(QueueFacts),
+    Queued(QueuedFacts),
 }
 
 /// What a KEDA ScaledObject does now.
@@ -61,6 +63,60 @@ pub struct ScalerFacts {
     pub problem: Option<String>,
     /// Types of its triggers, such as `prometheus`.
     pub triggers: Vec<String>,
+}
+
+/// How much of one GPU resource a Kueue ClusterQueue may give out, summed over its flavors.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueQuota {
+    pub resource: String,
+    pub quota: i64,
+    /// `None` until Kueue reports it.
+    pub used: Option<i64>,
+    /// The part of `used` that belongs to other queues of its cohort.
+    pub borrowed: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueFacts {
+    pub quotas: Vec<QueueQuota>,
+    pub cohort: Option<String>,
+    /// Of all its workloads, also ones without GPUs. `None` until Kueue reports it.
+    pub waiting: Option<i64>,
+    pub admitted: Option<i64>,
+    /// Why it does not admit workloads, as Kueue reports it.
+    pub problem: Option<String>,
+}
+
+/// A Kueue Workload that is not admitted yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueuedFacts {
+    pub requests: GpuCounts,
+    pub queue: Option<String>,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GpuQueue {
+    pub target: ResourceRef,
+    pub health: HealthStatus,
+    pub status_label: String,
+    #[serde(flatten)]
+    pub facts: QueueFacts,
+}
+
+/// Something that waits in a queue before its Pods may start.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueuedWorkload {
+    pub target: ResourceRef,
+    /// What the workload stands for, such as `Job train`.
+    pub owner: Option<String>,
+    pub requests: GpuCounts,
+    pub queue: Option<String>,
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -245,6 +301,10 @@ pub struct GpuOverview {
     pub nodes: Vec<GpuNode>,
     pub waiting: Vec<GpuPod>,
     pub workloads: Vec<GpuWorkload>,
+    /// Kueue ClusterQueues with a quota for GPUs.
+    pub queues: Vec<GpuQueue>,
+    /// What waits in a queue and asks for GPUs, without Pods that already are in `waiting`.
+    pub queued: Vec<QueuedWorkload>,
     /// Whether the Pods of all namespaces could be read.
     pub pods_complete: bool,
     /// Whether every kind of AI service that the cluster has could be read.
