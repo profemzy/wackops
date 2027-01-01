@@ -275,6 +275,8 @@ export type MutationKind =
   | 'restart'
   | 'delete'
   | 'applyYaml'
+  /** Changes only the fields in the YAML. Creates the object if there is none. */
+  | 'patchYaml'
   | 'createYaml'
   | 'patchConfigMap'
   | 'rolloutUndo'

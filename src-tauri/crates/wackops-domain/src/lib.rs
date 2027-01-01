@@ -523,6 +523,8 @@ pub enum MutationKind {
     Restart,
     Delete,
     ApplyYaml,
+    /// Changes only the fields in the YAML. Creates the object if there is none.
+    PatchYaml,
     CreateYaml,
     PatchConfigMap,
     RolloutUndo,
@@ -536,6 +538,7 @@ impl MutationKind {
             Self::CreateYaml => "create",
             Self::Delete => "delete",
             Self::ApplyYaml
+            | Self::PatchYaml
             | Self::Scale
             | Self::Restart
             | Self::PatchConfigMap

@@ -43,8 +43,9 @@ use wackops_kube::client::{
     check_rbac, diff_json_values, discover_api_resources, execute_mutation,
     fetch_kubernetes_version, fetch_pod_logs_once, get_resource_detail, lint_k8s_security_risks,
     list_dynamic_resources, list_events, list_helm_release_revisions, list_helm_releases,
-    list_namespaces, open_pod_log_stream, parse_single_yaml_document, preview_mutation,
-    read_next_log_line, reveal_secret_key, standard_descriptors, validate_manifest_target_identity,
+    list_namespaces, merge_partial, open_pod_log_stream, parse_single_yaml_document,
+    partial_change, preview_mutation, read_next_log_line, refuse_placeholders, reveal_secret_key,
+    standard_descriptors, validate_manifest_target_identity,
 };
 use wackops_kube::gitops::build_git_patch;
 use wackops_kube::helm::diff_helm_revisions;
@@ -102,6 +103,8 @@ struct CachedPreviewEntry {
     target: ResourceRef,
     namespaced: bool,
     payload_hash: String,
+    /// What the preview decided, such as to create an object that did not exist.
+    mutation_kind: MutationKind,
     requires_typed_confirmation: bool,
     can_execute: bool,
     change: Option<wackops_graph::Change>,
@@ -2298,6 +2301,7 @@ impl WackOpsEngine {
                 target: preview.target.clone(),
                 namespaced,
                 payload_hash: hash,
+                mutation_kind: preview.mutation_kind,
                 requires_typed_confirmation: preview.requires_typed_confirmation,
                 can_execute: preview.can_execute,
                 change: blast::change_of(req, preview),
@@ -2324,6 +2328,14 @@ impl WackOpsEngine {
                     None,
                 ));
             }
+            let requested = req;
+            let mut req = requested.clone();
+            if req.mutation_kind == MutationKind::PatchYaml
+                && demo.detail_for(&req.target).is_none()
+            {
+                req.mutation_kind = MutationKind::CreateYaml;
+            }
+            let mut after = None;
             let rbac = demo.rbac_for(req.mutation_kind.k8s_verb(), &req.target.plural);
             let mut diff_lines = Vec::new();
             let mut impact_lines = Vec::new();
@@ -2404,7 +2416,7 @@ impl WackOpsEngine {
                         diff_lines.len()
                     )
                 }
-                MutationKind::ApplyYaml | MutationKind::CreateYaml => {
+                MutationKind::ApplyYaml | MutationKind::PatchYaml | MutationKind::CreateYaml => {
                     let yaml_str = req.yaml_content.as_deref().ok_or_else(|| {
                         ErrorDetail::new(
                             "INVALID_INPUT",
@@ -2419,30 +2431,35 @@ impl WackOpsEngine {
                     let namespaced = req.target.namespace.is_some();
                     validate_manifest_target_identity(&parsed, &req.target, namespaced)
                         .map_err(|e| e.to_error_detail())?;
-                    let existing_val = if req.mutation_kind == MutationKind::ApplyYaml {
-                        demo.detail_for(&req.target)
-                            .and_then(|d| serde_yaml_ng::from_str::<serde_json::Value>(&d.yaml).ok())
-                    } else {
-                        None
-                    };
+                    if requested.mutation_kind == MutationKind::PatchYaml {
+                        refuse_placeholders(&parsed).map_err(|e| e.to_error_detail())?;
+                    }
+                    let creates = req.mutation_kind == MutationKind::CreateYaml;
+                    let existing_val = demo
+                        .detail_for(&req.target)
+                        .filter(|_| !creates)
+                        .and_then(|d| serde_yaml_ng::from_str::<serde_json::Value>(&d.yaml).ok());
                     let base = existing_val
                         .clone()
                         .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new()));
-                    diff_lines = diff_json_values("", &base, &parsed);
-                    is_noop =
-                        req.mutation_kind == MutationKind::ApplyYaml && diff_lines.is_empty();
-                    security_warnings = lint_k8s_security_risks(
-                        &req.target.kind,
-                        existing_val.as_ref(),
-                        &parsed,
-                    );
+                    let partial = req.mutation_kind == MutationKind::PatchYaml;
+                    let result = if partial {
+                        merge_partial(&base, &partial_change(&parsed, &req.target))
+                    } else {
+                        parsed
+                    };
+                    diff_lines = diff_json_values("", &base, &result);
+                    is_noop = !creates && diff_lines.is_empty();
+                    security_warnings =
+                        lint_k8s_security_risks(&req.target.kind, existing_val.as_ref(), &result);
+                    after = Some(result);
                     impact_lines.push("Validated manifest change in demo sandbox.".into());
                     format!(
                         "{} YAML for {} '{}'",
-                        if req.mutation_kind == MutationKind::CreateYaml {
-                            "Create"
-                        } else {
-                            "Apply"
+                        match (creates, partial) {
+                            (true, _) => "Create",
+                            (_, true) => "Change with",
+                            _ => "Apply",
                         },
                         req.target.kind,
                         req.target.name
@@ -2502,7 +2519,7 @@ impl WackOpsEngine {
             let git_patch = detail.as_ref().filter(|_| !is_noop).and_then(|detail| {
                 let live = parse_single_yaml_document(&detail.yaml).ok()?;
                 let now = Utc::now().to_rfc3339();
-                build_git_patch(&live, &detail.summary, &req, &summary, &now).ok()
+                build_git_patch(&live, after.as_ref(), &detail.summary, &req, &summary, &now).ok()
             });
             let preview = ActionPreview {
                 preview_id: Uuid::new_v4().to_string(),
@@ -2525,7 +2542,7 @@ impl WackOpsEngine {
                 git_patch,
             };
             let namespaced = req.target.namespace.is_some();
-            self.cache_preview(&req, &preview, namespaced).await;
+            self.cache_preview(&requested, &preview, namespaced).await;
             return Ok(preview);
         }
 
@@ -2675,6 +2692,7 @@ impl WackOpsEngine {
         // Run against the exact object and version the operator saw in the preview
         let mut req = req;
         req.target = approved.target;
+        req.mutation_kind = approved.mutation_kind;
 
         // Demo execution
         if self
@@ -3788,6 +3806,7 @@ fn format_mutation_action_name(kind: MutationKind) -> &'static str {
         MutationKind::Restart => "Restart",
         MutationKind::Delete => "Delete",
         MutationKind::ApplyYaml => "Apply YAML",
+        MutationKind::PatchYaml => "Change with YAML",
         MutationKind::CreateYaml => "Create YAML",
         MutationKind::PatchConfigMap => "Update ConfigMap",
         MutationKind::RolloutUndo => "Rollout Undo",
@@ -3812,6 +3831,9 @@ fn format_mutation_summary(req: &MutationRequest) -> String {
         }
         MutationKind::ApplyYaml => {
             format!("Apply YAML to {} '{}'", req.target.kind, req.target.name)
+        }
+        MutationKind::PatchYaml => {
+            format!("Change {} '{}' with YAML", req.target.kind, req.target.name)
         }
         MutationKind::CreateYaml => {
             format!("Create {} '{}' from YAML", req.target.kind, req.target.name)
@@ -4666,6 +4688,7 @@ mod tests {
             MutationKind::Restart,
             MutationKind::Delete,
             MutationKind::ApplyYaml,
+            MutationKind::PatchYaml,
             MutationKind::CreateYaml,
             MutationKind::PatchConfigMap,
             MutationKind::RolloutUndo,
@@ -5051,6 +5074,51 @@ mod tests {
                 .summary
                 .contains("[AI-drafted, human-approved; ollama/qwen2.5]")
         );
+    }
+
+    #[tokio::test]
+    async fn a_yaml_draft_runs_as_the_change_that_the_preview_showed() {
+        let engine = WackOpsEngine::new_for_test();
+        engine.enable_demo_mode().await;
+        let ctx = ContextId::new(DEMO_CTX_PRIMARY);
+        engine.select_context(ctx.clone()).await;
+        engine.set_write_mode(ctx.clone(), true, None).await;
+        let draft = |name: &str| MutationRequest {
+            context_id: ctx.clone(),
+            target: ResourceRef {
+                context_id: ctx.clone(),
+                api_version: "apps/v1".into(),
+                kind: "Deployment".into(),
+                plural: "deployments".into(),
+                namespace: Some("payments".into()),
+                name: name.into(),
+                uid: String::new(),
+                resource_version: None,
+            },
+            mutation_kind: MutationKind::PatchYaml,
+            desired_replicas: None,
+            yaml_content: Some(format!(
+                "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: {name}\nspec:\n  paused: true\n"
+            )),
+            config_map_data: None,
+            target_revision: None,
+            preview_id: None,
+            ai_attribution: Some("ollama/model".into()),
+        };
+        for (name, kind, action) in [
+            ("checkout-api", MutationKind::PatchYaml, "Change Deployment"),
+            ("brand-new", MutationKind::CreateYaml, "Create Deployment"),
+        ] {
+            let mut req = draft(name);
+            let preview = engine.preview_action(req.clone()).await.unwrap();
+            assert_eq!(preview.mutation_kind, kind);
+            let mut lines = preview.diff_lines.iter();
+            assert!(lines.all(|l| l.kind == DiffLineKind::Added), "{name}");
+            req.preview_id = Some(preview.preview_id);
+            let result = engine.execute_action(req, None).await;
+            assert!(result.succeeded, "{}", result.message);
+            assert!(result.message.starts_with(action), "{}", result.message);
+        }
     }
 
     #[tokio::test]
