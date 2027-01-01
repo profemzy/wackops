@@ -1208,6 +1208,59 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
     expect(screen.getByLabelText('Ask AI about this resource')).toHaveValue('');
   });
 
+  it('sends a typed question as a question, also after a diagnosis', async () => {
+    const prepareSpy = vi.fn(async (_req: PrepareAiPromptRequest): Promise<PreparedPromptManifest> => {
+      throw new Error('not needed here');
+    });
+    setApiClientForTesting(
+      buildMinimalMockApi({ prepareAiPrompt: prepareSpy, getResourceDetail: () => new Promise(() => {}) }),
+    );
+    const noop = () => {};
+    render(
+      <ResourceInspector
+        target={{
+          contextId: 'ctx-1',
+          apiVersion: 'v1',
+          kind: 'Pod',
+          plural: 'pods',
+          namespace: 'default',
+          name: 'api-0',
+          uid: 'u',
+          resourceVersion: '1',
+        }}
+        generation={1}
+        writeModeActive
+        aiAvailability="ready"
+        dock="right"
+        maximized={false}
+        width={540}
+        height={380}
+        pinned={false}
+        onToggleDock={noop}
+        onToggleMaximize={noop}
+        onTogglePin={noop}
+        onResizeWidth={noop}
+        onResizeHeight={noop}
+        onClose={noop}
+        onPreviewMutation={noop}
+      />,
+    );
+    fireEvent.click(screen.getByRole('tab', { name: 'AI' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Diagnose Pod' }));
+    await waitFor(() => expect(prepareSpy).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Prepare' })).toBeEnabled());
+    expect(prepareSpy.mock.lastCall![0].taskKind).toBe('diagnoseIncident');
+
+    const box = screen.getByLabelText('Ask AI about this resource');
+    fireEvent.change(box, { target: { value: 'What does this do?' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Prepare' }));
+    await waitFor(() => expect(prepareSpy).toHaveBeenCalledTimes(2));
+    expect(prepareSpy.mock.lastCall![0]).toMatchObject({
+      taskKind: 'askQuestion',
+      userPrompt: 'What does this do?',
+    });
+  });
+
   it('drops a prompt that was waiting for the previous answer to stop when the session is cleared', async () => {
     let finishCancel = () => {};
     const prepareSpy = vi.fn(

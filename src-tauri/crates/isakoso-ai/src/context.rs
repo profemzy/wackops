@@ -438,6 +438,9 @@ pub fn build_staged_prompt(
 
 fn build_system_prompt(task_kind: AiTaskKind, nonce: &str) -> String {
     let task_focus = match task_kind {
+        AiTaskKind::AskQuestion => {
+            "Answer the operator's question directly, before anything else. Report a problem only if the evidence shows one. If the evidence cannot answer the question, say what is missing."
+        }
         AiTaskKind::DiagnoseIncident => {
             "Correlate container states, Warning events, and logs. If they show a problem, identify the most probable root cause(s), ordered by likelihood, and propose safe, minimal draft checks or patches. If they show no problem, say so and do not suggest one."
         }
@@ -999,6 +1002,15 @@ fn extract_and_verify_citations(text: &str, index: &CitationIndex) -> Vec<AiCita
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_question_is_answered_instead_of_diagnosed() {
+        let question: AiTaskKind = serde_json::from_value("askQuestion".into()).unwrap();
+        assert_eq!(question.label(), "Question");
+        let prompt = build_system_prompt(question, "n");
+        assert!(prompt.contains("Answer the operator's question directly"));
+        assert!(!prompt.contains("most probable root cause"));
+    }
 
     #[test]
     fn diagnosis_and_log_prompts_allow_for_nothing_being_wrong() {
