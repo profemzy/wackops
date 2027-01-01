@@ -88,8 +88,9 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
   }, []);
 
   const sendManifest = useCallback(async (manifest: PreparedPromptManifest) => {
-    await stopStream();
     const seq = ++runSeqRef.current;
+    await stopStream();
+    if (seq !== runSeqRef.current) return;
     setState((prev) => ({
       ...prev,
       manifest,
@@ -183,9 +184,10 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
 
   const prepare = useCallback(
     async (req: PrepareAiPromptRequest, autoSendIfAllow = true) => {
-      await stopStream();
       const seq = ++runSeqRef.current;
       lastRequestRef.current = req;
+      await stopStream();
+      if (seq !== runSeqRef.current) return null;
       setState((prev) => ({
         ...prev,
         preparing: true,

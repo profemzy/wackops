@@ -259,6 +259,10 @@ export function ResourceInspector({
     if (identityChanged) {
       prevTargetIdentityRef.current = targetIdentity;
       void aiSession.clear();
+      setAiPromptInput('');
+      setAiTaskKind('diagnoseIncident');
+      setYamlExternalDraft(null);
+      setExecPrefill(null);
       setCitationReturn(null);
       setHighlightLogSeq(null);
       setHighlightYamlPath(null);
