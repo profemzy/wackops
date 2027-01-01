@@ -1,11 +1,22 @@
 import { useEffect, useRef, useState } from 'react';
-import { Boxes, CircleDashed, Cpu, Hourglass, MemoryStick, RefreshCw, Rocket, TriangleAlert } from 'lucide-react';
+import { Boxes, CircleDashed, Cpu, Hourglass, MemoryStick, RefreshCw, Rocket } from 'lucide-react';
 import { getApi } from '@/api/client';
 import { DataTable, type ColumnDef } from '@/components/DataTable';
+import { LiveGpus, LiveSwitch } from '@/components/GpuLiveData';
+import { GpuNodeBody } from '@/components/GpuNodeBody';
+import { StartTimeline } from '@/components/GpuStartTimeline';
 import { RequestStateBanner } from '@/components/RequestStateBanner';
 import { HealthBadge } from '@/components/StatusBadge';
 import { useGpuLive, type GpuLiveState } from '@/components/useGpuLive';
-import { UNIT_NOUN, describeFree, describeWaiting, partNoun, plural } from '@/components/gpuText';
+import {
+  describeFree,
+  describeNode,
+  describeWaiting,
+  listRequests,
+  partNoun,
+  plural,
+  sum,
+} from '@/components/gpuText';
 import type {
   AppRoute,
   ContextInfo,
@@ -13,16 +24,10 @@ import type {
   Generation,
   GpuNode,
   GpuOverview,
-  GpuPartition,
-  GpuPod,
-  GpuReading,
-  GpuSharing,
-  GpuSlots,
   GpuWorkload,
   NamespaceScope,
   RequestState,
   ResourceRef,
-  StartStep,
 } from '@/types/ipc';
 import { allowsNumericCount, scopeLabel } from '@/types/ipc';
 
@@ -47,16 +52,6 @@ const MAX_VISIBLE_ROWS = 10;
 const TABLE_FRAME_HEIGHT = 37;
 const NODES_SHOWN_FIRST = 12;
 
-const SHARING: Record<GpuSharing, { label: string; detail: string }> = {
-  exclusive: { label: 'Not shared', detail: 'Each GPU belongs to one Pod at a time.' },
-  timeSlicing: {
-    label: 'Time-slicing',
-    detail: 'Pods take turns on the same GPU. Its memory is not divided, so one Pod can use it all.',
-  },
-  mps: { label: 'MPS', detail: 'Pods run on the same GPU at the same time, each with a share of its memory.' },
-  mig: { label: 'MIG', detail: 'Each GPU is split into partitions with their own memory.' },
-};
-
 /** Why a number is missing. */
 function missingReason(state: RequestState): string {
   if (state === 'loading' || state === 'idle') return 'Loading...';
@@ -76,249 +71,6 @@ function needsAttention(node: GpuNode): boolean {
   );
 }
 
-/** What a Pod holds on this node, such as "2 GPUs". */
-function describeHeld(pod: GpuPod, node: GpuNode): string {
-  return Object.entries(pod.requests)
-    .map(([resource, count]) => {
-      const unit = node.slots.find((s) => s.resource === resource)?.unit ?? 'gpu';
-      return plural(count, UNIT_NOUN[unit]);
-    })
-    .join(' + ');
-}
-
-function sum(values: number[]): number {
-  return values.reduce((total, value) => total + value, 0);
-}
-
-export function formatDuration(seconds: number): string {
-  if (seconds < 60) return `${seconds}s`;
-  if (seconds < 3600) return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
-  return `${Math.floor(seconds / 3600)}h ${Math.floor((seconds % 3600) / 60)}m`;
-}
-
-function formatMemory(mib: number): string {
-  return `${Math.round((mib / 1024) * 10) / 10} GiB`;
-}
-
-/** `nvidia.com/mig-1g.10gb` is a 1g.10gb partition. Other names say nothing about the size. */
-function slotUnit(slot: GpuSlots): string {
-  const name = slot.resource.split('/')[1] ?? '';
-  return slot.unit === 'partition' && name !== 'gpu' ? ` × ${name.replace(/^mig-/, '')}` : '';
-}
-
-/** What happened in a start, in words. */
-export function describeStart(start: StartStep[]): string | null {
-  if (start.length === 0) return null;
-  const after = (step: StartStep) => (step.seconds === null ? '' : ` for ${formatDuration(step.seconds)}`);
-  const failed = start.find((s) => s.state === 'failed');
-  if (failed) {
-    const code = failed.exitCode === null ? '' : ` (exit code ${failed.exitCode})`;
-    return `${failed.container} failed${code}`;
-  }
-  const lost = start.find((s) => s.state === 'lostReady');
-  if (lost) return `Stopped being ready${lost.seconds === null ? '' : ` ${formatDuration(lost.seconds)} ago`}`;
-  const running = start.find((s) => s.state === 'running');
-  if (running) {
-    const before = running.exitCode === null ? '' : `, last exit code ${running.exitCode}`;
-    const what = running.kind === 'load' ? 'Not ready yet' : `${running.container} runs`;
-    return `${what}${after(running)}${before}`;
-  }
-  if (start.some((s) => s.state === 'waiting')) return 'Waiting to start';
-  const files = start.filter((s) => s.kind === 'modelFiles');
-  const load = start.find((s) => s.kind === 'load');
-  const parts = [
-    files.length > 0 && files.every((s) => s.seconds !== null)
-      ? `${formatDuration(sum(files.map((s) => s.seconds ?? 0)))} model files`
-      : null,
-    load && load.seconds !== null ? `${formatDuration(load.seconds)} until ready` : null,
-  ].filter((part) => part !== null);
-  return parts.length > 0 ? parts.join(' + ') : null;
-}
-
-function StartTimeline({ start }: { start: StartStep[] }) {
-  const text = describeStart(start);
-  if (!text) return <span className="cell-secondary">Not known</span>;
-  return (
-    <>
-      <div className="gpu-start-bar" aria-hidden="true">
-        {start.map((step) => (
-          <span
-            key={`${step.kind}-${step.container}`}
-            className={`gpu-start-step ${step.kind} ${step.state}`}
-            style={{ flexGrow: Math.max(1, step.seconds ?? 1) }}
-          />
-        ))}
-      </div>
-      <div className="gpu-cell-sub wrap" title={stepList(start)}>
-        {text}
-      </div>
-    </>
-  );
-}
-
-function stepList(start: StartStep[]): string {
-  return start
-    .map((s) => `${s.container}: ${s.state === 'lostReady' ? 'not ready any more' : s.state}${s.seconds === null ? '' : `, ${formatDuration(s.seconds)}`}`)
-    .join('\n');
-}
-
-function HolderTile({
-  pod,
-  held,
-  onSelect,
-}: {
-  pod: GpuPod;
-  held: string;
-  onSelect: (ref: ResourceRef) => void;
-}) {
-  return (
-    <button
-      type="button"
-      className={`gpu-tile held${pod.ready ? '' : ' not-ready'}`}
-      style={{ gridColumn: `span ${Math.min(pod.gpus, 4)}` }}
-      title={`${pod.target.namespace}/${pod.target.name}: ${pod.statusLabel}`}
-      onClick={() => onSelect(pod.target)}
-    >
-      <span className="gpu-tile-name mono">{pod.service ?? pod.target.name}</span>
-      <span className="gpu-tile-sub">
-        {pod.ready ? (
-          `${held} · ${pod.target.namespace}`
-        ) : (
-          <>
-            <TriangleAlert size={12} aria-hidden="true" />
-            {`${pod.statusLabel === 'Running' ? 'Not ready' : pod.statusLabel} · ${held}`}
-          </>
-        )}
-      </span>
-    </button>
-  );
-}
-
-/** Memory in use needs no second unit, such as "23.2 of 24 GiB". */
-function describeMemory(gpu: GpuReading | GpuPartition): string {
-  if (gpu.memoryUsedMib === null) return '--';
-  const used = formatMemory(gpu.memoryUsedMib);
-  return gpu.memoryTotalMib === null ? used : `${used.replace(' GiB', '')} of ${formatMemory(gpu.memoryTotalMib)}`;
-}
-
-function describePods(pods: string[]): string | null {
-  if (pods.length === 0) return null;
-  return pods.length <= 3 ? pods.join(', ') : `${pods.slice(0, 3).join(', ')} and ${pods.length - 3} more`;
-}
-
-/** The numbers of a GPU, or the ones that a partition of it has for itself. */
-function LiveNumbers({ of }: { of: GpuReading | GpuPartition }) {
-  const value = (number: number | null, unit: string) => (number === null ? '--' : `${number}${unit}`);
-  const used = of.memoryUsedMib;
-  const share = used !== null && of.memoryTotalMib ? Math.min(100, (used / of.memoryTotalMib) * 100) : null;
-  const numbers: [string, string][] = [];
-  // A GPU in partitions often reports memory and load only for them
-  const isSplit = 'partitions' in of && of.partitions.length > 0;
-  if (!isSplit || used !== null) numbers.push(['Memory', describeMemory(of)]);
-  if (!isSplit || of.loadPercent !== null) numbers.push(['Load', value(of.loadPercent, '%')]);
-  if ('partitions' in of) {
-    numbers.push(['Temperature', value(of.temperatureCelsius, ' °C')], ['Power', value(of.powerWatts, ' W')]);
-  }
-  const pods = describePods(of.pods);
-  return (
-    <>
-      <p className="gpu-live-name">
-        <strong>{of.name}</strong> {pods}
-      </p>
-      <dl>
-        {numbers.map(([label, text]) => (
-          <div key={label}>
-            <dt>{label}</dt>
-            <dd className="tabular">{text}</dd>
-            {label === 'Memory' && share !== null && (
-              <dd className="gpu-live-bar" aria-hidden="true">
-                <span style={{ width: `${share}%` }} />
-              </dd>
-            )}
-          </div>
-        ))}
-      </dl>
-    </>
-  );
-}
-
-function LiveGpu({ gpu }: { gpu: GpuReading }) {
-  return (
-    <li className="gpu-live">
-      <LiveNumbers of={gpu} />
-      {gpu.partitions.length > 0 && (
-        <ul className="gpu-live-list gpu-live-partitions" aria-label={`Partitions of ${gpu.name}`}>
-          {gpu.partitions.map((partition) => (
-            <li key={partition.id} className="gpu-live">
-              <LiveNumbers of={partition} />
-            </li>
-          ))}
-        </ul>
-      )}
-      {gpu.repairFailed && (
-        <p className="gpu-node-note danger">
-          <TriangleAlert size={13} aria-hidden="true" />
-          This GPU could not repair its memory. Move the work to another GPU and run NVIDIA&apos;s field diagnostic.
-        </p>
-      )}
-      {gpu.lastErrorCode !== null && (
-        <p className="gpu-node-note">
-          Last driver error: XID {gpu.lastErrorCode}. It may be old, and a program can cause it too.
-        </p>
-      )}
-    </li>
-  );
-}
-
-function LiveGpus({ node, live }: { node: string; live: GpuLiveState }) {
-  if (live.status !== 'on') return null;
-  const readings = live.nodes.find((n) => n.node === node);
-  if (!readings || readings.error) {
-    return (
-      <p className="gpu-node-note">
-        No live data. {readings?.error?.message ?? 'WackOps found no NVIDIA DCGM exporter on this node.'}
-      </p>
-    );
-  }
-  return (
-    <>
-      <ul className="gpu-live-list" aria-label={`Live GPU data of ${node}`}>
-        {readings.gpus.map((gpu) => (
-          <LiveGpu key={gpu.id} gpu={gpu} />
-        ))}
-      </ul>
-      <p className="gpu-node-note">Live data from the Pod {readings.exporter}.</p>
-    </>
-  );
-}
-
-function describeLive(live: GpuLiveState): string {
-  switch (live.status) {
-    case 'loading':
-      return 'Reading live GPU data...';
-    case 'off':
-      return 'Kubernetes knows which Pod holds a GPU, but not its load, memory in use or temperature. The NVIDIA DCGM exporter does, if the cluster runs it.';
-    case 'on':
-      return 'Memory, load, temperature and power come from the NVIDIA DCGM exporter on each node, every 15 seconds.';
-    case 'failed':
-      return `No live data. ${live.error}`;
-  }
-}
-
-function LiveSwitch({ live, onTurn }: { live: GpuLiveState; onTurn: (on: boolean) => void }) {
-  const { enabled } = live;
-  return (
-    <>
-      <p role="status">{describeLive(live)}</p>
-      {enabled !== null && (
-        <button type="button" className="btn" onClick={() => onTurn(!enabled)}>
-          {enabled ? 'Turn off live data' : 'Show live GPU data'}
-        </button>
-      )}
-    </>
-  );
-}
-
 function NodeCard({
   node,
   live,
@@ -328,21 +80,6 @@ function NodeCard({
   live: GpuLiveState;
   onSelect: (ref: ResourceRef) => void;
 }) {
-  const sharing = node.sharing ? SHARING[node.sharing] : null;
-  const allocatable = sum(node.slots.map((s) => s.allocatable));
-  const offered = node.slots.some((s) => s.capacity > 0);
-  const onlyPartitions = offered && node.slots.every((s) => s.unit === 'partition');
-  const facts = [
-    node.gpuCount !== null
-      ? plural(node.gpuCount, 'GPU')
-      : onlyPartitions
-        ? plural(sum(node.slots.map((s) => s.capacity)), 'partition')
-        : null,
-    node.memoryMib !== null ? `${formatMemory(node.memoryMib)} memory each` : null,
-    node.driverVersion ? `Driver ${node.driverVersion}` : null,
-    node.cudaVersion ? `CUDA ${node.cudaVersion}` : null,
-  ].filter((fact) => fact !== null);
-
   return (
     <section className="card gpu-node" aria-label={`GPU node ${node.target.name}`}>
       <div className="gpu-node-head">
@@ -352,7 +89,7 @@ function NodeCard({
             <button type="button" className="card-link-btn mono" onClick={() => onSelect(node.target)}>
               {node.target.name}
             </button>
-            {facts.map((fact) => (
+            {describeNode(node).map((fact) => (
               <span key={fact}>{fact}</span>
             ))}
           </div>
@@ -360,93 +97,9 @@ function NodeCard({
         <HealthBadge health={node.health} label={node.statusLabel} />
       </div>
 
-      {!offered && (
-        <p className="gpu-node-note warning">
-          <TriangleAlert size={13} aria-hidden="true" />
-          This node has a GPU, but Kubernetes does not offer it to new Pods. Check the device plugin, unless this
-          cluster assigns GPUs in another way, such as DRA or passthrough to virtual machines.
-        </p>
-      )}
-      {(offered || node.pods.length > 0) && (
-        <div className="gpu-tiles">
-          {node.pods.map((pod) => (
-            <HolderTile key={pod.target.uid} pod={pod} held={describeHeld(pod, node)} onSelect={onSelect} />
-          ))}
-          {node.slots.map((slot) => {
-            const unit = slotUnit(slot);
-            const free = slot.requested === null ? null : slot.allocatable - slot.requested;
-            const lost = slot.capacity - slot.allocatable;
-            return [
-              free === null ? (
-                <div key={`${slot.resource}-unknown`} className="gpu-tile free" style={{ gridColumn: 'span 2' }}>
-                  <span className="gpu-tile-name">{`${slot.allocatable}${unit} in total`}</span>
-                  <span className="gpu-tile-sub">Use by other Pods is unknown</span>
-                </div>
-              ) : free > 0 ? (
-                <div
-                  key={`${slot.resource}-free`}
-                  className="gpu-tile free"
-                  style={{ gridColumn: `span ${Math.min(free, 4)}` }}
-                >
-                  <span className="gpu-tile-name">{`${free}${unit} free`}</span>
-                  <span className="gpu-tile-sub">
-                    {node.acceptsPods
-                      ? 'Available to Pods'
-                      : node.statusLabel.includes('SchedulingDisabled')
-                        ? 'Node is cordoned'
-                        : 'Node is not ready'}
-                  </span>
-                </div>
-              ) : null,
-              lost > 0 ? (
-                <div key={`${slot.resource}-lost`} className="gpu-tile lost" style={{ gridColumn: 'span 2' }}>
-                  <span className="gpu-tile-name">{`${lost}${unit} not offered to new Pods`}</span>
-                  <span className="gpu-tile-sub">
-                    <TriangleAlert size={12} aria-hidden="true" />
-                    {slot.requested !== null && slot.requested > slot.allocatable
-                      ? 'Running Pods may still hold some'
-                      : 'Check the device plugin'}
-                  </span>
-                </div>
-              ) : null,
-            ];
-          })}
-        </div>
-      )}
-
-      <LiveGpus node={node.target.name} live={live} />
-
-      {sharing && (
-        <p className="gpu-node-note">
-          <strong>
-            {sharing.label}
-            {node.sharing !== 'mig' && node.gpuCount !== null && allocatable > node.gpuCount
-              ? `, ${allocatable} shares of ${plural(node.gpuCount, 'GPU')}`
-              : ''}
-            .
-          </strong>{' '}
-          {sharing.detail}
-        </p>
-      )}
-
-      {node.platform.length > 0 && (
-        <div className="gpu-platform" aria-label="GPU software on this node" role="group">
-          {node.platform.map((pod) => (
-            <button
-              key={pod.target.uid}
-              type="button"
-              className="gpu-platform-pod"
-              title={`${pod.target.name}: ${pod.statusLabel}`}
-              onClick={() => onSelect(pod.target)}
-            >
-              <HealthBadge
-                health={pod.health}
-                label={pod.health === 'healthy' ? pod.role : `${pod.role}: ${pod.statusLabel === 'Running' ? 'Not ready' : pod.statusLabel}`}
-              />
-            </button>
-          ))}
-        </div>
-      )}
+      <GpuNodeBody node={node} onSelect={onSelect}>
+        <LiveGpus node={node.target.name} live={live} />
+      </GpuNodeBody>
     </section>
   );
 }
@@ -742,10 +395,7 @@ export function GpuAiView({
                       {pod.target.namespace}/{pod.target.name}
                     </button>
                     <span className="tabular">
-                      asks for{' '}
-                      {Object.entries(pod.requests)
-                        .map(([resource, count]) => `${count} × ${resource}`)
-                        .join(', ')}
+                      asks for {listRequests(pod.requests)}
                     </span>
                     <p>{pod.unscheduledReason ?? 'The scheduler has not given a reason yet.'}</p>
                   </li>

@@ -1713,6 +1713,7 @@ textarea {
 }
 
 .gpu-node-facts .card-link-btn,
+.gpu-node .kv-val .card-link-btn,
 .gpu-waiting .card-link-btn {
   margin-left: -10px;
   min-width: 0;
@@ -1787,7 +1788,28 @@ textarea {
   font-variant-numeric: tabular-nums;
 }
 
+.gpu-details-head {
+  margin: 0;
+  font-size: 0.84rem;
+}
+
+.gpu-details-live p {
+  margin: 0 0 8px;
+  font-size: 0.77rem;
+  color: var(--wackops-ink-muted);
+}
+
+.gpu-node .kv-val .card-link-btn {
+  margin-top: -5px;
+  margin-bottom: -5px;
+}
+
+.gpu-details-start .gpu-start-bar {
+  margin: 4px 0 2px;
+}
+
 .gpu-tiles {
+  container: gpu-tiles / inline-size;
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 8px;
@@ -1806,6 +1828,38 @@ textarea {
   background: var(--wackops-bg-sunken);
   color: var(--wackops-ink-primary);
   text-align: left;
+}
+
+.gpu-tile.span-2 {
+  grid-column: span 2;
+}
+
+.gpu-tile.span-3 {
+  grid-column: span 3;
+}
+
+.gpu-tile.span-4 {
+  grid-column: span 4;
+}
+
+@container gpu-tiles (max-width: 520px) {
+  .gpu-tile.span-1 {
+    grid-column: span 2;
+  }
+
+  .gpu-tile.span-2,
+  .gpu-tile.span-3 {
+    grid-column: span 4;
+  }
+
+  .gpu-tile .gpu-tile-name {
+    -webkit-line-clamp: 5;
+  }
+
+  .gpu-tile .gpu-tile-sub {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
 }
 
 .gpu-tile.held {
@@ -2023,6 +2077,7 @@ textarea {
 }
 
 .gpu-live-list {
+  container: gpu-live / inline-size;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -2074,6 +2129,12 @@ textarea {
 
 .gpu-live dt {
   color: var(--wackops-ink-muted);
+}
+
+@container gpu-live (max-width: 560px) {
+  .gpu-live dt {
+    flex-basis: 100%;
+  }
 }
 
 .gpu-live dd {

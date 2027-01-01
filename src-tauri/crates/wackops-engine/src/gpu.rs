@@ -2,10 +2,13 @@ use crate::{WackOpsEngine, is_current, unreadable_error};
 use futures::future::join_all;
 use std::time::Instant;
 use wackops_domain::{
-    AI_SERVICE_KINDS, ApiResourceDescriptor, ContextId, ErrorDetail, Generation, GpuOverview,
-    NamespaceScope, RequestState, ResourceSummary, ScopedResponse, UnreadSource,
+    AI_SERVICE_KINDS, ApiResourceDescriptor, ContextId, ErrorDetail, Generation, GpuDetails,
+    GpuOverview, NamespaceScope, RequestState, ResourceRef, ResourceSummary, ScopedResponse,
+    UnreadSource,
 };
-use wackops_graph::{PodsRead, build_gpu_overview};
+use wackops_graph::{PodsRead, build_gpu_overview, describe_gpu_node, describe_gpu_pod};
+use wackops_kube::KubeError;
+use wackops_kube::client::{get_resource_summary, list_pods_on_node};
 
 type Listed = ScopedResponse<Vec<ResourceSummary>>;
 
@@ -104,6 +107,119 @@ impl WackOpsEngine {
             pods.last_success_at,
             duration_ms,
         )
+    }
+
+    /// GPUs of one Node, or the ones that a Pod uses.
+    pub async fn get_gpu_details(
+        &self,
+        target: &ResourceRef,
+        generation: Generation,
+    ) -> ScopedResponse<GpuDetails> {
+        let start = Instant::now();
+        let context_id = target.context_id.clone();
+        let scope = match &target.namespace {
+            Some(namespace) => NamespaceScope::Single {
+                namespace: namespace.clone(),
+            },
+            None => NamespaceScope::ClusterScoped,
+        };
+        let details = match target.kind.as_str() {
+            "Node" => self.node_gpu_details(target).await,
+            "Pod" => self.pod_gpu_details(target).await,
+            _ => Ok(GpuDetails::default()),
+        };
+        let duration_ms = start.elapsed().as_millis() as u64;
+        match details {
+            Ok(details) => {
+                ScopedResponse::live(context_id, generation, scope, details, duration_ms)
+            }
+            Err(e) => ScopedResponse::failure(
+                context_id,
+                generation,
+                scope,
+                e.to_request_state(),
+                e.to_error_detail(),
+                None,
+                None,
+                duration_ms,
+            ),
+        }
+    }
+
+    async fn node_gpu_details(&self, target: &ResourceRef) -> Result<GpuDetails, KubeError> {
+        let (node, pods) = tokio::join!(self.read_summary(target), self.read_pods_on(target));
+        let (read, unread) = match &pods {
+            Ok(pods) => (PodsRead::AllNamespaces(pods), Vec::new()),
+            Err(e) => (
+                PodsRead::Unread,
+                vec![unread("Pods on this node", Some(e.to_error_detail()))],
+            ),
+        };
+        Ok(GpuDetails {
+            node: describe_gpu_node(&node?, read),
+            pod: None,
+            unread,
+        })
+    }
+
+    async fn pod_gpu_details(&self, target: &ResourceRef) -> Result<GpuDetails, KubeError> {
+        let pod = self.read_summary(target).await?;
+        let mut details = GpuDetails {
+            pod: describe_gpu_pod(&pod),
+            ..Default::default()
+        };
+        let holds_gpus = details.pod.as_ref().is_some_and(|p| p.pod.gpus > 0);
+        let Some(name) = pod.node_name.clone().filter(|_| holds_gpus) else {
+            return Ok(details);
+        };
+        let node = ResourceRef {
+            context_id: target.context_id.clone(),
+            api_version: "v1".into(),
+            kind: "Node".into(),
+            plural: "nodes".into(),
+            namespace: None,
+            name,
+            uid: String::new(),
+            resource_version: None,
+        };
+        match self.read_summary(&node).await {
+            Ok(node) => {
+                details.node = describe_gpu_node(&node, PodsRead::Partial(&[pod]));
+            }
+            Err(e) => {
+                let name = format!("Node {}", node.name);
+                details.unread.push(unread(name, Some(e.to_error_detail())));
+            }
+        }
+        Ok(details)
+    }
+
+    async fn read_summary(&self, target: &ResourceRef) -> Result<ResourceSummary, KubeError> {
+        if let Some(demo) = self.demo_clusters.read().await.get(&target.context_id) {
+            if demo.simulated_offline {
+                return Err(KubeError::Offline("simulated".into()));
+            }
+            let mut all = demo.resources.iter().map(|r| (&r.resource_ref, r));
+            let found = all.find(|(r, _)| {
+                (&r.kind, &r.namespace, &r.name) == (&target.kind, &target.namespace, &target.name)
+            });
+            return found
+                .map(|(_, summary)| summary.clone())
+                .ok_or_else(|| KubeError::NotFound(target.name.clone()));
+        }
+        let client = self.get_or_build_client(&target.context_id).await?;
+        get_resource_summary(&client, target).await
+    }
+
+    async fn read_pods_on(&self, node: &ResourceRef) -> Result<Vec<ResourceSummary>, KubeError> {
+        if let Some(demo) = self.demo_clusters.read().await.get(&node.context_id) {
+            let on_node = demo.resources.iter().filter(|r| {
+                r.resource_ref.kind == "Pod" && r.node_name.as_ref() == Some(&node.name)
+            });
+            return Ok(on_node.cloned().collect());
+        }
+        let client = self.get_or_build_client(&node.context_id).await?;
+        list_pods_on_node(&client, &node.context_id, &node.name).await
     }
 
     /// Reads the AI services of the kinds that the last sync found.
@@ -277,6 +393,24 @@ mod tests {
                     answers.insert(format!("/apis/{group}/{version}/{plural}"), list(items));
                 }
             }
+            for node in &self.nodes {
+                let name = node["metadata"]["name"].as_str().unwrap();
+                answers.insert(format!("/api/v1/nodes/{name}"), node.clone());
+                let pods = self.pods.iter();
+                let on_node: Vec<Value> = pods
+                    .filter(|p| p["spec"]["nodeName"] == name)
+                    .cloned()
+                    .collect();
+                answers.insert(format!("spec.nodeName%3D{name}"), list(&on_node));
+            }
+            for pod in &self.pods {
+                let text = |field| pod["metadata"][field].as_str().unwrap();
+                let (namespace, name) = (text("namespace"), text("name"));
+                answers.insert(
+                    format!("/api/v1/namespaces/{namespace}/pods/{name}"),
+                    pod.clone(),
+                );
+            }
             for (pod, text) in self.metrics {
                 answers.insert(
                     format!("/api/v1/namespaces/gpu-operator/pods/{pod}:9400/proxy/metrics"),
@@ -332,6 +466,10 @@ mod tests {
                         if path == "/api/v1/pods" && target.contains(query) {
                             path = query.to_string();
                         }
+                    }
+                    if let Some((_, query)) = target.split_once("fieldSelector=spec.nodeName") {
+                        let value = query.split('&').next().unwrap_or_default();
+                        path = format!("spec.nodeName{value}");
                     }
                     all_requests.lock().unwrap().push(path.clone());
                     let refusal = |code: u16, reason: &str| json!({ "kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Failure", "code": code, "reason": reason, "message": reason });
@@ -1214,7 +1352,7 @@ mod tests {
         async fn live(&self) -> ScopedResponse<GpuLive> {
             self.requests.lock().unwrap().clear();
             self.engine
-                .get_gpu_live(&self.context, self.generation)
+                .get_gpu_live(&self.context, self.generation, None)
                 .await
         }
     }
@@ -1250,6 +1388,16 @@ mod tests {
         );
         let asked = cluster.requests.lock().unwrap().join("\n");
         assert!(!asked.contains("lost:9400"), "{asked}");
+
+        cluster.requests.lock().unwrap().clear();
+        let only = cluster
+            .engine
+            .get_gpu_live(&cluster.context, cluster.generation, Some("gpu-2"))
+            .await;
+        let only = only.data.unwrap().nodes;
+        assert_eq!((only.len(), only[0].node.as_str()), (1, "gpu-2"));
+        let asked = cluster.requests.lock().unwrap().join("\n");
+        assert_eq!(asked.matches(":9400").count(), 1, "{asked}");
 
         let scope = NamespaceScope::AllNamespaces;
         let report = cluster
@@ -1323,6 +1471,179 @@ mod tests {
         let live = cluster.live().await;
         assert_eq!(live.state, RequestState::Unauthorized);
         assert!(live.data.unwrap().enabled);
+    }
+
+    impl Connected {
+        /// The details of an object and, if they say that there is more, of its GPUs.
+        async fn details(&self, target: &ResourceRef) -> Option<ScopedResponse<GpuDetails>> {
+            let detail = self.engine.get_detail(target, self.generation).await;
+            let detail = detail.data.expect("the object is there");
+            if !detail.uses_gpu {
+                return None;
+            }
+            self.requests.lock().unwrap().clear();
+            let target = &detail.summary.resource_ref;
+            Some(self.engine.get_gpu_details(target, self.generation).await)
+        }
+
+        fn target(&self, kind: &str, namespace: Option<&str>, name: &str) -> ResourceRef {
+            ResourceRef {
+                context_id: self.context.clone(),
+                api_version: "v1".into(),
+                kind: kind.into(),
+                plural: format!("{}s", kind.to_lowercase()),
+                namespace: namespace.map(String::from),
+                name: name.into(),
+                uid: String::new(),
+                resource_version: None,
+            }
+        }
+
+        async fn node_details(&self, name: &str) -> GpuDetails {
+            let details = self.details(&self.target("Node", None, name)).await;
+            details.unwrap().data.unwrap()
+        }
+
+        async fn pod_details(&self, namespace: &str, name: &str) -> GpuDetails {
+            let target = self.target("Pod", Some(namespace), name);
+            self.details(&target).await.unwrap().data.unwrap()
+        }
+    }
+
+    fn cluster_for_details(denied: Vec<&'static str>) -> Cluster {
+        let one = || json!({ "nvidia.com/gpu": "1" });
+        let mut cpu_server = pod("ai", "cpu-server", "cpu-1", json!({}));
+        cpu_server["spec"]["containers"][0]["image"] = json!("ollama/ollama:0.14");
+        let mut ended = pod("ai", "ended", "gpu-1", one());
+        ended["status"]["phase"] = json!("Succeeded");
+        Cluster {
+            nodes: vec![
+                node("gpu-1", json!({ "nvidia.com/gpu": "4" }), rtx_labels()),
+                node("cpu-1", json!({}), json!({})),
+            ],
+            pods: vec![
+                predictor("chat", "gpu-1"),
+                pod("other", "batch", "gpu-1", json!({ "nvidia.com/gpu": "2" })),
+                daemon_pod("plugin", "nvidia-device-plugin-daemonset", "gpu-1"),
+                pod("ai", "elsewhere", "gpu-9", one()),
+                waiting("ai", "queued", "4", "Unschedulable"),
+                pod("ai", "web", "cpu-1", json!({})),
+                cpu_server,
+                ended,
+            ],
+            denied,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn details_of_a_node_match_the_gpu_view() {
+        let cluster = cluster_for_details(vec![]).connect().await;
+        let details = cluster.node_details("gpu-1").await;
+        let asked = cluster.requests.lock().unwrap().clone();
+        assert_eq!(asked.len(), 2, "{asked:?}");
+        assert!(details.unread.is_empty() && details.pod.is_none());
+
+        let node = details.node.unwrap();
+        let overview = cluster.overview(&NamespaceScope::AllNamespaces).await;
+        let shown = gpu_node(&overview, "gpu-1");
+        assert_eq!(node.slots, shown.slots);
+        assert_eq!(node.slots[0].requested, Some(3));
+        assert_eq!(
+            (&node.model, &node.driver_version),
+            (&shown.model, &shown.driver_version)
+        );
+        assert_eq!(node.platform.len(), 1);
+        let mut held: Vec<_> = node
+            .pods
+            .iter()
+            .map(|p| (p.target.name.as_str(), p.service.as_deref(), p.gpus))
+            .collect();
+        held.sort();
+        assert_eq!(
+            held,
+            [("batch", None, 2), ("chat-predictor-0", Some("chat"), 1)]
+        );
+    }
+
+    #[tokio::test]
+    async fn details_of_a_node_say_when_its_pods_are_unknown() {
+        let cluster = cluster_for_details(vec!["spec.nodeName%3Dgpu-1"])
+            .connect()
+            .await;
+        let details = cluster.node_details("gpu-1").await;
+        let node = details.node.unwrap();
+        assert_eq!(
+            (node.slots[0].allocatable, node.slots[0].requested),
+            (4, None)
+        );
+        assert_eq!(details.unread[0].resource, "Pods on this node");
+    }
+
+    #[tokio::test]
+    async fn details_of_a_pod_show_its_gpus_its_node_and_its_start() {
+        let cluster = cluster_for_details(vec![]).connect().await;
+        let details = cluster.pod_details("ai", "chat-predictor-0").await;
+        let node = details.node.unwrap();
+        assert_eq!(node.model.as_deref(), Some("NVIDIA GeForce RTX 4090"));
+        assert_eq!(
+            node.slots[0].requested, None,
+            "who else uses it is not read"
+        );
+        let pod = details.pod.unwrap();
+        assert_eq!(
+            (pod.pod.gpus, pod.pod.service.as_deref()),
+            (1, Some("chat"))
+        );
+        assert_eq!(pod.server.as_deref(), Some("llama.cpp"));
+        assert_eq!(pod.runtime_class.as_deref(), Some("nvidia-cdi"));
+        assert_eq!(pod.start.len(), 3);
+
+        let details = cluster.pod_details("ai", "queued").await;
+        assert!(details.node.is_none() && details.unread.is_empty());
+        let reason = details.pod.unwrap().pod.unscheduled_reason.unwrap();
+        assert!(reason.contains("Insufficient nvidia.com/gpu"), "{reason}");
+
+        let details = cluster.pod_details("ai", "elsewhere").await;
+        assert!(details.node.is_none() && details.pod.is_some());
+        assert_eq!(details.unread[0].resource, "Node gpu-9");
+
+        let details = cluster.pod_details("ai", "cpu-server").await;
+        assert!(details.node.is_none() && details.unread.is_empty());
+        assert_eq!(details.pod.unwrap().server.as_deref(), Some("Ollama"));
+    }
+
+    #[tokio::test]
+    async fn objects_without_gpus_have_no_gpu_details() {
+        let cluster = cluster_for_details(vec![]).connect().await;
+        for (kind, namespace, name) in [
+            ("Node", None, "cpu-1"),
+            ("Pod", Some("ai"), "web"),
+            ("Pod", Some("ai"), "ended"),
+        ] {
+            let target = cluster.target(kind, namespace, name);
+            assert!(cluster.details(&target).await.is_none(), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_demo_cluster_has_gpu_details() {
+        let engine = WackOpsEngine::new_for_test();
+        engine.enable_demo_mode().await;
+        let demo = crate::demo::DemoCluster::primary();
+        let objects = demo.resources.iter().filter(|r| r.gpu.is_some());
+        let mut found = Vec::new();
+        for object in objects {
+            let target = &object.resource_ref;
+            let detail = engine.get_detail(target, Generation(1)).await.data.unwrap();
+            if detail.uses_gpu {
+                let details = engine.get_gpu_details(target, Generation(1)).await;
+                let details = details.data.unwrap();
+                assert!(details.node.is_some() || details.pod.is_some());
+                found.push(target.name.clone());
+            }
+        }
+        assert_eq!(found.len(), 4, "{found:?}");
     }
 
     impl Connected {

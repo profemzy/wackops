@@ -237,6 +237,7 @@ function buildMockApi(options?: { offline?: boolean }): WackOpsApi {
           secretKeys: null,
           configData: null,
           metricsNote: 'Metrics unavailable',
+          usesGpu: false,
         },
         lastSuccessAt: ctx.lastContactAt,
         error: null,
@@ -321,6 +322,16 @@ function buildMockApi(options?: { offline?: boolean }): WackOpsApi {
       lastSuccessAt: ctx.lastContactAt,
       error: null,
       durationMs: 2,
+    }),
+    getGpuDetails: async (target, generation) => ({
+      contextId: target.contextId,
+      generation,
+      scope: { kind: 'allNamespaces' },
+      state: 'live',
+      data: { node: null, pod: null, unread: [] },
+      lastSuccessAt: null,
+      error: null,
+      durationMs: 1,
     }),
     getGpuLive: async (contextId, generation) => ({
       contextId,
@@ -664,6 +675,32 @@ describe('WackOps UI truthfulness and safety invariants', () => {
     expect(
       await screen.findByText('Previous run ended: OOMKilled (exit code 137), 2026-01-02 00:00:00 UTC'),
     ).toBeInTheDocument();
+  });
+
+  it('reads GPU details only for objects that have some', async () => {
+    const base = buildMockApi({ offline: false });
+    const { getResourceDetail, getGpuDetails } = base;
+    let usesGpu = false;
+    const loadGpus = vi.fn(async (...args: Parameters<typeof getGpuDetails>) => ({
+      ...(await getGpuDetails(...args)),
+      data: { node: null, pod: null, unread: [] },
+    }));
+    base.getGpuDetails = loadGpus;
+    base.getResourceDetail = async (...args) => {
+      const response = await getResourceDetail(...args);
+      return { ...response, data: { ...response.data!, usesGpu } };
+    };
+    setApiClientForTesting(base);
+    render(<App />);
+
+    const nav = within(await screen.findByRole('navigation', { name: 'Primary' }));
+    fireEvent.click(nav.getByRole('button', { name: /^Pods\b/i }));
+    fireEvent.click(await screen.findByText('checkout-api-0'));
+    await screen.findByText('Containers');
+    expect(loadGpus).not.toHaveBeenCalled();
+    usesGpu = true;
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh resource' }));
+    await waitFor(() => expect(loadGpus).toHaveBeenCalledTimes(1));
   });
 
   it('offers a fresh preview after a change fails, and applies only that one', async () => {

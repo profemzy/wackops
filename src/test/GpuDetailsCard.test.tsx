@@ -1,0 +1,109 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { act, fireEvent, render, screen } from '@testing-library/react';
+import { resetApiClient, setApiClientForTesting, type WackOpsApi } from '@/api/client';
+import { GpuDetailsCard } from '@/components/inspector/GpuDetailsCard';
+import type { GpuDetails, GpuPodDetails, GpuReading, ResourceDetail, ResourceRef } from '@/types/ipc';
+import { answer, forbidden, gpuNode, gpuPod, reading, ref } from './gpuFixtures';
+
+const nothing: GpuDetails = { node: null, pod: null, unread: [] };
+
+function podDetails(changes: Partial<GpuPodDetails> = {}): GpuPodDetails {
+  return { pod: gpuPod('chat-0'), server: 'vLLM', runtimeClass: 'nvidia', start: [], ...changes };
+}
+
+function detailOf(target: ResourceRef): ResourceDetail {
+  return { summary: { resourceRef: target }, usesGpu: true } as ResourceDetail;
+}
+
+function show(target: ResourceRef, details: GpuDetails | null, gpus?: GpuReading[]) {
+  const getGpuLive = vi.fn(async (contextId: string, generation: number, node: string | null) =>
+    answer(contextId, generation, {
+      enabled: gpus !== undefined,
+      nodes: gpus ? [{ node: node!, exporter: 'gpu-operator/dcgm', gpus, error: null }] : [],
+    }),
+  );
+  const getGpuDetails = vi.fn(async (_: ResourceRef, generation: number) =>
+    answer('ctx', generation, details, details ? 'live' : 'unauthorized'),
+  );
+  setApiClientForTesting({ getGpuLive, getGpuDetails } as Partial<WackOpsApi> as WackOpsApi);
+  const onSelect = vi.fn();
+  const card = (detail: ResourceDetail) => <GpuDetailsCard detail={detail} generation={1} onSelect={onSelect} />;
+  const { rerender } = render(card(detailOf(target)));
+  return { onSelect, getGpuLive, getGpuDetails, readAgain: () => rerender(card(detailOf(target))) };
+}
+
+afterEach(resetApiClient);
+
+describe('GPU card in the details', () => {
+  it('shows the hardware of a node, who holds it and only its own live data', async () => {
+    const holder = gpuPod('chat-0');
+    const node = gpuNode({ pods: [holder], driverVersion: '580.95.05' });
+    const { onSelect, getGpuLive } = show(node.target, { ...nothing, node }, [reading()]);
+
+    const card = await screen.findByRole('region', { name: 'GPU' });
+    expect(card).toHaveTextContent('NVIDIA A1004 GPUs24 GiB memory eachDriver 580.95.05');
+    expect(card).toHaveTextContent('2 freeAvailable to Pods');
+    expect(await screen.findByRole('list', { name: 'Live GPU data of gpu-1' })).toHaveTextContent('Load97%');
+    expect(getGpuLive).toHaveBeenCalledWith('ctx', 1, 'gpu-1');
+    fireEvent.click(screen.getByRole('button', { name: /chat-0/ }));
+    expect(onSelect).toHaveBeenCalledWith(holder.target);
+  });
+
+  it('shows what a Pod holds, where, and only the live data of its own GPU', async () => {
+    const pod = podDetails({
+      pod: gpuPod('chat-0', { service: 'chat' }),
+      start: [{ kind: 'load', container: 'main', state: 'done', seconds: 95, exitCode: null }],
+    });
+    const gpus = [reading(), reading({ id: 'GPU-b', name: 'GPU 1', pods: ['ai/other'] })];
+    const { onSelect } = show(ref('Pod', 'chat-0'), { ...nothing, node: gpuNode(), pod }, gpus);
+
+    const card = await screen.findByRole('region', { name: 'GPU' });
+    expect(card).toHaveTextContent('1 GPU (NVIDIA A100)');
+    expect(card).not.toHaveTextContent('4 GPUs');
+    expect(card).toHaveTextContent('AI servervLLMAI servicechatRuntime classnvidia');
+    expect(card).toHaveTextContent('Last start1m 35s until ready');
+    const live = await screen.findByRole('list', { name: 'Live GPU data of ai/chat-0' });
+    expect(live).toHaveTextContent('GPU 0');
+    expect(live).not.toHaveTextContent('GPU 1');
+    fireEvent.click(screen.getByRole('button', { name: 'gpu-1' }));
+    expect(onSelect).toHaveBeenCalledWith(gpuNode().target);
+  });
+
+  it('does not show the GPUs of others when the exporter names no Pod', async () => {
+    show(ref('Pod', 'chat-0'), { ...nothing, node: gpuNode(), pod: podDetails() }, [reading({ pods: [] })]);
+    expect(await screen.findByText(/does not say which GPU this Pod uses/)).toBeInTheDocument();
+    expect(screen.queryByText('97%')).not.toBeInTheDocument();
+  });
+
+  it('explains a Pod that waits, by the names that Kubernetes uses', async () => {
+    const waiting = gpuPod('train-0', {
+      gpus: 2,
+      requests: { 'nvidia.com/mig-1g.10gb': 2 },
+      ready: false,
+      unscheduledReason: '0/4 nodes are available',
+    });
+    const { getGpuLive } = show(waiting.target, { ...nothing, pod: podDetails({ pod: waiting, server: null }) });
+    const card = await screen.findByRole('region', { name: 'GPU' });
+    expect(card).toHaveTextContent('2 × nvidia.com/mig-1g.10gb');
+    expect(card).toHaveTextContent('Waiting for a node. 0/4 nodes are available');
+    expect(getGpuLive).not.toHaveBeenCalled();
+  });
+
+  it('calls an AI server without a GPU request what it is', async () => {
+    const pod = gpuPod('cpu-0', { gpus: 0, requests: {} });
+    show(pod.target, { ...nothing, pod: podDetails({ pod, server: 'Ollama', runtimeClass: null }) });
+    expect(await screen.findByRole('region', { name: 'AI server' })).toHaveTextContent('Ollama');
+    expect(screen.queryByRole('region', { name: 'GPU' })).not.toBeInTheDocument();
+  });
+
+  it('says what could not be read, and reads again together with the details', async () => {
+    const unread = [{ resource: 'Node gpu-1', error: forbidden }];
+    const { getGpuDetails, readAgain } = show(ref('Pod', 'chat-0'), { ...nothing, pod: podDetails(), unread });
+    expect(await screen.findByText('Node gpu-1 could not be read. access is forbidden')).toBeInTheDocument();
+    await act(async () => readAgain());
+    expect(getGpuDetails).toHaveBeenCalledTimes(2);
+
+    show(ref('Node', 'gpu-1'), null);
+    expect(await screen.findByText('GPU details could not be read. access is forbidden')).toBeInTheDocument();
+  });
+});

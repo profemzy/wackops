@@ -1,6 +1,16 @@
-import type { GpuTotals, GpuUnit } from '@/types/ipc';
+import type { GpuNode, GpuSharing, GpuTotals, GpuUnit } from '@/types/ipc';
 
 export const UNIT_NOUN: Record<GpuUnit, string> = { gpu: 'GPU', share: 'share', partition: 'partition' };
+
+export const SHARING: Record<GpuSharing, { label: string; detail: string }> = {
+  exclusive: { label: 'Not shared', detail: 'Each GPU belongs to one Pod at a time.' },
+  timeSlicing: {
+    label: 'Time-slicing',
+    detail: 'Pods take turns on the same GPU. Its memory is not divided, so one Pod can use it all.',
+  },
+  mps: { label: 'MPS', detail: 'Pods run on the same GPU at the same time, each with a share of its memory.' },
+  mig: { label: 'MIG', detail: 'Each GPU is split into partitions with their own memory.' },
+};
 
 export function plural(count: number, noun: string): string {
   return `${count} ${noun}${count === 1 ? '' : 's'}`;
@@ -26,4 +36,55 @@ export function describeFree(totals: GpuTotals, part: string): string {
 
 export function describeWaiting(pods: number, gpus: number): string {
   return `${plural(pods, 'Pod')} without a node, asking for ${gpus}`;
+}
+
+export function sum(values: number[]): number {
+  return values.reduce((total, value) => total + value, 0);
+}
+
+export function formatDuration(seconds: number): string {
+  if (seconds < 60) return `${seconds}s`;
+  if (seconds < 3600) return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
+  return `${Math.floor(seconds / 3600)}h ${Math.floor((seconds % 3600) / 60)}m`;
+}
+
+export function formatMemory(mib: number): string {
+  return `${Math.round((mib / 1024) * 10) / 10} GiB`;
+}
+
+/** What a Pod asks for by its Kubernetes names, which is all that is known without a node. */
+export function listRequests(requests: Record<string, number>): string {
+  return Object.entries(requests)
+    .map(([resource, count]) => `${count} × ${resource}`)
+    .join(', ');
+}
+
+/** What a Pod holds on this node, such as "2 GPUs". */
+export function describeRequests(requests: Record<string, number>, node: GpuNode): string {
+  return Object.entries(requests)
+    .map(([resource, count]) => {
+      const unit = node.slots.find((s) => s.resource === resource)?.unit ?? 'gpu';
+      return plural(count, UNIT_NOUN[unit]);
+    })
+    .join(' + ');
+}
+
+/** The GPUs of a node and their software, as far as the node reports them. */
+export function describeHardware(node: GpuNode): string[] {
+  return [
+    node.memoryMib !== null ? `${formatMemory(node.memoryMib)} memory each` : null,
+    node.driverVersion ? `Driver ${node.driverVersion}` : null,
+    node.cudaVersion ? `CUDA ${node.cudaVersion}` : null,
+  ].filter((fact) => fact !== null);
+}
+
+export function describeNode(node: GpuNode): string[] {
+  const onlyPartitions = node.slots.some((s) => s.capacity > 0) && node.slots.every((s) => s.unit === 'partition');
+  const count =
+    node.gpuCount !== null
+      ? plural(node.gpuCount, 'GPU')
+      : onlyPartitions
+        ? plural(sum(node.slots.map((s) => s.capacity)), 'partition')
+        : null;
+  return count ? [count, ...describeHardware(node)] : describeHardware(node);
 }

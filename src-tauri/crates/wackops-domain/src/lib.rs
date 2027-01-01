@@ -416,6 +416,9 @@ pub struct ResourceDetail {
     pub metrics_note: String,
     #[serde(default)]
     pub gitops_owner: Option<GitOpsOwner>,
+    /// Whether `GpuDetails` has more about this object.
+    #[serde(default)]
+    pub uses_gpu: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -15,8 +15,14 @@ function reason(error: ErrorDetail | null): string {
   return error?.message ?? 'The live data could not be read.';
 }
 
-/** Live GPU data of a cluster. Reads again while the user can see it, and only if it is turned on. */
-export function useGpuLive(contextId: string | null, generation: Generation) {
+/** Tells every place that shows live data when the user turns it on or off in one of them. */
+const turned = new EventTarget();
+
+/**
+ * Live GPU data of a cluster, or of one node. Reads again while the user can see it, and only if it
+ * is turned on.
+ */
+export function useGpuLive(contextId: string | null, generation: Generation, node: string | null = null) {
   const [live, setLive] = useState<GpuLiveState>({ status: 'loading', enabled: null });
   const seqRef = useRef(0);
   const busyRef = useRef(false);
@@ -34,14 +40,14 @@ export function useGpuLive(contextId: string | null, generation: Generation) {
   const read = useCallback(async (): Promise<GpuLiveState> => {
     if (!contextId) return { status: 'loading', enabled: null };
     try {
-      const res = await getApi().getGpuLive(contextId, generation);
+      const res = await getApi().getGpuLive(contextId, generation, node);
       if (res.data && !res.data.enabled) return { status: 'off', enabled: false };
       if (res.data && res.state === 'live') return { status: 'on', enabled: true, nodes: res.data.nodes };
       return { status: 'failed', enabled: true, error: reason(res.error) };
     } catch (err) {
       return { status: 'failed', enabled: true, error: String(err) };
     }
-  }, [contextId, generation]);
+  }, [contextId, generation, node]);
 
   const refresh = useCallback(async () => {
     if (!busyRef.current) await run(read);
@@ -53,6 +59,15 @@ export function useGpuLive(contextId: string | null, generation: Generation) {
     return () => {
       seqRef.current += 1;
     };
+  }, [run, read]);
+
+  const turnsRef = useRef(false);
+  useEffect(() => {
+    const readAgain = () => {
+      if (!turnsRef.current) void run(read);
+    };
+    turned.addEventListener('change', readAgain);
+    return () => turned.removeEventListener('change', readAgain);
   }, [run, read]);
 
   const polls = live.enabled === true && live.status !== 'loading';
@@ -78,6 +93,9 @@ export function useGpuLive(contextId: string | null, generation: Generation) {
       } catch (err) {
         return { status: 'failed', enabled: !on, error: String(err) };
       }
+      turnsRef.current = true;
+      turned.dispatchEvent(new Event('change'));
+      turnsRef.current = false;
       return read();
     });
   };

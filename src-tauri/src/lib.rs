@@ -13,11 +13,12 @@ use wackops_domain::{
     AiContextEgressPolicy, AiContextPolicyEntry, AiModelsResult, AiProviderProfile,
     AiProviderProfileInput, AiSettings, AiStreamEnvelope, ApiResourceDescriptor, BlastRadius,
     ContextId, ContextInfo, DependencyGraph, DiagnosticsReport, ErrorDetail, EventSummary,
-    Generation, GpuLive, GpuOverview, HelmListResult, HelmReleaseSummary, HelmRevisionDiff,
-    HomeOverview, IncidentReport, LogBatch, LogLine, MutationRequest, NamespaceScope,
-    PortForwardInfo, PrepareAiPromptRequest, PreparedPromptManifest, ProjectDefinition,
-    RbacCheckRequest, RbacCheckResult, ResourceDetail, ResourceRef, ResourceSummary,
-    ScopedResponse, SearchResultItem, StorageProblem, UserPreferences, WriteModeState,
+    Generation, GpuDetails, GpuLive, GpuOverview, HelmListResult, HelmReleaseSummary,
+    HelmRevisionDiff, HomeOverview, IncidentReport, LogBatch, LogLine, MutationRequest,
+    NamespaceScope, PortForwardInfo, PrepareAiPromptRequest, PreparedPromptManifest,
+    ProjectDefinition, RbacCheckRequest, RbacCheckResult, ResourceDetail, ResourceRef,
+    ResourceSummary, ScopedResponse, SearchResultItem, StorageProblem, UserPreferences,
+    WriteModeState,
 };
 use wackops_engine::WackOpsEngine;
 
@@ -263,12 +264,25 @@ async fn get_gpu_overview(
 }
 
 #[tauri::command]
+async fn get_gpu_details(
+    state: State<'_, AppState>,
+    target: ResourceRef,
+    generation: Generation,
+) -> Result<ScopedResponse<GpuDetails>, String> {
+    Ok(state.engine.get_gpu_details(&target, generation).await)
+}
+
+#[tauri::command]
 async fn get_gpu_live(
     state: State<'_, AppState>,
     context_id: ContextId,
     generation: Generation,
+    node: Option<String>,
 ) -> Result<ScopedResponse<GpuLive>, String> {
-    Ok(state.engine.get_gpu_live(&context_id, generation).await)
+    Ok(state
+        .engine
+        .get_gpu_live(&context_id, generation, node.as_deref())
+        .await)
 }
 
 #[tauri::command]
@@ -711,6 +725,7 @@ pub fn run() {
             get_dependency_graph,
             get_incidents,
             get_gpu_overview,
+            get_gpu_details,
             get_gpu_live,
             set_gpu_live,
             check_rbac,
