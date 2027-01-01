@@ -1793,10 +1793,17 @@ textarea {
   font-size: 0.84rem;
 }
 
-.gpu-details-live p {
-  margin: 0 0 8px;
+.gpu-details-live {
   font-size: 0.77rem;
   color: var(--wackops-ink-muted);
+}
+
+.gpu-details-live p {
+  margin: 0 0 8px;
+}
+
+.gpu-details-live span {
+  margin-left: 10px;
 }
 
 .gpu-node .kv-val .card-link-btn {

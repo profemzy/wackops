@@ -87,8 +87,18 @@ function gpusOf(pod: string, gpus: GpuReading[]): GpuReading[] {
   });
 }
 
-/** All GPUs of a node, or only the ones of `pod` (`namespace/name`). */
-export function LiveGpus({ node, live, pod }: { node: string; live: GpuLiveState; pod?: string }) {
+/** All GPUs of a node, or only the ones of `pod` (`namespace/name`), which may share them. */
+export function LiveGpus({
+  node,
+  live,
+  pod,
+  isShared = false,
+}: {
+  node: string;
+  live: GpuLiveState;
+  pod?: string;
+  isShared?: boolean;
+}) {
   if (live.status !== 'on') return null;
   const readings = live.nodes.find((n) => n.node === node);
   if (!readings || readings.error) {
@@ -109,6 +119,9 @@ export function LiveGpus({ node, live, pod }: { node: string; live: GpuLiveState
           <LiveGpu key={gpu.id} gpu={gpu} />
         ))}
       </ul>
+      {isShared && (
+        <p className="gpu-node-note">These numbers are for the whole GPU, which other Pods can use too.</p>
+      )}
       <p className="gpu-node-note">Live data from the Pod {readings.exporter}.</p>
     </>
   );

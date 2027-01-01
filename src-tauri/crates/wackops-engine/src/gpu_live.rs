@@ -69,7 +69,6 @@ impl WackOpsEngine {
         limit: Duration,
         node: Option<&str>,
     ) -> Result<GpuLive, KubeError> {
-        let is_wanted = |name: &str| node.is_none_or(|node| node == name);
         let deadline = Instant::now() + limit;
         let enabled = self.storage.gpu_live_enabled(context_id.as_str());
         if !enabled.map_err(|e| KubeError::Internal(e.to_string()))? {
@@ -80,7 +79,7 @@ impl WackOpsEngine {
                 return Err(KubeError::Offline("simulated".into()));
             }
             let mut nodes = demo.gpu_readings();
-            nodes.retain(|n| is_wanted(&n.node));
+            nodes.retain(|n| node.is_none_or(|node| node == n.node));
             return Ok(GpuLive {
                 enabled: true,
                 nodes,
@@ -88,8 +87,7 @@ impl WackOpsEngine {
         }
         let prepare = async {
             let client = self.get_or_build_client(context_id).await?;
-            let mut exporters = list_gpu_exporters(&client).await?;
-            exporters.retain(|e| is_wanted(&e.node));
+            let exporters = list_gpu_exporters(&client, node).await?;
             let denied = denied_namespaces(&client, context_id, &exporters).await;
             Ok((client, exporters, denied))
         };

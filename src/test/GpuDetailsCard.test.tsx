@@ -58,7 +58,7 @@ describe('GPU card in the details', () => {
     const { onSelect } = show(ref('Pod', 'chat-0'), { ...nothing, node: gpuNode(), pod }, gpus);
 
     const card = await screen.findByRole('region', { name: 'GPU' });
-    expect(card).toHaveTextContent('1 GPU (NVIDIA A100)');
+    expect(card).toHaveTextContent('1 GPU · NVIDIA A10024 GiB memory each');
     expect(card).not.toHaveTextContent('4 GPUs');
     expect(card).toHaveTextContent('AI servervLLMAI servicechatRuntime classnvidia');
     expect(card).toHaveTextContent('Last start1m 35s until ready');
@@ -73,6 +73,67 @@ describe('GPU card in the details', () => {
     show(ref('Pod', 'chat-0'), { ...nothing, node: gpuNode(), pod: podDetails() }, [reading({ pods: [] })]);
     expect(await screen.findByText(/does not say which GPU this Pod uses/)).toBeInTheDocument();
     expect(screen.queryByText('97%')).not.toBeInTheDocument();
+  });
+
+  it('does not give a Pod the memory and the load of the whole GPU that it shares', async () => {
+    const slot = { resource: 'nvidia.com/gpu', unit: 'share' as const, capacity: 4, allocatable: 4, requested: null };
+    const node = gpuNode({ sharing: 'mps', slots: [slot] });
+    show(ref('Pod', 'chat-0'), { ...nothing, node, pod: podDetails() }, [reading()]);
+    const card = await screen.findByRole('region', { name: 'GPU' });
+    expect(card).toHaveTextContent('1 share · NVIDIA A10024 GiB memory per whole GPU');
+    expect(await screen.findByText(/for the whole GPU, which other Pods can use too/)).toBeInTheDocument();
+  });
+
+  it('names the partition of a Pod, and warns if its node no longer offers it', async () => {
+    const requests = { 'nvidia.com/mig-1g.10gb': 1 };
+    const slot = { resource: 'nvidia.com/mig-1g.10gb', unit: 'partition' as const, capacity: 0, allocatable: 0, requested: null };
+    const pod = podDetails({ pod: gpuPod('chat-0', { requests }) });
+    show(ref('Pod', 'chat-0'), { ...nothing, node: gpuNode({ sharing: 'mig', slots: [slot] }), pod });
+    const card = await screen.findByRole('region', { name: 'GPU' });
+    expect(card).toHaveTextContent('1 partition (1g.10gb) · NVIDIA A10024 GiB memory per whole GPU');
+    expect(card).toHaveTextContent('does not offer this to new Pods any more');
+  });
+
+  it('keeps the live data switch in place, so that it can be turned back', async () => {
+    let enabled = false;
+    setApiClientForTesting({
+      getGpuDetails: async (_, generation) => answer('ctx', generation, { ...nothing, node: gpuNode() }),
+      getGpuLive: async (contextId, generation) =>
+        answer(contextId, generation, {
+          enabled,
+          nodes: enabled ? [{ node: 'gpu-1', exporter: 'gpu-operator/dcgm', gpus: [reading()], error: null }] : [],
+        }),
+      setGpuLive: async (_, on) => {
+        enabled = on;
+      },
+    } as Partial<WackOpsApi> as WackOpsApi);
+    render(<GpuDetailsCard detail={detailOf(ref('Node', 'gpu-1'))} generation={1} onSelect={() => {}} />);
+    const button = await screen.findByRole('button', { name: 'Show live GPU data' });
+    button.focus();
+    fireEvent.click(button);
+    expect(await screen.findByRole('list', { name: 'Live GPU data of gpu-1' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Turn off live data' })).toHaveFocus();
+  });
+
+  it('ignores a late answer, and reads once for a new generation', async () => {
+    const answers: ((model: string) => void)[] = [];
+    const getGpuDetails = vi.fn(
+      (_: ResourceRef, generation: number) =>
+        new Promise<ReturnType<typeof answer<GpuDetails>>>((resolve) => {
+          answers.push((model) => resolve(answer('ctx', generation, { ...nothing, node: gpuNode({ model }) })));
+        }),
+    );
+    const getGpuLive = async (contextId: string, generation: number) =>
+      answer(contextId, generation, { enabled: false, nodes: [] });
+    setApiClientForTesting({ getGpuDetails, getGpuLive } as Partial<WackOpsApi> as WackOpsApi);
+    const before = detailOf(ref('Node', 'gpu-1'));
+    const { rerender } = render(<GpuDetailsCard detail={before} generation={1} onSelect={() => {}} />);
+    rerender(<GpuDetailsCard detail={before} generation={2} onSelect={() => {}} />);
+    expect(getGpuDetails).toHaveBeenCalledTimes(1);
+    rerender(<GpuDetailsCard detail={detailOf(ref('Node', 'gpu-1'))} generation={2} onSelect={() => {}} />);
+    await act(async () => answers[1]!('New model'));
+    await act(async () => answers[0]!('Old model'));
+    expect(screen.getByText('New model')).toBeInTheDocument();
   });
 
   it('explains a Pod that waits, by the names that Kubernetes uses', async () => {

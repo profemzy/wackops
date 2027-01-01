@@ -115,20 +115,14 @@ fn node_slots(node: &ResourceSummary, pods: PodsRead<'_>) -> Vec<GpuSlots> {
     else {
         return Vec::new();
     };
-    let requested = pods.all().map(|pods| {
-        let mut requested = GpuCounts::new();
-        for facts in active_pods_on(node, pods) {
-            for (resource, count) in &facts.requests {
-                *requested.entry(resource.clone()).or_default() += count;
-            }
+    let mut held = GpuCounts::new();
+    for facts in active_pods_on(node, pods.items().unwrap_or_default()) {
+        for (resource, count) in &facts.requests {
+            *held.entry(resource.clone()).or_default() += count;
         }
-        requested
-    });
+    }
     let count = |counts: &GpuCounts, resource: &str| counts.get(resource).copied().unwrap_or(0);
-    let resources: BTreeSet<&String> = capacity
-        .keys()
-        .chain(requested.iter().flat_map(BTreeMap::keys))
-        .collect();
+    let resources: BTreeSet<&String> = capacity.keys().chain(held.keys()).collect();
     resources
         .into_iter()
         .map(|resource| GpuSlots {
@@ -136,9 +130,10 @@ fn node_slots(node: &ResourceSummary, pods: PodsRead<'_>) -> Vec<GpuSlots> {
             unit: unit(node, resource),
             capacity: count(capacity, resource),
             allocatable: count(allocatable, resource),
-            requested: requested.as_ref().map(|r| count(r, resource)),
+            requested: pods.all().map(|_| count(&held, resource)),
         })
-        .filter(|s| s.capacity > 0 || s.requested.is_some_and(|r| r > 0))
+        // Pods keep what they hold after the device plugin is gone
+        .filter(|s| s.capacity > 0 || count(&held, &s.resource) > 0)
         .collect()
 }
 

@@ -4,9 +4,15 @@ import { getApi } from '@/api/client';
 import { LiveGpus, LiveSwitch } from '@/components/GpuLiveData';
 import { GpuNodeBody } from '@/components/GpuNodeBody';
 import { StartTimeline } from '@/components/GpuStartTimeline';
-import { SHARING, describeHardware, describeNode, describeRequests, listRequests } from '@/components/gpuText';
+import {
+  SHARING,
+  describeHeld,
+  describeHeldHardware,
+  describeNode,
+  listRequests,
+} from '@/components/gpuText';
 import { useGpuLive } from '@/components/useGpuLive';
-import type { Generation, GpuDetails, GpuNode, GpuPodDetails, ResourceDetail, ResourceRef } from '@/types/ipc';
+import type { Generation, GpuDetails, GpuNode, GpuPod, GpuPodDetails, ResourceDetail, ResourceRef } from '@/types/ipc';
 
 interface GpuDetailsCardProps {
   /** Every new read of the details also reads the GPUs again. */
@@ -35,7 +41,9 @@ export function GpuDetailsCard({ detail, generation, onSelect }: GpuDetailsCardP
     return () => {
       isCurrent = false;
     };
-  }, [detail, generation]);
+    // A new generation brings a new detail, which must not be read twice
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [detail]);
 
   if (gpu && !gpu.node && !gpu.pod) return null;
   const isAiOnly = gpu?.pod?.pod.gpus === 0;
@@ -76,15 +84,21 @@ function Title({ children, facts }: { children: ReactNode; facts: string[] }) {
   );
 }
 
-function Live({ node, pod, generation }: { node: GpuNode; pod?: ResourceRef; generation: Generation }) {
+function Live({ node, pod, generation }: { node: GpuNode; pod?: GpuPod; generation: Generation }) {
   const { live, turn } = useGpuLive(node.target.contextId, generation, node.target.name);
-  if (live.status === 'on') {
-    return <LiveGpus node={node.target.name} live={live} pod={pod && `${pod.namespace}/${pod.name}`} />;
-  }
   return (
-    <div className="gpu-details-live">
-      <LiveSwitch live={live} onTurn={(on) => void turn(on)} />
-    </div>
+    <>
+      <LiveGpus
+        node={node.target.name}
+        live={live}
+        pod={pod && `${pod.target.namespace}/${pod.target.name}`}
+        isShared={pod && node.slots.some((s) => s.unit === 'share' && s.resource in pod.requests)}
+      />
+      <div className="gpu-details-live">
+        <LiveSwitch live={live} onTurn={(on) => void turn(on)} />
+        {live.enabled !== null && <span>For the whole cluster</span>}
+      </div>
+    </>
   );
 }
 
@@ -135,11 +149,18 @@ function PodGpus({
   return (
     <>
       {pod.gpus > 0 && (
-        <Title facts={node ? describeHardware(node) : []}>
+        <Title facts={node ? describeHeldHardware(pod.requests, node) : []}>
           {node
-            ? `${describeRequests(pod.requests, node)} (${node.model ?? 'model not reported'})`
+            ? `${describeHeld(pod.requests, node)} · ${node.model ?? 'model not reported'}`
             : listRequests(pod.requests)}
         </Title>
+      )}
+      {node?.slots.some((s) => s.resource in pod.requests && s.capacity === 0) && (
+        <p className="gpu-node-note warning">
+          <TriangleAlert size={13} aria-hidden="true" />
+          Its node does not offer this to new Pods any more. The Pod keeps it, but may not get it back after a restart.
+          Check the device plugin.
+        </p>
       )}
       {pod.unscheduledReason && (
         <p className="gpu-node-note warning">
@@ -163,7 +184,7 @@ function PodGpus({
           <StartTimeline start={start} />
         </div>
       )}
-      {node && <Live node={node} pod={pod.target} generation={generation} />}
+      {node && <Live node={node} pod={pod} generation={generation} />}
     </>
   );
 }

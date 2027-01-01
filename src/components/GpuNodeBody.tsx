@@ -1,13 +1,12 @@
 import type { ReactNode } from 'react';
 import { TriangleAlert } from 'lucide-react';
 import { HealthBadge } from '@/components/StatusBadge';
-import { SHARING, describeRequests, plural, sum } from '@/components/gpuText';
+import { SHARING, describeRequests, partitionName, plural, sum } from '@/components/gpuText';
 import type { GpuNode, GpuPod, GpuSlots, ResourceRef } from '@/types/ipc';
 
-/** `nvidia.com/mig-1g.10gb` is a 1g.10gb partition. Other names say nothing about the size. */
 function slotUnit(slot: GpuSlots): string {
-  const name = slot.resource.split('/')[1] ?? '';
-  return slot.unit === 'partition' && name !== 'gpu' ? ` × ${name.replace(/^mig-/, '')}` : '';
+  const name = partitionName(slot);
+  return name ? ` × ${name}` : '';
 }
 
 function HolderTile({
@@ -74,7 +73,7 @@ export function GpuNodeBody({
             const free = slot.requested === null ? null : slot.allocatable - slot.requested;
             const lost = slot.capacity - slot.allocatable;
             return [
-              free === null ? (
+              free === null && slot.allocatable === 0 ? null : free === null ? (
                 <div key={`${slot.resource}-unknown`} className="gpu-tile free span-2">
                   <span className="gpu-tile-name">{`${slot.allocatable}${unit} in total`}</span>
                   <span className="gpu-tile-sub">Use by other Pods is unknown</span>

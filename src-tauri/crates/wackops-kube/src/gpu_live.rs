@@ -36,10 +36,19 @@ pub struct GpuExporter {
     pub in_daemon_set: bool,
 }
 
-/// One exporter for each node. A Service would answer for only one of them.
-pub async fn list_gpu_exporters(client: &Client) -> Result<Vec<GpuExporter>, KubeError> {
+/// One exporter for each node, or the one on `node`. A Service would answer for only one of them.
+pub async fn list_gpu_exporters(
+    client: &Client,
+    node: Option<&str>,
+) -> Result<Vec<GpuExporter>, KubeError> {
     let api: Api<Pod> = Api::all(client.clone());
-    let params = EXPORTER_LABELS.map(|labels| ListParams::default().labels(labels));
+    let params = EXPORTER_LABELS.map(|labels| {
+        let params = ListParams::default().labels(labels);
+        match node {
+            Some(node) => params.fields(&format!("spec.nodeName={node}")),
+            None => params,
+        }
+    });
     let (operator, chart) = tokio::try_join!(api.list(&params[0]), api.list(&params[1]))
         .map_err(KubeError::from_kube)?;
     Ok(one_per_node(

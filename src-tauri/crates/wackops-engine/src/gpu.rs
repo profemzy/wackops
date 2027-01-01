@@ -401,7 +401,7 @@ mod tests {
                     .filter(|p| p["spec"]["nodeName"] == name)
                     .cloned()
                     .collect();
-                answers.insert(format!("spec.nodeName%3D{name}"), list(&on_node));
+                answers.insert(format!("/api/v1/pods on {name}"), list(&on_node));
             }
             for pod in &self.pods {
                 let text = |field| pod["metadata"][field].as_str().unwrap();
@@ -428,7 +428,7 @@ mod tests {
                 ("dcgm-exporter%2C", "app.kubernetes.io/name"),
             ] {
                 let pods = self.pods.iter();
-                let found: Vec<Value> = pods
+                let mut found: Vec<Value> = pods
                     .filter(|p| {
                         let label = p["metadata"]["labels"][key].as_str();
                         label.is_some_and(|name| name.ends_with("dcgm-exporter"))
@@ -436,6 +436,15 @@ mod tests {
                     .cloned()
                     .collect();
                 answers.insert(query.into(), list(&found));
+                for node in &self.nodes {
+                    let name = node["metadata"]["name"].as_str().unwrap();
+                    let (on_node, others) = found
+                        .into_iter()
+                        .partition(|p: &Value| p["spec"]["nodeName"] == name);
+                    let on_node: Vec<Value> = on_node;
+                    answers.insert(format!("{query} on {name}"), list(&on_node));
+                    found = others;
+                }
             }
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("http://{}", listener.local_addr().unwrap());
@@ -467,9 +476,9 @@ mod tests {
                             path = query.to_string();
                         }
                     }
-                    if let Some((_, query)) = target.split_once("fieldSelector=spec.nodeName") {
-                        let value = query.split('&').next().unwrap_or_default();
-                        path = format!("spec.nodeName{value}");
+                    if let Some((_, query)) = target.split_once("fieldSelector=spec.nodeName%3D") {
+                        let node = query.split('&').next().unwrap_or_default();
+                        path = format!("{path} on {node}");
                     }
                     all_requests.lock().unwrap().push(path.clone());
                     let refusal = |code: u16, reason: &str| json!({ "kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Failure", "code": code, "reason": reason, "message": reason });
@@ -1396,8 +1405,14 @@ mod tests {
             .await;
         let only = only.data.unwrap().nodes;
         assert_eq!((only.len(), only[0].node.as_str()), (1, "gpu-2"));
-        let asked = cluster.requests.lock().unwrap().join("\n");
-        assert_eq!(asked.matches(":9400").count(), 1, "{asked}");
+        let asked = cluster.requests.lock().unwrap().clone();
+        let lists = asked.iter().filter(|path| path.contains("dcgm-exporter"));
+        assert!(
+            lists.clone().all(|path| path.ends_with(" on gpu-2")),
+            "{asked:?}"
+        );
+        // Two lists, the access check and the exporter
+        assert_eq!((lists.count(), asked.len()), (2, 4), "{asked:?}");
 
         let scope = NamespaceScope::AllNamespaces;
         let report = cluster
@@ -1568,7 +1583,7 @@ mod tests {
 
     #[tokio::test]
     async fn details_of_a_node_say_when_its_pods_are_unknown() {
-        let cluster = cluster_for_details(vec!["spec.nodeName%3Dgpu-1"])
+        let cluster = cluster_for_details(vec!["/api/v1/pods on gpu-1"])
             .connect()
             .await;
         let details = cluster.node_details("gpu-1").await;
@@ -1611,6 +1626,40 @@ mod tests {
         let details = cluster.pod_details("ai", "cpu-server").await;
         assert!(details.node.is_none() && details.unread.is_empty());
         assert_eq!(details.pod.unwrap().server.as_deref(), Some("Ollama"));
+    }
+
+    #[tokio::test]
+    async fn details_of_a_pod_know_what_it_holds_while_the_device_plugin_is_down() {
+        let mig = "nvidia.com/mig-1g.10gb";
+        let cluster = Cluster {
+            nodes: vec![
+                node(
+                    "mig",
+                    json!({ mig: "0" }),
+                    json!({ "nvidia.com/gpu.product": "NVIDIA-H100-80GB-HBM3", "nvidia.com/gpu.sharing-strategy": "none" }),
+                ),
+                node(
+                    "mps",
+                    json!({ "nvidia.com/gpu": "0" }),
+                    json!({ "nvidia.com/gpu.product": "Tesla-T4-SHARED", "nvidia.com/gpu.sharing-strategy": "mps" }),
+                ),
+            ],
+            pods: vec![
+                pod("ai", "slice", "mig", json!({ mig: "1" })),
+                pod("ai", "part", "mps", json!({ "nvidia.com/gpu": "1" })),
+            ],
+            ..Default::default()
+        };
+        let cluster = cluster.connect().await;
+        for (name, sharing, unit) in [
+            ("slice", GpuSharing::Mig, GpuUnit::Partition),
+            ("part", GpuSharing::Mps, GpuUnit::Share),
+        ] {
+            let node = cluster.pod_details("ai", name).await.node.unwrap();
+            let slot = &node.slots[0];
+            assert_eq!((node.sharing, slot.unit), (Some(sharing), unit), "{name}");
+            assert_eq!((slot.capacity, slot.requested), (0, None), "{name}");
+        }
     }
 
     #[tokio::test]

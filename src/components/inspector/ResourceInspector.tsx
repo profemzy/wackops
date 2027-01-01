@@ -937,7 +937,7 @@ export function ResourceInspector({
 
               {detail.usesGpu && (
                 <GpuDetailsCard
-                  key={targetInstanceKey}
+                  key={detail.summary.resourceRef.uid}
                   detail={detail}
                   generation={generation}
                   onSelect={(ref) => onSelectSibling?.(ref)}

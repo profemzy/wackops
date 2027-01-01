@@ -1,4 +1,4 @@
-import type { GpuNode, GpuSharing, GpuTotals, GpuUnit } from '@/types/ipc';
+import type { GpuNode, GpuSharing, GpuSlots, GpuTotals, GpuUnit } from '@/types/ipc';
 
 export const UNIT_NOUN: Record<GpuUnit, string> = { gpu: 'GPU', share: 'share', partition: 'partition' };
 
@@ -69,15 +69,46 @@ export function describeRequests(requests: Record<string, number>, node: GpuNode
     .join(' + ');
 }
 
-/** The GPUs of a node and their software, as far as the node reports them. */
-export function describeHardware(node: GpuNode): string[] {
+/** `nvidia.com/mig-1g.10gb` is a 1g.10gb partition. Other names say nothing about the size. */
+export function partitionName(slot: GpuSlots): string | null {
+  const name = slot.resource.split('/')[1] ?? '';
+  return slot.unit === 'partition' && name !== 'gpu' ? name.replace(/^mig-/, '') : null;
+}
+
+/** What a Pod holds on this node, such as "1 partition (1g.10gb)". */
+export function describeHeld(requests: Record<string, number>, node: GpuNode): string {
+  return Object.entries(requests)
+    .map(([resource, count]) => {
+      const slot = node.slots.find((s) => s.resource === resource);
+      const name = slot ? partitionName(slot) : null;
+      return `${plural(count, UNIT_NOUN[slot?.unit ?? 'gpu'])}${name ? ` (${name})` : ''}`;
+    })
+    .join(' + ');
+}
+
+/** The node reports the memory of a whole GPU, unless it offers every partition as if it were a GPU. */
+export function describeHeldHardware(requests: Record<string, number>, node: GpuNode): string[] {
+  const held = node.slots.filter((s) => s.resource in requests);
+  const isPart = held.some((s) => s.unit === 'share' || partitionName(s) !== null);
+  // What AMD reports for its partitions is not known
+  const memory = held.some((s) => s.resource.startsWith('amd.com/') && partitionName(s) !== null)
+    ? null
+    : describeMemory(node, isPart ? 'per whole GPU' : 'each');
+  return [memory, ...describeSoftware(node)].filter((fact) => fact !== null);
+}
+
+function describeMemory(node: GpuNode, scope: string): string | null {
+  return node.memoryMib !== null ? `${formatMemory(node.memoryMib)} memory ${scope}` : null;
+}
+
+function describeSoftware(node: GpuNode): string[] {
   return [
-    node.memoryMib !== null ? `${formatMemory(node.memoryMib)} memory each` : null,
     node.driverVersion ? `Driver ${node.driverVersion}` : null,
     node.cudaVersion ? `CUDA ${node.cudaVersion}` : null,
   ].filter((fact) => fact !== null);
 }
 
+/** The GPUs of a node and their software, as far as the node reports them. */
 export function describeNode(node: GpuNode): string[] {
   const onlyPartitions = node.slots.some((s) => s.capacity > 0) && node.slots.every((s) => s.unit === 'partition');
   const count =
@@ -86,5 +117,5 @@ export function describeNode(node: GpuNode): string[] {
       : onlyPartitions
         ? plural(sum(node.slots.map((s) => s.capacity)), 'partition')
         : null;
-  return count ? [count, ...describeHardware(node)] : describeHardware(node);
+  return [count, describeMemory(node, 'each'), ...describeSoftware(node)].filter((fact) => fact !== null);
 }
