@@ -158,6 +158,23 @@ describe('questions that fit the state of a Pod', () => {
       'job has finished while others still run',
       ['api', false],
     ],
+    [
+      // The Rust code names the state of such a Pod after the sidecar
+      'sidecar',
+      podOf('Init:Error', [
+        container({ ready: false, state: 'Terminated', reason: 'Completed' }),
+        sidecar({ ready: false, state: 'Terminated', reason: 'Error' }),
+      ]),
+      'The work is done, but istio-proxy ended with Error',
+      ['api', false],
+    ],
+    [
+      // What it does now explains why it does not stop, not an earlier crash
+      'terminating',
+      podOf('Terminating', [container({ restarts: 1, lastTermination: ended('Error', 1) })]),
+      'Status: Terminating',
+      ['api', false],
+    ],
     ['terminating', podOf('Terminating', [container({ ready: false })]), 'Status: Terminating', ['api', false]],
     [
       'terminating',
@@ -213,7 +230,7 @@ describe('questions that fit the state of a Pod', () => {
     const finished = detailOf('Pod', {
       statusLabel: 'Succeeded',
       health: 'info',
-      containers: [container({ ...done, ...old }), sidecar({ ...done, reason: 'Error' })],
+      containers: [container({ ...done, ...old })],
     });
     for (const detail of [detailOf('Pod'), recovered, finished]) {
       expect(playbooksFor('Pod', detail).suggested).toBeNull();
@@ -258,8 +275,10 @@ describe('questions for other resources', () => {
       reason: 'Status: Degraded, 3 of 3 ready, 1 updated',
       neighbors: true,
     });
+    expect(workload('warning', 'Progressing', 3, 1)?.label).toBe('Why is the rollout not done?');
+    expect(workload('danger', 'Unavailable', 0, 3)?.label).toBe('Why is it down?');
     expect(workload('warning', 'Progressing', 1, 3)).toMatchObject({
-      label: 'Why is the rollout not done?',
+      label: 'Why are replicas not ready?',
       reason: 'Status: Progressing, 1 of 3 ready',
     });
   });
@@ -279,7 +298,13 @@ describe('questions for other resources', () => {
 
   it('finds the Pods of a Deployment and what leads to them, broken ones first', () => {
     const node = (kind: string, health = 'healthy') => ({ uid: kind, kind, name: 'x', health, statusLabel: 'S' });
-    const edge = (sourceUid: string, targetUid: string) => ({ id: `${sourceUid}-${targetUid}`, sourceUid, targetUid });
+    const edge = (sourceUid: string, targetUid: string) => ({
+      id: `${sourceUid}-${targetUid}`,
+      sourceUid,
+      targetUid,
+      sourceKind: sourceUid.replace(/\d/g, ''),
+      targetKind: targetUid.replace(/\d/g, ''),
+    });
     const graph = {
       nodes: [...['Deployment', 'ReplicaSet', 'Service', 'Ingress', 'Node', 'Job'].map((k) => node(k)), node('Pod', 'danger')],
       edges: [
@@ -293,17 +318,36 @@ describe('questions for other resources', () => {
     } as unknown as DependencyGraph;
     const around = (uid: string) => {
       const { upstream, downstream, neighborSummaries } = neighborhood(graph, { uid } as ResourceRef);
-      return [upstream.map((e) => e.sourceUid), downstream.map((e) => e.targetUid), neighborSummaries!.map((s) => s.split('/')[0])];
+      return [upstream.map((e) => e.sourceUid).sort(), downstream.map((e) => e.targetUid).sort(), neighborSummaries!.map((s) => s.split('/')[0])];
     };
     expect(around('Deployment')).toEqual([
-      ['ReplicaSet', 'Pod', 'Service', 'Ingress'],
+      ['Ingress', 'Pod', 'ReplicaSet', 'Service'],
       [],
       ['Pod', 'ReplicaSet', 'Service', 'Ingress'],
     ]);
     expect(around('Ingress')).toEqual([
       [],
-      ['Service', 'Pod', 'ReplicaSet', 'Node', 'Deployment'],
+      ['Deployment', 'Node', 'Pod', 'ReplicaSet', 'Service'],
       ['Pod', 'Deployment', 'ReplicaSet', 'Service', 'Node'],
+    ]);
+
+    // The AI gets 40 connections per direction, and the Service must be among them
+    const pods = Array.from({ length: 60 }, (_, i) => node(`Pod${i}`, i === 59 ? 'danger' : 'healthy'));
+    const large = {
+      nodes: [...graph.nodes.filter((n) => n.kind !== 'Pod'), ...pods],
+      edges: [
+        edge('ReplicaSet', 'Deployment'),
+        ...pods.map((p) => edge(p.uid, 'ReplicaSet')),
+        ...pods.map((p) => edge('Service', p.uid)),
+        edge('Ingress', 'Service'),
+      ],
+    } as unknown as DependencyGraph;
+    const first = neighborhood(large, { uid: 'Deployment' } as ResourceRef).upstream.slice(0, 4);
+    expect(first.map((e) => e.id).sort()).toEqual([
+      'Ingress-Service',
+      'Pod59-ReplicaSet',
+      'ReplicaSet-Deployment',
+      'Service-Pod59',
     ]);
   });
 });
@@ -329,7 +373,7 @@ describe('ready-made questions in the details panel', () => {
       maxContextTokens: 8192,
     }) as unknown as PreparedPromptManifest;
 
-  const setup = async (detail: ResourceDetail, api: Partial<WackOpsApi> = {}, trigger?: InspectorAiTrigger) => {
+  const setup = async (detail: ResourceDetail, api: Partial<WackOpsApi> = {}, trigger?: InspectorAiTrigger, maximized = false) => {
     const prepare = vi.fn((_req: PrepareAiPromptRequest) => {});
     setApiClientForTesting({
       getResourceDetail: async () => ({
@@ -359,7 +403,7 @@ describe('ready-made questions in the details panel', () => {
         writeModeActive={false}
         aiAvailability="ready"
         dock="right"
-        maximized={false}
+        maximized={maximized}
         width={540}
         height={380}
         pinned={false}
@@ -503,6 +547,38 @@ describe('ready-made questions in the details panel', () => {
     ask('Explain the YAML');
     await waitFor(() => expect(prepare).toHaveBeenCalledTimes(1));
     expect(kinds(prepare.mock.lastCall![0])).toEqual(['resourceSummary', 'resourceEvents', 'resourceYaml']);
+
+    // Another question in the same box gets them
+    fireEvent.change(screen.getByLabelText('Ask AI about this resource'), { target: { value: 'Why does it crash?' } });
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Prepare' })).toBeEnabled());
+    ask('Prepare');
+    await waitFor(() => expect(prepare).toHaveBeenCalledTimes(2));
+    expect(kinds(prepare.mock.lastCall![0])).toContain('podLogs');
+  });
+
+  it('sends the logs chosen in the log viewer and no others', async () => {
+    const fetchPodLogs = vi.fn(async () => [{ seq: 3, timestamp: null, text: 'hello' }]);
+    const { prepare } = await setup(crashing, { fetchPodLogs, stopLogStream: async () => {} });
+    await screen.findByRole('button', { name: /Why does it crash/ });
+    fireEvent.click(screen.getByRole('tab', { name: 'Logs' }));
+    await screen.findByText('hello');
+    ask('Explain');
+    await waitFor(() => expect(prepare).toHaveBeenCalledTimes(1));
+    expect(kinds(prepare.mock.lastCall![0]).filter((k) => k === 'podLogs')).toHaveLength(1);
+    expect(fetchPodLogs).toHaveBeenCalledTimes(1);
+  });
+
+  it('reads the connections for a question from the dependency map and says what is missing', async () => {
+    const service = detailOf('Service');
+    const error = { code: 'FORBIDDEN', message: 'pods is forbidden' } as never;
+    const { prepare } = await setup(
+      service,
+      graphApi(async () => graphOf(service.summary.resourceRef, [{ resource: 'pods', error }])),
+      { seq: 1, taskKind: 'analyzeBlastRadius', prompt: 'Analyze the blast radius', neighbors: true },
+    );
+    await waitFor(() => expect(prepare).toHaveBeenCalledTimes(1));
+    expect(kinds(prepare.mock.lastCall![0])).toContain('topologyNeighborhood');
+    expect(prepare.mock.lastCall![0].userPrompt).toContain('The pods could not be read');
   });
   const setupSecret = async () => {
     const { prepare } = await setup(detailOf('Secret'));
@@ -533,8 +609,12 @@ describe('ready-made questions in the details panel', () => {
   it('cannot send an earlier question while a new one is prepared, and can be cancelled', async () => {
     let logs: (lines: LogLine[]) => void = () => {};
     const sendAiPrompt = vi.fn(async () => 's');
+    let hold: Promise<void> = Promise.resolve();
     await setup(crashing, {
-      prepareAiPrompt: async (req) => manifestOf(req, 'ask'),
+      prepareAiPrompt: async (req) => {
+        await hold;
+        return manifestOf(req, 'ask');
+      },
       sendAiPrompt,
       fetchPodLogs: () => new Promise((resolve) => (logs = resolve)),
     });
@@ -550,11 +630,20 @@ describe('ready-made questions in the details panel', () => {
     await act(async () => logs([]));
     expect(screen.queryByRole('button', { name: /Send to/ })).not.toBeInTheDocument();
     ask('Security review');
-    fireEvent.click(await screen.findByRole('button', { name: 'Send to ai.example' }));
+    const send = await screen.findByRole('button', { name: 'Send to ai.example' });
+
+    // Nor while a change of this one is worked in
+    let change: () => void = () => {};
+    hold = new Promise((resolve) => (change = resolve));
+    fireEvent.click(screen.getByRole('checkbox'));
+    await waitFor(() => expect(send).toBeDisabled());
+    await act(async () => change());
+    await waitFor(() => expect(send).toBeEnabled());
+    fireEvent.click(send);
     await waitFor(() => expect(sendAiPrompt).toHaveBeenCalledTimes(1));
   });
 
-  it('opens the container and run that a cited log line comes from', async () => {
+  it.each([false, true])('opens the container and run that a cited log line comes from (split view: %s)', async (split) => {
     const fetchPodLogs = vi.fn(async () => [{ seq: 7, timestamp: null, text: 'panic: no database' }]);
     const two = detailOf('Pod', crashing.summary);
     await setup(two, {
@@ -584,12 +673,22 @@ describe('ready-made questions in the details panel', () => {
         return 's';
       },
       stopLogStream: async () => {},
-    });
+    }, undefined, split);
+    if (split) ask('Split with Evidence');
     fireEvent.click(await screen.findByRole('button', { name: /Why does it crash/ }));
+    const cited = ['ctx-1', 'shop', 'api-0', 'api', true, true, 200];
+    fetchPodLogs.mockClear();
     fireEvent.click(await screen.findByRole('button', { name: 'Log L7' }));
-    await waitFor(() => expect(screen.getByRole('tab', { name: 'Logs' })).toHaveAttribute('aria-selected', 'true'));
-    await waitFor(() => expect(fetchPodLogs).toHaveBeenCalledTimes(2));
-    expect(fetchPodLogs).toHaveBeenLastCalledWith('ctx-1', 'shop', 'api-0', 'api', true, true, 200);
+    await waitFor(() => expect(fetchPodLogs).toHaveBeenLastCalledWith(...cited));
+    if (!split) {
+      expect(screen.getByRole('tab', { name: 'Logs' })).toHaveAttribute('aria-selected', 'true');
+      return;
+    }
+    // The viewer stays open next to the answer. Another container there does not mislead the next jump.
+    fireEvent.change(screen.getByLabelText('Container'), { target: { value: 'proxy' } });
+    await waitFor(() => expect(fetchPodLogs).toHaveBeenLastCalledWith(...cited.with(3, 'proxy')));
+    ask('Log L7');
+    await waitFor(() => expect(fetchPodLogs).toHaveBeenLastCalledWith(...cited));
   });
 
   it('does not ask for a resource that was left while its logs were read', async () => {

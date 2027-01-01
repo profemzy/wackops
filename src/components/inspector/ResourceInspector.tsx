@@ -63,6 +63,8 @@ export interface InspectorAiTrigger {
   seq: number;
   taskKind: AiTaskKind;
   prompt: string;
+  /** Include the connected resources. */
+  neighbors?: boolean;
   extraAttachments?: AiAttachmentSpec[];
 }
 
@@ -397,16 +399,11 @@ export function ResourceInspector({
   };
   const askTemplate = (template: AiPlaybook) =>
     triggerResourceAi(template.taskKind, template.prompt, [], true, template);
-  // An edited template keeps its evidence, such as the logs of the run that crashed
+  // An edited template still gets the connected resources. It may ask something else now, so it gets logs again.
   const askTyped = () => {
     const prompt = aiPromptInput.trim();
-    triggerResourceAi(
-      prompt === aiTemplate?.prompt ? aiTemplate.taskKind : 'askQuestion',
-      prompt,
-      [],
-      true,
-      aiTemplate,
-    );
+    if (aiTemplate?.prompt === prompt) askTemplate(aiTemplate);
+    else triggerResourceAi('askQuestion', prompt, [], true, aiTemplate && { ...aiTemplate, withoutLogs: false });
   };
   const aiBusy = aiSession.state.preparing || aiSession.state.streaming;
 
@@ -1498,31 +1495,25 @@ export function ResourceInspector({
                       }
                     }}
                   />
-                  {aiSession.state.preparing ? (
-                    <button
-                      type="button"
-                      className="btn"
-                      style={{ alignSelf: 'flex-end' }}
-                      onClick={() => void aiSession.clear()}
-                    >
-                      Cancel
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      className="btn btn-ai"
-                      style={{ alignSelf: 'flex-end' }}
-                      disabled={!aiPromptInput.trim() || aiBusy}
-                      onClick={askTyped}
-                    >
-                      <BrainCircuit size={13} aria-hidden="true" />
-                      Prepare
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    className="btn btn-ai"
+                    style={{ alignSelf: 'flex-end' }}
+                    disabled={!aiPromptInput.trim() || aiBusy}
+                    onClick={askTyped}
+                  >
+                    <BrainCircuit size={13} aria-hidden="true" />
+                    Prepare
+                  </button>
                 </div>
 
-                <div role="status" className="ai-preparing">
-                  {aiSession.state.preparing && 'Reading what the answer needs...'}
+                <div className="ai-preparing">
+                  <span role="status">{aiSession.state.preparing && 'Reading what the answer needs...'}</span>
+                  {aiSession.state.preparing && (
+                    <button type="button" className="btn btn-quiet" onClick={() => void aiSession.clear()}>
+                      Cancel
+                    </button>
+                  )}
                 </div>
 
                 {aiSession.state.gaps.length > 0 && (

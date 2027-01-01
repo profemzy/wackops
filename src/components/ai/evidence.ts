@@ -29,6 +29,24 @@ function follow(edges: TypedEdge[], start: string, from: 'sourceUid' | 'targetUi
 }
 
 /**
+ * Puts one connection of each kind first, then a second of each, broken ones before others. The
+ * AI gets a limited number, and many Pods must not hide the Service in front of them.
+ */
+function mixKinds(edges: TypedEdge[], rankOf: (edge: TypedEdge) => number): TypedEdge[] {
+  const counts = new Map<string, number>();
+  return [...edges]
+    .sort((a, b) => rankOf(a) - rankOf(b))
+    .map((edge) => {
+      const kinds = `${edge.sourceKind}>${edge.targetKind}`;
+      const turn = counts.get(kinds) ?? 0;
+      counts.set(kinds, turn + 1);
+      return { edge, turn };
+    })
+    .sort((a, b) => a.turn - b.turn)
+    .map(({ edge }) => edge);
+}
+
+/**
  * What depends on an object and what it needs, directly or through others. A Deployment reaches
  * its Pods through a ReplicaSet, and users reach it through an Ingress and a Service.
  */
@@ -39,11 +57,13 @@ export function neighborhood(
   const up = follow(graph.edges, focus.uid, 'targetUid', 'sourceUid');
   const down = follow(graph.edges, focus.uid, 'sourceUid', 'targetUid');
   const rank = (health: string) => (HEALTH_ORDER.indexOf(health) + HEALTH_ORDER.length + 1) % (HEALTH_ORDER.length + 1);
+  const ranks = new Map(graph.nodes.map((n) => [n.uid, rank(n.health)]));
+  const rankOf = (e: TypedEdge) => Math.min(ranks.get(e.sourceUid) ?? rank(''), ranks.get(e.targetUid) ?? rank(''));
   return {
     kind: 'topologyNeighborhood',
     focus,
-    upstream: up.found,
-    downstream: down.found,
+    upstream: mixKinds(up.found, rankOf),
+    downstream: mixKinds(down.found, rankOf),
     neighborSummaries: graph.nodes
       .filter((n) => n.uid !== focus.uid && (up.seen.has(n.uid) || down.seen.has(n.uid)))
       .sort((a, b) => rank(a.health) - rank(b.health))
@@ -87,7 +107,7 @@ async function readNeighbors(target: ResourceRef, generation: Generation): Promi
     const { data, error } = await getApi().getDependencyGraph(
       target.contextId,
       generation,
-      target.namespace ? { kind: 'single', namespace: target.namespace } : { kind: 'clusterScoped' },
+      target.namespace ? { kind: 'single', namespace: target.namespace } : { kind: 'allNamespaces' },
     );
     if (!data) return { gaps: [{ what, detail: error?.message }] };
     const gaps = data.unread.map(({ resource, error: reason }) => ({

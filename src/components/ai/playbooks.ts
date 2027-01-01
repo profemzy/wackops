@@ -23,6 +23,19 @@ export interface AiPlaybook {
 const WORKLOADS = ['Deployment', 'StatefulSet', 'DaemonSet', 'ReplicaSet'];
 const IMAGE_REASONS = ['ImagePullBackOff', 'ErrImagePull', 'InvalidImageName'];
 const START_REASONS = ['CreateContainerConfigError', 'CreateContainerError', 'RunContainerError', 'StartError'];
+/** What the dependency map knows. */
+const MAPPED = [
+  ...WORKLOADS,
+  'Pod',
+  'Job',
+  'CronJob',
+  'Service',
+  'Ingress',
+  'ConfigMap',
+  'PersistentVolumeClaim',
+  'ServiceAccount',
+  'Node',
+];
 const LOST = 'ContainerStatusUnknown';
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -32,9 +45,15 @@ function restartedLately(c: ContainerSummary): boolean {
   return c.state === 'Running' && c.restarts > 0 && Date.now() - end < DAY_MS;
 }
 
-function crashedContainer({ summary: { containers, statusLabel } }: ResourceDetail): ContainerSummary | undefined {
-  // Containers of a Pod that stops or has finished may end with an error, which is no crash
-  if (statusLabel === 'Terminating' || statusLabel === 'Succeeded') return undefined;
+/** The work is done. Kubernetes then stops the sidecars, which may end with an error. */
+function isDone({ summary: { containers } }: ResourceDetail): boolean {
+  const main = containers.filter((c) => !c.isInit);
+  return main.length > 0 && main.every((c) => c.state === 'Terminated' && c.reason === 'Completed');
+}
+
+function crashedContainer(detail: ResourceDetail): ContainerSummary | undefined {
+  const { containers, statusLabel } = detail.summary;
+  if (statusLabel === 'Terminating' || isDone(detail)) return undefined;
   const failed = containers.filter((c) => c.state === 'Terminated' && c.reason !== 'Completed' && c.reason !== LOST);
   return (
     containers.find((c) => c.reason === 'CrashLoopBackOff') ??
@@ -91,6 +110,19 @@ function podPlaybook(detail: ResourceDetail): AiPlaybook | null {
       prompt:
         'This Pod is being stopped but still exists. Say whether that is normal for its grace period, or what holds it, such as a finalizer, a volume, a slow shutdown or a node that does not answer. Give the safe way forward.',
     };
+  }
+
+  if (isDone(detail)) {
+    const failed = containers.find((c) => c.state === 'Terminated' && c.reason !== 'Completed');
+    return (
+      failed && {
+        id: 'sidecar',
+        label: 'Is this a problem?',
+        reason: `The work is done, but ${failed.name} ended with ${failed.reason ?? 'an error'}`,
+        taskKind,
+        prompt: `The main containers finished without an error, but the sidecar '${failed.name}' did not. Say whether that only comes from stopping it at the end, or needs a fix.`,
+      }
+    ) ?? null;
   }
 
   const waitsFor = (reasons: string[]) => containers.find((c) => c.reason && reasons.includes(c.reason));
@@ -208,13 +240,15 @@ function suggestedPlaybook(detail: ResourceDetail): AiPlaybook | null {
   if (health !== 'danger' && health !== 'warning') return null;
 
   if (WORKLOADS.includes(kind)) {
+    const rolling = replicasUpdated !== replicasDesired || replicasReady === replicasDesired;
+    const rollout = health === 'danger' ? 'Why is the rollout stuck?' : 'Why is the rollout not done?';
     const counts = [
       replicasReady !== null && replicasDesired !== null ? `${replicasReady} of ${replicasDesired} ready` : null,
       replicasUpdated !== null && replicasUpdated !== replicasDesired ? `${replicasUpdated} updated` : null,
     ].filter(Boolean);
     return {
       id: 'rollout',
-      label: health === 'danger' ? 'Why is the rollout stuck?' : 'Why is the rollout not done?',
+      label: replicasReady === 0 ? 'Why is it down?' : rolling ? rollout : 'Why are replicas not ready?',
       reason: [`Status: ${statusLabel}`, ...counts].join(', '),
       taskKind: 'diagnoseIncident',
       prompt: `This ${kind} does not run as it should, or its rollout is not done. Use its conditions, its counts and the state of its Pods to say whether it only needs more time or what holds it up. Say whether users notice, give the fix, and say whether rolling back is the safer choice.`,
@@ -228,7 +262,7 @@ function suggestedPlaybook(detail: ResourceDetail): AiPlaybook | null {
     taskKind: 'diagnoseIncident',
     prompt:
       'Say whether the status of this resource is intended or normal, for example suspended, cordoned or waiting for its first use, or a fault. If it is a fault, give its cause, what it affects and the fix.',
-    neighbors: resourceRef.namespace !== null,
+    neighbors: true,
   };
 }
 
@@ -336,9 +370,9 @@ export function evidenceFor(
   question: Pick<AiPlaybook, 'neighbors' | 'withoutLogs'> = {},
 ): { logs: LogSource | undefined; neighbors: boolean } {
   const suggested = suggestedPlaybook(detail);
-  const isPod = detail.summary.resourceRef.kind === 'Pod';
+  const { kind } = detail.summary.resourceRef;
   return {
-    logs: isPod && !question.withoutLogs && !suggested?.withoutLogs ? podLogs(detail) : undefined,
-    neighbors: question.neighbors ?? suggested?.neighbors ?? false,
+    logs: kind === 'Pod' && !question.withoutLogs && !suggested?.withoutLogs ? podLogs(detail) : undefined,
+    neighbors: MAPPED.includes(kind) && (question.neighbors ?? suggested?.neighbors ?? false),
   };
 }

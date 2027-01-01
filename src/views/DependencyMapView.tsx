@@ -3,7 +3,6 @@ import { BrainCircuit, List, Maximize2, Network, RefreshCw, ZoomIn, ZoomOut } fr
 import { getApi } from '@/api/client';
 import { HealthBadge } from '@/components/StatusBadge';
 import { RequestStateBanner } from '@/components/RequestStateBanner';
-import { neighborhood } from '@/components/ai/evidence';
 import type {
   AiAvailability,
   ContextInfo,
@@ -15,7 +14,6 @@ import type {
   NamespaceScope,
   RequestState,
   ResourceRef,
-  TypedEdge,
 } from '@/types/ipc';
 import { allowsNumericCount, scopeLabel } from '@/types/ipc';
 
@@ -25,12 +23,7 @@ interface DependencyMapViewProps {
   scope: NamespaceScope;
   aiAvailability?: AiAvailability;
   onSelectResource?: (ref: ResourceRef) => void;
-  onAnalyzeBlastRadius?: (
-    ref: ResourceRef,
-    upstream: TypedEdge[],
-    downstream: TypedEdge[],
-    neighborSummaries: string[],
-  ) => void;
+  onAnalyzeBlastRadius?: (ref: ResourceRef) => void;
   onFreshness?: (
     contextId: string,
     state: RequestState,
@@ -1038,9 +1031,7 @@ export function DependencyMapView({
                         className="btn btn-ai"
                         onClick={() => {
                           const ref = buildNodeResourceRef(selectedNode);
-                          if (!ref || !graph) return;
-                          const { upstream, downstream, neighborSummaries = [] } = neighborhood(graph, ref);
-                          onAnalyzeBlastRadius(ref, upstream, downstream, neighborSummaries);
+                          if (ref) onAnalyzeBlastRadius(ref);
                         }}
                       >
                         <BrainCircuit size={13} aria-hidden="true" />

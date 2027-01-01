@@ -3389,12 +3389,15 @@ dialog::backdrop {
 }
 
 .ai-preparing {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   font-size: 0.8rem;
   color: var(--wackops-ink-muted);
 }
 
 /* Empty it takes no room, but stays in the page so that screen readers announce it */
-.ai-preparing:empty {
+.ai-preparing:not(:has(button)) {
   position: absolute;
 }
 
