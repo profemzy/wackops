@@ -1347,15 +1347,43 @@ textarea {
   margin-left: -9px;
 }
 
+.home-view .view-scope-subtitle {
+  overflow-wrap: anywhere;
+}
+
+/* The pill follows the last word of the title, so neither squeezes the other */
+.home-view .incident-row-title {
+  align-items: baseline;
+}
+
+.incident-row-name {
+  min-width: 0;
+}
+
+.incident-row-name > span:first-child {
+  margin-right: 3px;
+}
+
+.incident-row-name .status-pill {
+  max-width: 100%;
+  margin-top: 2px;
+  border-radius: 10px;
+  white-space: normal;
+}
+
 @container home (max-width: 420px) {
-  .incident-row-title,
   .activity-row {
     flex-wrap: wrap;
   }
+}
 
-  .incident-row-name {
-    flex: 1 1 90px;
-    min-width: 0;
+@container home (max-width: 620px) {
+  .state-banner {
+    flex-wrap: wrap;
+  }
+
+  .state-banner > .toolbar-row {
+    max-width: 100%;
   }
 }
 
@@ -1537,6 +1565,10 @@ textarea {
   border-radius: var(--wackops-radius-md);
   border: 1px solid var(--wackops-border-subtle);
   font-size: 0.84rem;
+}
+
+.state-banner svg {
+  flex-shrink: 0;
 }
 
 .state-banner.danger {
