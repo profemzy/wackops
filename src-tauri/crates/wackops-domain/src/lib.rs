@@ -340,9 +340,8 @@ pub struct ResourceSummary {
     /// Services that an Ingress or a route of the Gateway API leads to: `name`, or
     /// `namespace/name` for one in another namespace.
     pub ingress_backends: Vec<String>,
-    /// Kind and name of the object that a HorizontalPodAutoscaler scales.
     #[serde(skip)]
-    pub scale_target: Option<(String, String)>,
+    pub relations: Relations,
     #[serde(skip)]
     pub gpu: Option<GpuFacts>,
 }

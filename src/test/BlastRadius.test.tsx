@@ -22,7 +22,7 @@ function answer(getBlastRadius: WackOpsApi['getBlastRadius']) {
   setApiClientForTesting({ getBlastRadius } as WackOpsApi);
 }
 
-const empty: BlastRadius = { facts: [], affected: [], unread: [] };
+const empty: BlastRadius = { facts: [], affected: [], unread: [], namespace: 'shop' };
 
 describe('BlastRadiusSection', () => {
   it('shows what depends on the Pods before them, and the rest on request', async () => {
@@ -39,15 +39,25 @@ describe('BlastRadiusSection', () => {
     expect(screen.queryByText('Pod/p6')).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Show all 8' }));
     expect(screen.getByText('Pod/p6')).toBeInTheDocument();
+    expect(screen.getByRole('list', { name: 'Affected objects' })).toHaveFocus();
+    expect(screen.getByRole('status')).toHaveTextContent(/^Checked the workloads.* in namespace shop\.$/);
   });
 
-  it('never says that nothing is affected if something could not be read', async () => {
+  it('says what it checked and what it could not read', async () => {
     answer(async () => ({ ...empty, unread: ['Services', 'Ingresses'] }));
     render(<BlastRadiusSection previewId="p1" />);
     expect(
-      await screen.findByText('Could not read Services, Ingresses, so it may affect other objects.'),
+      await screen.findByText(
+        'Found nothing among the workloads, Services, routes and autoscalers in namespace shop. Could not read Services, Ingresses, so more objects may be affected.',
+      ),
     ).toBeInTheDocument();
-    expect(screen.queryByText('Nothing else found.')).not.toBeInTheDocument();
+  });
+
+  it('names the namespace of each object if it read all of them', async () => {
+    answer(async () => ({ ...empty, namespace: null, affected: [affected('Pod', 'web-0', 'Stops.', true)] }));
+    render(<BlastRadiusSection previewId="p1" />);
+    expect(await screen.findByRole('listitem')).toHaveTextContent('Pod/web-0 in shop: Stops.');
+    expect(screen.getByRole('status')).toHaveTextContent('in all namespaces');
   });
 
   it('says why it could not be checked', async () => {

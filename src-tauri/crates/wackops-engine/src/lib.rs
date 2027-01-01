@@ -4098,9 +4098,13 @@ mod tests {
         let preview = engine.preview_action(request).await.unwrap();
         let radius = engine.get_blast_radius(&preview.preview_id).await.unwrap();
         let radius = radius.unwrap();
-        assert_eq!(radius.facts, ["Stops 1 running Pod."]);
+        assert_eq!(radius.facts, ["Stops 1 Pod."]);
+        assert_eq!(radius.namespace.as_deref(), Some("default"));
         // This server does not tell which APIs it has
-        assert_eq!(radius.unread, ["Services", "HorizontalPodAutoscalers"]);
+        let unknown = ["HTTPRoutes", "GRPCRoutes", "HorizontalPodAutoscalers"];
+        assert_eq!(radius.unread, [&["Services"], &unknown[..]].concat());
+        let contexts = engine.contexts.read().await;
+        assert!(contexts.values().all(|c| c.cached_resources.is_empty()));
     }
 
     /// What loading a kubeconfig file gives when its only context, "prod", points at `server`.

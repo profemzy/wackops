@@ -3470,12 +3470,8 @@ dialog::backdrop {
   color: var(--wackops-warning-icon);
 }
 
-.blast-radius .btn {
-  margin-bottom: 8px;
-}
-
 .blast-radius-note {
-  margin: 0;
+  margin: 0 0 6px;
   font-size: 0.78rem;
   color: var(--wackops-ink-muted);
 }

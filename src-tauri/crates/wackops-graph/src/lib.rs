@@ -1,6 +1,6 @@
 mod blast;
 mod gpu;
-pub use blast::{Change, blast_radius};
+pub use blast::{Change, Template, blast_radius};
 pub use gpu::{PodsRead, build_gpu_overview, gpu_repair_findings, gpu_totals};
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -877,7 +877,7 @@ mod tests {
             selector: BTreeMap::new(),
             config_refs: Vec::new(),
             ingress_backends: Vec::new(),
-            scale_target: None,
+            relations: Default::default(),
             gpu: None,
         }
     }

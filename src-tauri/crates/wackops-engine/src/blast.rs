@@ -3,30 +3,31 @@
 use crate::WackOpsEngine;
 use futures::future::join_all;
 use wackops_domain::{
-    ActionPreview, BlastRadius, ErrorDetail, Generation, MutationKind, MutationRequest,
-    NamespaceScope, RequestState,
+    ActionPreview, BlastRadius, ContextId, DiffLineKind, ErrorDetail, Generation, MutationKind,
+    MutationRequest, NamespaceScope, RequestState, ResourceSummary,
 };
-use wackops_graph::{Change, blast_radius};
+use wackops_graph::{Change, Template, blast_radius};
+use wackops_kube::client::list_dynamic_resources;
 
-/// Plural, API version and shown name of what is read.
+/// API group, plural and shown name of what is read.
 const KINDS: [(&str, &str, &str); 13] = [
-    ("pods", "v1", "Pods"),
-    ("services", "v1", "Services"),
-    ("ingresses", "networking.k8s.io/v1", "Ingresses"),
-    ("httproutes", "gateway.networking.k8s.io/v1", "HTTPRoutes"),
-    ("grpcroutes", "gateway.networking.k8s.io/v1", "GRPCRoutes"),
+    ("", "pods", "Pods"),
+    ("", "services", "Services"),
+    ("", "persistentvolumeclaims", "PersistentVolumeClaims"),
+    ("networking.k8s.io", "ingresses", "Ingresses"),
+    ("gateway.networking.k8s.io", "httproutes", "HTTPRoutes"),
+    ("gateway.networking.k8s.io", "grpcroutes", "GRPCRoutes"),
     (
+        "autoscaling",
         "horizontalpodautoscalers",
-        "autoscaling/v2",
         "HorizontalPodAutoscalers",
     ),
-    ("deployments", "apps/v1", "Deployments"),
-    ("replicasets", "apps/v1", "ReplicaSets"),
-    ("statefulsets", "apps/v1", "StatefulSets"),
-    ("daemonsets", "apps/v1", "DaemonSets"),
-    ("jobs", "batch/v1", "Jobs"),
-    ("cronjobs", "batch/v1", "CronJobs"),
-    ("persistentvolumeclaims", "v1", "PersistentVolumeClaims"),
+    ("apps", "deployments", "Deployments"),
+    ("apps", "replicasets", "ReplicaSets"),
+    ("apps", "statefulsets", "StatefulSets"),
+    ("apps", "daemonsets", "DaemonSets"),
+    ("batch", "jobs", "Jobs"),
+    ("batch", "cronjobs", "CronJobs"),
 ];
 
 /// What the change does to the object, or `None` if it cannot affect anything else.
@@ -34,26 +35,47 @@ pub(crate) fn change_of(req: &MutationRequest, preview: &ActionPreview) -> Optio
     if preview.is_noop {
         return None;
     }
+    let pods = |scale_to, template| Some(Change::Pods { scale_to, template });
     match req.mutation_kind {
         MutationKind::Delete => Some(Change::Delete),
-        MutationKind::Restart => Some(Change::ReplacePods),
-        MutationKind::Scale => Some(Change::ScaleTo(req.desired_replicas.unwrap_or(1).max(0))),
+        MutationKind::Restart => pods(None, Template::Changed),
+        MutationKind::Scale => pods(Some(req.desired_replicas.unwrap_or(1)), Template::Same),
         MutationKind::PatchConfigMap => Some(Change::Edit),
         MutationKind::ApplyYaml => {
             let kind = req.target.kind.as_str();
-            let rolls_out = matches!(kind, "Deployment" | "StatefulSet" | "DaemonSet")
-                && req.target.api_version.starts_with("apps/");
-            let in_template =
-                |path: &str| path == "spec.template" || path.starts_with("spec.template.");
-            if rolls_out && preview.diff_lines.iter().any(|d| in_template(&d.path)) {
-                return Some(Change::ReplacePods);
+            let has_replicas = matches!(kind, "Deployment" | "StatefulSet" | "ReplicaSet");
+            let rolls_out = matches!(kind, "Deployment" | "StatefulSet" | "DaemonSet");
+            if !req.target.api_version.starts_with("apps/") || !(has_replicas || rolls_out) {
+                return Some(Change::Edit);
             }
-            let replicas = preview
-                .diff_lines
+            let lines = &preview.diff_lines;
+            let under = |field: &str| {
+                let field = field.to_string();
+                move |path: &str| path == field || path.starts_with(&format!("{field}."))
+            };
+            let (template, strategy, update_strategy) = (
+                under("spec.template"),
+                under("spec.strategy"),
+                under("spec.updateStrategy"),
+            );
+            let mut in_template = lines.iter().filter(|d| template(&d.path)).peekable();
+            let strategy_changes = lines
                 .iter()
-                .find(|d| d.path == "spec.replicas");
+                .any(|d| strategy(&d.path) || update_strategy(&d.path) || d.path == "spec.paused");
+            let template = if !rolls_out || in_template.peek().is_none() {
+                Template::Same
+            } else if strategy_changes || in_template.all(|d| d.kind == DiffLineKind::Removed) {
+                // The cluster keeps many fields that the YAML only leaves out
+                Template::MayChange
+            } else {
+                Template::Changed
+            };
+            let replicas = lines.iter().find(|d| d.path == "spec.replicas");
             let replicas = replicas.and_then(|d| d.new_value.as_ref()?.parse().ok());
-            Some(replicas.map_or(Change::Edit, Change::ScaleTo))
+            if replicas.is_none() && template == Template::Same {
+                return Some(Change::Edit);
+            }
+            pods(replicas, template)
         }
         MutationKind::CreateYaml
         | MutationKind::RolloutUndo
@@ -84,38 +106,66 @@ impl WackOpsEngine {
             };
             (entry.context_id.clone(), entry.target.clone(), change)
         };
-        let scope = match (target.kind.as_str(), &target.namespace) {
-            ("Namespace", _) => NamespaceScope::Single {
-                namespace: target.name.clone(),
-            },
-            (_, Some(namespace)) => NamespaceScope::Single {
+        let namespace = match target.kind.as_str() {
+            "Namespace" => Some(target.name.clone()),
+            _ => target.namespace.clone(),
+        };
+        let scope = match &namespace {
+            Some(namespace) => NamespaceScope::Single {
                 namespace: namespace.clone(),
             },
-            (_, None) => NamespaceScope::AllNamespaces,
+            None => NamespaceScope::AllNamespaces,
         };
-        // Only marks the answers, which are not handed on
-        let generation = Generation(0);
-        let reads = KINDS.iter().map(|(plural, api_version, name)| {
+        let reads = KINDS.iter().map(|(group, plural, name)| {
             let (context_id, scope) = (&context_id, &scope);
             async move {
-                let list =
-                    self.list_resources(context_id, generation, plural, Some(api_version), scope);
-                (*name, *api_version, list.await)
+                (
+                    *name,
+                    self.list_related(context_id, group, plural, scope).await,
+                )
             }
         });
         let mut all = Vec::new();
         let mut unread = Vec::new();
-        for (name, api_version, list) in join_all(reads).await {
-            let not_installed = api_version.starts_with("gateway.networking.k8s.io/")
-                && list.state == RequestState::NotFound;
-            if list.state != RequestState::Live && !not_installed {
-                unread.push(name.to_string());
+        for (name, list) in join_all(reads).await {
+            match list {
+                Some(list) => all.extend(list),
+                None => unread.push(name.to_string()),
             }
-            all.extend(list.data.unwrap_or_default());
         }
         let mut result = blast_radius(&target, change, &all);
         result.unread = unread;
+        result.namespace = namespace;
         Ok(Some(result))
+    }
+
+    /// Reads a list only for this answer, so a failure does not change what other views show.
+    /// `None` if it could not be read, and empty if the cluster does not have this kind.
+    async fn list_related(
+        &self,
+        context_id: &ContextId,
+        group: &str,
+        plural: &str,
+        scope: &NamespaceScope,
+    ) -> Option<Vec<ResourceSummary>> {
+        if self.demo_clusters.read().await.contains_key(context_id) {
+            let list = self.list_resources(context_id, Generation(0), plural, None, scope);
+            let list = list.await;
+            return list.data.filter(|_| list.state == RequestState::Live);
+        }
+        let (descriptor, discovered) = {
+            let contexts = self.contexts.read().await;
+            let context = contexts.get(context_id)?;
+            let mut all = context.descriptors.iter();
+            let found = all.find(|d| d.group == group && d.plural == plural);
+            (found.cloned(), context.descriptors_discovered)
+        };
+        let Some(descriptor) = descriptor else {
+            return discovered.then(Vec::new);
+        };
+        let client = self.get_or_build_client(context_id).await.ok()?;
+        let list = list_dynamic_resources(&client, context_id, &descriptor, scope);
+        list.await.ok()
     }
 }
 
@@ -148,7 +198,10 @@ mod tests {
             ai_attribution: None,
         };
         let line = |(path, new): &(&str, Option<&str>)| SemanticDiffLine {
-            kind: DiffLineKind::Modified,
+            kind: match new {
+                Some(_) => DiffLineKind::Modified,
+                None => DiffLineKind::Removed,
+            },
             path: path.to_string(),
             old_value: None,
             new_value: new.map(String::from),
@@ -178,24 +231,54 @@ mod tests {
     }
 
     #[test]
-    fn edited_yaml_replaces_pods_only_if_it_changes_their_template() {
+    fn judges_edited_yaml_by_its_changed_fields() {
+        let pods = |scale_to, template| Some(Change::Pods { scale_to, template });
         let image = ("spec.template.spec.containers[0].image", Some("api:2"));
+        let left_out = ("spec.template.spec.dnsPolicy", None);
         let replicas = ("spec.replicas", Some("0"));
-        assert_eq!(
-            change("Deployment", &[replicas, image]),
-            Some(Change::ReplacePods)
-        );
-        assert_eq!(change("Deployment", &[replicas]), Some(Change::ScaleTo(0)));
-        // Left out of the YAML, so nobody knows the new number
-        assert_eq!(
-            change("Deployment", &[("spec.replicas", None)]),
-            Some(Change::Edit)
-        );
-        assert_eq!(
-            change("Deployment", &[("metadata.labels.a", Some("b"))]),
-            Some(Change::Edit)
-        );
-        assert_eq!(change("ReplicaSet", &[image]), Some(Change::Edit));
-        assert_eq!(change("Deployment", &[]), None);
+        let strategy = ("spec.strategy.type", Some("Recreate"));
+        for (kind, lines, expected) in [
+            ("Deployment", vec![image], pods(None, Template::Changed)),
+            ("Deployment", vec![replicas], pods(Some(0), Template::Same)),
+            (
+                "Deployment",
+                vec![replicas, image],
+                pods(Some(0), Template::Changed),
+            ),
+            (
+                "Deployment",
+                vec![left_out, image],
+                pods(None, Template::Changed),
+            ),
+            (
+                "Deployment",
+                vec![left_out],
+                pods(None, Template::MayChange),
+            ),
+            (
+                "Deployment",
+                vec![strategy, image],
+                pods(None, Template::MayChange),
+            ),
+            // Left out of the YAML, so nobody knows the new number
+            (
+                "Deployment",
+                vec![("spec.replicas", None)],
+                Some(Change::Edit),
+            ),
+            (
+                "Deployment",
+                vec![("metadata.labels.a", Some("b"))],
+                Some(Change::Edit),
+            ),
+            // A ReplicaSet uses a new template only for new Pods
+            ("ReplicaSet", vec![image], Some(Change::Edit)),
+            ("ReplicaSet", vec![replicas], pods(Some(0), Template::Same)),
+            // One replica of it can be many Pods
+            ("LeaderWorkerSet", vec![replicas, image], Some(Change::Edit)),
+            ("Deployment", vec![], None),
+        ] {
+            assert_eq!(change(kind, &lines), expected, "{kind} {lines:?}");
+        }
     }
 }

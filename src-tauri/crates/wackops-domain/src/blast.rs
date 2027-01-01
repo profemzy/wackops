@@ -3,6 +3,49 @@
 use crate::ResourceRef;
 use serde::{Deserialize, Serialize};
 
+/// Fields of an object that tell what a change does to other objects.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Relations {
+    /// It is being deleted already.
+    pub terminating: bool,
+    pub rollout: Rollout,
+    /// Number of the first Pod of a StatefulSet.
+    pub first_ordinal: i64,
+    /// Kind and name of the object that a HorizontalPodAutoscaler scales.
+    pub scale_target: Option<(String, String)>,
+    /// What a Pod, the Pod template of a workload or an Ingress uses.
+    pub uses: Vec<Use>,
+}
+
+/// How a workload replaces its Pods after a change of their template.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Rollout {
+    #[default]
+    Rolling,
+    /// Stops all Pods before it starts new ones.
+    Recreate,
+    /// Only Pods from a certain number on.
+    Partial,
+    /// Someone has to delete the old Pods.
+    OnDelete,
+    Paused,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Use {
+    pub kind: String,
+    pub name: String,
+    pub how: UseKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UseKind {
+    /// Environment values, which a container only reads when it starts.
+    AtStart,
+    Mounted,
+    Other,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AffectedObject {
@@ -20,4 +63,6 @@ pub struct BlastRadius {
     pub affected: Vec<AffectedObject>,
     /// Kinds that could not be read, so objects of them can be missing.
     pub unread: Vec<String>,
+    /// The only namespace that was read, or `None` for all of them.
+    pub namespace: Option<String>,
 }

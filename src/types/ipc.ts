@@ -801,6 +801,8 @@ export interface BlastRadius {
   affected: AffectedObject[];
   /** Kinds that could not be read, so objects of them can be missing. */
   unread: string[];
+  /** The only namespace that was read, or null for all of them. */
+  namespace: string | null;
 }
 
 /** A change as text for Git. WackOps does not write to Git. */

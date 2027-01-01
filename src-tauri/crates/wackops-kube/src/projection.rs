@@ -116,7 +116,6 @@ pub fn project_dynamic_object(
     let mut selector = BTreeMap::new();
     let mut config_refs = Vec::new();
     let mut ingress_backends = Vec::new();
-    let mut scale_target = None;
     let mut gpu = None;
 
     match kind.as_str() {
@@ -1030,12 +1029,6 @@ pub fn project_dynamic_object(
             if api_version.starts_with("gateway.networking.k8s.io/") {
                 ingress_backends = route_backends(data, namespace.as_deref());
             }
-            if api_version.starts_with("autoscaling/") {
-                let target = |field| str_at(data, &["spec", "scaleTargetRef", field]);
-                scale_target = target("kind")
-                    .zip(target("name"))
-                    .map(|(kind, name)| (kind.to_string(), name.to_string()));
-            }
             if let Some(phase) = str_at(data, &["status", "phase"]) {
                 status_label = phase.to_string();
             } else if matches!(gpu, Some(GpuFacts::Service { .. }))
@@ -1103,6 +1096,7 @@ pub fn project_dynamic_object(
         .and_then(|c| DateTime::parse_from_rfc3339(c.get("lastTransitionTime")?.as_str()?).ok())
         .map(|t| t.to_utc());
 
+    let relations = crate::relations::relations(&api_version, &kind, obj);
     ResourceSummary {
         resource_ref: ResourceRef {
             context_id: context_id.clone(),
@@ -1134,7 +1128,7 @@ pub fn project_dynamic_object(
         selector,
         config_refs,
         ingress_backends,
-        scale_target,
+        relations,
         gpu,
     }
 }
@@ -1536,7 +1530,7 @@ fn extract_last_termination(cs: &Value) -> Option<ContainerTermination> {
     })
 }
 
-fn str_at<'a>(val: &'a Value, path: &[&str]) -> Option<&'a str> {
+pub(crate) fn str_at<'a>(val: &'a Value, path: &[&str]) -> Option<&'a str> {
     let mut curr = val;
     for p in path {
         curr = curr.get(*p)?;
@@ -1566,7 +1560,7 @@ mod tests {
     }
 
     #[test]
-    fn reads_what_routes_lead_to_and_what_autoscalers_scale() {
+    fn reads_what_routes_lead_to() {
         let project = |api_version: &str, kind: &str, spec: Value| {
             let object = dyn_obj_without_types(json!({
                 "metadata": { "name": "a", "namespace": "shop", "uid": "a" }, "spec": spec
@@ -1586,14 +1580,6 @@ mod tests {
             ] }),
         );
         assert_eq!(route.ingress_backends, ["web", "api", "ai/chat"]);
-
-        let scaler = project(
-            "autoscaling/v2",
-            "HorizontalPodAutoscaler",
-            json!({ "scaleTargetRef": { "kind": "Deployment", "name": "api" } }),
-        );
-        let expected = ("Deployment".to_string(), "api".to_string());
-        assert_eq!(scaler.scale_target, Some(expected));
     }
 
     #[test]
