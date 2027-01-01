@@ -14,9 +14,9 @@ use kube::api::{
     Api, DeleteParams, DynamicObject, ListParams, LogParams, Patch, PatchParams, PostParams,
     Preconditions,
 };
-use kube::discovery::{ApiCapabilities, ApiResource, Discovery, Scope};
+use kube::discovery::{ApiCapabilities, ApiGroup, ApiResource, Discovery, Scope};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 use wackops_domain::{
     ActionExecutionResult, ActionPreview, ApiResourceDescriptor, ContextId, DiffLineKind,
@@ -45,7 +45,7 @@ pub async fn discover_api_resources(
 
     let mut descriptors = Vec::new();
     for group in discovery.groups() {
-        for (ar, caps) in group.recommended_resources() {
+        for (ar, caps) in served_resources(group) {
             let is_crd = !ar.group.is_empty()
                 && !matches!(
                     ar.group.as_str(),
@@ -94,6 +94,16 @@ pub async fn discover_api_resources(
 
     descriptors.sort_by(|a, b| a.kind.cmp(&b.kind).then_with(|| a.group.cmp(&b.group)));
     Ok(descriptors)
+}
+
+/// Every resource of the group once, in the preferred version if that version has it.
+fn served_resources(group: &ApiGroup) -> Vec<(ApiResource, ApiCapabilities)> {
+    let mut seen = BTreeSet::new();
+    std::iter::once(group.preferred_version_or_latest())
+        .chain(group.versions())
+        .flat_map(|version| group.versioned_resources(version))
+        .filter(|(ar, _)| seen.insert(ar.plural.clone()))
+        .collect()
 }
 
 async fn fetch_crd_printer_columns(
@@ -1839,8 +1849,6 @@ pub fn standard_descriptors() -> Vec<ApiResourceDescriptor> {
         .collect()
 }
 
-pub fn _unused_caps_marker(_: &ApiCapabilities) {}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1856,6 +1864,66 @@ mod tests {
             uid: "uid-1".into(),
             resource_version: Some("10".into()),
         }
+    }
+
+    #[tokio::test]
+    async fn kinds_that_exist_only_in_an_older_version_are_discovered() {
+        let resource = |version: &str, plural: &str, kind: &str| {
+            json!({
+                "resource": plural,
+                "responseKind": { "group": "serving.kserve.io", "version": version, "kind": kind },
+                "scope": "Namespaced",
+                "verbs": ["get", "list"]
+            })
+        };
+        // The same versions and kinds as KServe 0.21. The preferred version comes first.
+        let kserve = json!({
+            "metadata": { "name": "serving.kserve.io" },
+            "versions": [
+                { "version": "v1beta1", "resources": [
+                    resource("v1beta1", "inferenceservices", "InferenceService")
+                ]},
+                { "version": "v1alpha2", "resources": [
+                    resource("v1alpha2", "llminferenceservices", "LLMInferenceService")
+                ]},
+                { "version": "v1alpha1", "resources": [
+                    resource("v1alpha1", "inferenceservices", "InferenceService"),
+                    resource("v1alpha1", "llminferenceservices", "LLMInferenceService"),
+                    resource("v1alpha1", "servingruntimes", "ServingRuntime")
+                ]}
+            ]
+        });
+        let service = tower::service_fn(move |req: http::Request<kube::client::Body>| {
+            let items = match req.uri().path() {
+                "/apis" => vec![kserve.clone()],
+                _ => Vec::new(),
+            };
+            let body = json!({
+                "apiVersion": "apidiscovery.k8s.io/v2", "kind": "APIGroupDiscoveryList",
+                "metadata": {}, "items": items
+            });
+            async move {
+                Ok::<_, std::convert::Infallible>(http::Response::new(kube::client::Body::from(
+                    body.to_string().into_bytes(),
+                )))
+            }
+        });
+
+        let found = discover_api_resources(&Client::new(service, "default"))
+            .await
+            .unwrap();
+        let found: Vec<(&str, &str)> = found
+            .iter()
+            .map(|d| (d.kind.as_str(), d.version.as_str()))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("InferenceService", "v1beta1"),
+                ("LLMInferenceService", "v1alpha2"),
+                ("ServingRuntime", "v1alpha1"),
+            ]
+        );
     }
 
     #[tokio::test]
