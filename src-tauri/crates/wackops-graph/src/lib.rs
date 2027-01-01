@@ -251,6 +251,7 @@ pub fn build_dependency_graph(
         scope,
         nodes,
         edges,
+        unread: Vec::new(),
         layout_ms: start.elapsed().as_millis() as u64,
     }
 }

@@ -14,7 +14,6 @@ import type {
   NamespaceScope,
   RequestState,
   ResourceRef,
-  TypedEdge,
 } from '@/types/ipc';
 import { allowsNumericCount, scopeLabel } from '@/types/ipc';
 
@@ -24,12 +23,7 @@ interface DependencyMapViewProps {
   scope: NamespaceScope;
   aiAvailability?: AiAvailability;
   onSelectResource?: (ref: ResourceRef) => void;
-  onAnalyzeBlastRadius?: (
-    ref: ResourceRef,
-    upstream: TypedEdge[],
-    downstream: TypedEdge[],
-    neighborSummaries: string[],
-  ) => void;
+  onAnalyzeBlastRadius?: (ref: ResourceRef) => void;
   onFreshness?: (
     contextId: string,
     state: RequestState,
@@ -1037,19 +1031,7 @@ export function DependencyMapView({
                         className="btn btn-ai"
                         onClick={() => {
                           const ref = buildNodeResourceRef(selectedNode);
-                          if (!ref || !graph) return;
-                          const neighborUids = new Set<string>();
-                          for (const e of selectedEdges.hostedOrDependents) neighborUids.add(e.sourceUid);
-                          for (const e of selectedEdges.outgoing) neighborUids.add(e.targetUid);
-                          const neighborSummaries = graph.nodes
-                            .filter((n) => neighborUids.has(n.uid))
-                            .map((n) => `${n.kind}/${n.name} (${n.statusLabel}, health=${n.health})`);
-                          onAnalyzeBlastRadius(
-                            ref,
-                            selectedEdges.hostedOrDependents,
-                            selectedEdges.outgoing,
-                            neighborSummaries,
-                          );
+                          if (ref) onAnalyzeBlastRadius(ref);
                         }}
                       >
                         <BrainCircuit size={13} aria-hidden="true" />

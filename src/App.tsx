@@ -74,7 +74,6 @@ import type {
   RequestState,
   ResourceRef,
   SearchResultItem,
-  TypedEdge,
   StorageProblem,
   UserPreferences,
   WriteModeState,
@@ -1049,33 +1048,17 @@ export function App() {
     });
   }, []);
 
-  const triggerAnalyzeBlastRadius = useCallback(
-    (
-      ref: ResourceRef,
-      upstream: TypedEdge[],
-      downstream: TypedEdge[],
-      neighborSummaries: string[],
-    ) => {
-      setSelectedResource(ref);
-      setRequestedInspectorTab('ai');
-      setTabRequestSeq((s) => s + 1);
-      setInspectorAiTrigger({
-        seq: ++aiTriggerSeqRef.current,
-        taskKind: 'analyzeBlastRadius',
-        prompt: `Analyze the blast radius and root cause for unhealthy ${ref.kind}/${ref.name} using its upstream dependents and outgoing references.`,
-        extraAttachments: [
-          {
-            kind: 'topologyNeighborhood',
-            focus: ref,
-            upstream,
-            downstream,
-            neighborSummaries,
-          },
-        ],
-      });
-    },
-    [],
-  );
+  const triggerAnalyzeBlastRadius = useCallback((ref: ResourceRef) => {
+    setSelectedResource(ref);
+    setRequestedInspectorTab('ai');
+    setTabRequestSeq((s) => s + 1);
+    setInspectorAiTrigger({
+      seq: ++aiTriggerSeqRef.current,
+      taskKind: 'analyzeBlastRadius',
+      prompt: `Analyze the blast radius and root cause for unhealthy ${ref.kind}/${ref.name} using its upstream dependents and outgoing references.`,
+      neighbors: true,
+    });
+  }, []);
 
   const triggerExplainRbacDenial = useCallback(
     (info: { verb: string; group: string; resource: string; namespace: string | null; reason: string }) => {

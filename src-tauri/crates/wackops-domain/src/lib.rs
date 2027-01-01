@@ -696,6 +696,8 @@ pub struct DependencyGraph {
     pub scope: NamespaceScope,
     pub nodes: Vec<GraphNode>,
     pub edges: Vec<TypedEdge>,
+    /// Kinds that could not be read, so their connections are missing
+    pub unread: Vec<UnreadSource>,
     pub layout_ms: u64,
 }
 

@@ -275,7 +275,7 @@ export function RbacView({
               !aiSession.state.result && (
                 <AiContextManifest
                   manifest={aiSession.state.manifest}
-                  sending={aiSession.state.streaming}
+                  preparing={aiSession.state.preparing}
                   onToggleAttachment={(id, enabled) => void aiSession.toggleAttachment(id, enabled)}
                   onToggleScrubPii={(enabled) => void aiSession.toggleScrubPii(enabled)}
                   onSend={() =>

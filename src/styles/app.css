@@ -3388,6 +3388,64 @@ dialog::backdrop {
   color: var(--wackops-ai-icon);
 }
 
+.ai-preparing {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.8rem;
+  color: var(--wackops-ink-muted);
+}
+
+/* Empty it takes no room, but stays in the page so that screen readers announce it */
+.ai-preparing:not(:has(button)) {
+  position: absolute;
+}
+
+.ai-gaps {
+  min-width: 0;
+  margin: 0;
+  padding-left: 18px;
+  overflow-wrap: anywhere;
+}
+
+.ai-playbooks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.ai-playbook {
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 0.76rem;
+}
+
+.ai-playbook-suggested {
+  flex: 1 0 100%;
+  justify-content: flex-start;
+  height: auto;
+  padding: 8px 10px;
+  text-align: left;
+  white-space: normal;
+}
+
+.ai-playbook-suggested > svg {
+  flex-shrink: 0;
+}
+
+.ai-playbook-suggested > span {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.ai-playbook-suggested > span > span {
+  font-size: 0.76rem;
+  font-weight: 400;
+}
+
 .ai-card {
   background: var(--wackops-bg-surface);
   border: 1px solid color-mix(in oklab, var(--wackops-ai-border) 42%, var(--wackops-border-subtle));

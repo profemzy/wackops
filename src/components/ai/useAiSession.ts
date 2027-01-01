@@ -15,6 +15,8 @@ import type {
 
 export interface AiSessionState {
   preparing: boolean;
+  /** What the answer would need but could not be read. */
+  gaps: string[];
   manifest: PreparedPromptManifest | null;
   manifestConsumed: boolean;
   streaming: boolean;
@@ -31,6 +33,7 @@ export interface AiSessionState {
 
 const INITIAL_STATE: AiSessionState = {
   preparing: false,
+  gaps: [],
   manifest: null,
   manifestConsumed: false,
   streaming: false,
@@ -95,6 +98,7 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
       ...prev,
       manifest,
       manifestConsumed: true,
+      preparing: false,
       streaming: true,
       streamText: '',
       result: null,
@@ -181,14 +185,22 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
   }, [stopStream]);
 
   const prepare = useCallback(
-    async (req: PrepareAiPromptRequest, autoSendIfAllow = true) => {
+    async (
+      request:
+        | PrepareAiPromptRequest
+        | (() => Promise<{ request: PrepareAiPromptRequest; gaps: string[] }>),
+      autoSendIfAllow = true,
+    ) => {
       const seq = ++runSeqRef.current;
-      lastRequestRef.current = req;
+      const isNew = typeof request === 'function';
+      lastRequestRef.current = isNew ? null : request;
       await stopStream();
       if (seq !== runSeqRef.current) return null;
       setState((prev) => ({
         ...prev,
         preparing: true,
+        // The manifest of an earlier question must not be sent in place of this one
+        ...(isNew ? { manifest: null, gaps: [] } : {}),
         result: null,
         streamText: '',
         errorState: null,
@@ -199,6 +211,14 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
       }));
 
       try {
+        let req = request;
+        if (typeof req === 'function') {
+          const { request: built, gaps } = await req();
+          if (seq !== runSeqRef.current) return null;
+          setState((prev) => ({ ...prev, gaps }));
+          req = built;
+          lastRequestRef.current = built;
+        }
         const manifest = await getApi().prepareAiPrompt(req);
         if (seq !== runSeqRef.current) return null;
         setState((prev) => ({
@@ -284,8 +304,11 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
     await stopStream();
   }, [stopStream]);
 
+  const lastRequest = useCallback(() => lastRequestRef.current, []);
+
   return {
     state,
+    lastRequest,
     prepare,
     sendManifest,
     stopStream,

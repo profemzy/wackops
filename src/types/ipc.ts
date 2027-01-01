@@ -386,6 +386,8 @@ export interface DependencyGraph {
   scope: NamespaceScope;
   nodes: GraphNode[];
   edges: TypedEdge[];
+  /** Kinds that could not be read, so their connections are missing. */
+  unread: UnreadSource[];
   layoutMs: number;
 }
 

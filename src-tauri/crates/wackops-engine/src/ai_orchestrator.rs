@@ -860,6 +860,7 @@ impl WackOpsEngine {
                             e.provenance_detail
                         ));
                     }
+                    lines.extend(left_out(upstream.len(), 40));
                     lines.push(format!("Downstream / Outgoing edges ({}):", downstream.len()));
                     for e in downstream.iter().take(40) {
                         lines.push(format!(
@@ -871,11 +872,13 @@ impl WackOpsEngine {
                             e.provenance_detail
                         ));
                     }
+                    lines.extend(left_out(downstream.len(), 40));
                     if !neighbor_summaries.is_empty() {
                         lines.push("Neighbor states:".into());
                         for ns in neighbor_summaries.iter().take(30) {
                             lines.push(format!("  - {ns}"));
                         }
+                        lines.extend(left_out(neighbor_summaries.len(), 30));
                     }
                     refs.extend(
                         upstream
@@ -1379,6 +1382,11 @@ impl WackOpsEngine {
     }
 }
 
+/// Says that a list was cut, so that the AI does not take it for complete.
+fn left_out(total: usize, shown: usize) -> Option<String> {
+    (total > shown).then(|| format!("  - ({} more, not listed)", total - shown))
+}
+
 fn parse_graph_node_ref(fallback_kind: &str, label: &str) -> (String, String, Option<String>) {
     let parts: Vec<&str> = label.split('/').collect();
     match parts.as_slice() {
@@ -1387,5 +1395,16 @@ fn parse_graph_node_ref(fallback_kind: &str, label: &str) -> (String, String, Op
         }
         [k, name] if !k.is_empty() && !name.is_empty() => ((*k).to_string(), (*name).to_string(), None),
         _ => (fallback_kind.to_string(), label.to_string(), None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::left_out;
+
+    #[test]
+    fn a_cut_list_says_how_much_is_missing() {
+        assert_eq!(left_out(40, 40), None);
+        assert_eq!(left_out(102, 40).unwrap(), "  - (62 more, not listed)");
     }
 }

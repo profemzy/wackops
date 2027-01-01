@@ -33,6 +33,9 @@ import { RequestStateBanner } from '@/components/RequestStateBanner';
 import { AiContextManifest } from '@/components/ai/AiContextManifest';
 import { AiAnalysisCard, formatShellCommand } from '@/components/ai/AiAnalysisCard';
 import { useAiSession } from '@/components/ai/useAiSession';
+import { AiPlaybooks } from '@/components/ai/AiPlaybooks';
+import { buildResourceQuestion } from '@/components/ai/evidence';
+import { playbooksFor, type AiPlaybook, type LogSource } from '@/components/ai/playbooks';
 import { GpuDetailsCard } from './GpuDetailsCard';
 import { YamlViewer } from './YamlViewer';
 import { LogViewer } from './LogViewer';
@@ -60,6 +63,8 @@ export interface InspectorAiTrigger {
   seq: number;
   taskKind: AiTaskKind;
   prompt: string;
+  /** Include the connected resources. */
+  neighbors?: boolean;
   extraAttachments?: AiAttachmentSpec[];
 }
 
@@ -143,6 +148,8 @@ export function ResourceInspector({
   const effectiveAiGen = aiGeneration ?? generation;
   const aiSession = useAiSession(target?.contextId ?? null, effectiveAiGen);
   const [aiPromptInput, setAiPromptInput] = useState('');
+  const [aiTemplate, setAiTemplate] = useState<AiPlaybook | null>(null);
+  const [citedLogs, setCitedLogs] = useState<(LogSource & { jump: number }) | null>(null);
   const [splitEvidence, setSplitEvidence] = useState(false);
   const [splitEvidenceTab, setSplitEvidenceTab] = useState<'logs' | 'yaml' | 'events'>('yaml');
   const [citationReturn, setCitationReturn] = useState<{ label: string } | null>(null);
@@ -262,10 +269,12 @@ export function ResourceInspector({
       prevTargetIdentityRef.current = targetIdentity;
       void aiSession.clear();
       setAiPromptInput('');
+      setAiTemplate(null);
       setYamlExternalDraft(null);
       setExecPrefill(null);
       setCitationReturn(null);
       setHighlightLogSeq(null);
+      setCitedLogs(null);
       setHighlightYamlPath(null);
       setHighlightEventReason(null);
       // P0-2: Never carry Actions or Exec & Ports across resource transitions; reset to Overview
@@ -306,19 +315,16 @@ export function ResourceInspector({
     handledAiTriggerSeqRef.current = aiTrigger.seq;
     setTab('ai');
     setAiPromptInput(aiTrigger.prompt);
-    const attachments: AiAttachmentSpec[] = [
-      { kind: 'resourceSummary', target },
-      { kind: 'resourceEvents', target },
-      ...(target.kind !== 'Secret' ? [{ kind: 'resourceYaml' as const, target }] : []),
-      ...(aiTrigger.extraAttachments ?? []),
-    ];
-    void aiSession.prepare({
-      contextId: target.contextId,
-      generation: effectiveAiGen,
-      taskKind: aiTrigger.taskKind,
-      userPrompt: aiTrigger.prompt,
-      attachments,
-    });
+    setAiTemplate(null);
+    void aiSession.prepare(() =>
+      buildResourceQuestion({
+        target,
+        detail: null,
+        generation: effectiveAiGen,
+        question: aiTrigger,
+        extraAttachments: aiTrigger.extraAttachments,
+      }),
+    );
   }, [aiReady, target, aiTrigger, effectiveAiGen, aiSession]);
 
   if (!target) return null;
@@ -327,6 +333,7 @@ export function ResourceInspector({
   const effectiveKind =
     resolvedRef.kind && resolvedRef.kind !== 'Unknown' ? resolvedRef.kind : target.kind;
   const targetInstanceKey = `${target.contextId}:${target.uid}`;
+  const logViewerKey = `${targetInstanceKey}:${citedLogs?.jump ?? 0}`;
   const isPod = effectiveKind === 'Pod';
   const isScalable = ['Deployment', 'StatefulSet', 'ReplicaSet'].includes(effectiveKind);
   const isRestartable = ['Deployment', 'StatefulSet', 'DaemonSet'].includes(effectiveKind);
@@ -372,31 +379,41 @@ export function ResourceInspector({
     taskKind: AiTaskKind,
     prompt: string,
     extraAttachments: AiAttachmentSpec[] = [],
-    includeYaml = effectiveKind !== 'Secret',
+    includeYaml = true,
+    template: AiPlaybook | null = null,
   ) => {
     if (!aiReady) return;
     setTab('ai');
     setAiPromptInput(prompt);
-    const attachments: AiAttachmentSpec[] = [
-      { kind: 'resourceSummary', target: resolvedRef },
-      { kind: 'resourceEvents', target: resolvedRef },
-      ...(includeYaml ? [{ kind: 'resourceYaml' as const, target: resolvedRef }] : []),
-      ...extraAttachments,
-    ];
-    void aiSession.prepare({
-      contextId: resolvedRef.contextId,
-      generation: effectiveAiGen,
-      taskKind,
-      userPrompt: prompt,
-      attachments,
-    });
+    setAiTemplate(template);
+    void aiSession.prepare(() =>
+      buildResourceQuestion({
+        target: resolvedRef,
+        detail,
+        generation: effectiveAiGen,
+        question: { ...template, taskKind, prompt },
+        extraAttachments,
+        includeYaml,
+      }),
+    );
   };
+  const askTemplate = (template: AiPlaybook) =>
+    triggerResourceAi(template.taskKind, template.prompt, [], true, template);
+  // An edited template still gets the connected resources. It may ask something else now, so it gets logs again.
+  const askTyped = () => {
+    const prompt = aiPromptInput.trim();
+    if (aiTemplate?.prompt === prompt) askTemplate(aiTemplate);
+    else triggerResourceAi('askQuestion', prompt, [], true, aiTemplate && { ...aiTemplate, withoutLogs: false });
+  };
+  const aiBusy = aiSession.state.preparing || aiSession.state.streaming;
 
   const handleCitationJump = (cite: AiCitation) => {
     if (!cite.verified) return;
     setCitationReturn({ label: cite.targetLabel });
     if (cite.kind === 'log' && cite.logSeq != null && isPod) {
       setHighlightLogSeq(cite.logSeq);
+      const logs = aiSession.lastRequest()?.attachments.find((a) => a.kind === 'podLogs');
+      setCitedLogs(logs?.container ? { container: logs.container, previous: logs.previous ?? false, jump: ++localDraftSeqRef.current } : null);
       if (maximized && splitEvidence) {
         setSplitEvidenceTab('logs');
       } else {
@@ -1221,12 +1238,13 @@ export function ResourceInspector({
 
           {detail && tab === 'logs' && isPod && resolvedRef.namespace && (
             <LogViewer
-              key={targetInstanceKey}
+              key={logViewerKey}
               contextId={resolvedRef.contextId}
               generation={generation}
               namespace={resolvedRef.namespace}
               podName={resolvedRef.name}
               containers={detail.summary.containers}
+              initialSource={citedLogs}
               highlightSeq={highlightLogSeq}
               onExplainLogs={
                 aiReady
@@ -1430,7 +1448,7 @@ export function ResourceInspector({
                     <button
                       type="button"
                       className="btn btn-ai"
-                      disabled={aiSession.state.preparing || aiSession.state.streaming}
+                      disabled={aiBusy}
                       onClick={() =>
                         triggerResourceAi(
                           'diagnoseIncident',
@@ -1441,23 +1459,6 @@ export function ResourceInspector({
                       <BrainCircuit size={13} aria-hidden="true" />
                       Diagnose {effectiveKind}
                     </button>
-                    {effectiveKind !== 'Secret' && (
-                      <button
-                        type="button"
-                        className="btn"
-                        disabled={aiSession.state.preparing || aiSession.state.streaming}
-                        onClick={() =>
-                          triggerResourceAi(
-                            'explainResource',
-                            `Explain the YAML spec and configuration of ${effectiveKind} '${target.name}'.`,
-                            [],
-                            true,
-                          )
-                        }
-                      >
-                        Explain YAML
-                      </button>
-                    )}
                   </div>
 
                   {maximized && (
@@ -1473,19 +1474,24 @@ export function ResourceInspector({
                   )}
                 </div>
 
+                <AiPlaybooks choice={playbooksFor(effectiveKind, detail)} disabled={aiBusy} onAsk={askTemplate} />
+
                 <div style={{ display: 'flex', gap: 6 }}>
                   <textarea
                     className="input"
-                    rows={2}
+                    rows={aiPromptInput.length > 110 ? 5 : 2}
                     style={{ flex: 1, resize: 'vertical', fontSize: '0.8rem' }}
                     aria-label="Ask AI about this resource"
                     placeholder={`Ask about ${effectiveKind}/${target.name} (${shortcut('Ctrl+Enter')} to prepare context)...`}
                     value={aiPromptInput}
-                    onChange={(e) => setAiPromptInput(e.target.value)}
+                    onChange={(e) => {
+                      setAiPromptInput(e.target.value);
+                      if (!e.target.value.trim()) setAiTemplate(null);
+                    }}
                     onKeyDown={(e) => {
                       if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && aiPromptInput.trim()) {
                         e.preventDefault();
-                        triggerResourceAi('askQuestion', aiPromptInput.trim());
+                        askTyped();
                       }
                     }}
                   />
@@ -1493,17 +1499,32 @@ export function ResourceInspector({
                     type="button"
                     className="btn btn-ai"
                     style={{ alignSelf: 'flex-end' }}
-                    disabled={
-                      !aiPromptInput.trim() ||
-                      aiSession.state.preparing ||
-                      aiSession.state.streaming
-                    }
-                    onClick={() => triggerResourceAi('askQuestion', aiPromptInput.trim())}
+                    disabled={!aiPromptInput.trim() || aiBusy}
+                    onClick={askTyped}
                   >
                     <BrainCircuit size={13} aria-hidden="true" />
-                    {aiSession.state.preparing ? 'Preparing...' : 'Prepare'}
+                    Prepare
                   </button>
                 </div>
+
+                <div className="ai-preparing">
+                  <span role="status">{aiSession.state.preparing && 'Reading what the answer needs...'}</span>
+                  {aiSession.state.preparing && (
+                    <button type="button" className="btn btn-quiet" onClick={() => void aiSession.clear()}>
+                      Cancel
+                    </button>
+                  )}
+                </div>
+
+                {aiSession.state.gaps.length > 0 && (
+                  <div className="state-banner warning" role="status">
+                    <ul className="ai-gaps" aria-label="Missing from this question">
+                      {aiSession.state.gaps.map((gap) => (
+                        <li key={gap}>{gap}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
 
                 {aiSession.state.manifest &&
                   !aiSession.state.manifestConsumed &&
@@ -1511,7 +1532,7 @@ export function ResourceInspector({
                   !aiSession.state.result && (
                   <AiContextManifest
                     manifest={aiSession.state.manifest}
-                    sending={aiSession.state.streaming}
+                    preparing={aiSession.state.preparing}
                     onToggleAttachment={(id, enabled) => void aiSession.toggleAttachment(id, enabled)}
                     onToggleScrubPii={(enabled) => void aiSession.toggleScrubPii(enabled)}
                     onSend={() =>
@@ -1625,12 +1646,13 @@ export function ResourceInspector({
                   )}
                   {splitEvidenceTab === 'logs' && isPod && resolvedRef.namespace && (
                     <LogViewer
-                      key={`split-logs-${targetInstanceKey}`}
+                      key={`split-logs-${logViewerKey}`}
                       contextId={resolvedRef.contextId}
                       generation={generation}
                       namespace={resolvedRef.namespace}
                       podName={resolvedRef.name}
                       containers={detail.summary.containers}
+                      initialSource={citedLogs}
                       highlightSeq={highlightLogSeq}
                     />
                   )}

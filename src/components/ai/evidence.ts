@@ -1,0 +1,178 @@
+import { getApi } from '@/api/client';
+import type {
+  AiAttachmentSpec,
+  DependencyGraph,
+  Generation,
+  PrepareAiPromptRequest,
+  ResourceDetail,
+  ResourceRef,
+  TypedEdge,
+} from '@/types/ipc';
+import { evidenceFor, type AiPlaybook, type LogSource } from './playbooks';
+
+const LOG_TAIL_LINES = 200;
+const HEALTH_ORDER = ['danger', 'warning', 'unknown'];
+
+/** Everything reachable from one object along the edges, nearest first. */
+function follow(edges: TypedEdge[], start: string, from: 'sourceUid' | 'targetUid', to: 'sourceUid' | 'targetUid') {
+  const byFrom = new Map<string, TypedEdge[]>();
+  for (const e of edges) byFrom.set(e[from], [...(byFrom.get(e[from]) ?? []), e]);
+  const seen = new Set([start]);
+  const found: TypedEdge[] = [];
+  for (const uid of seen) {
+    for (const e of byFrom.get(uid) ?? []) {
+      found.push(e);
+      seen.add(e[to]);
+    }
+  }
+  return { found, seen };
+}
+
+/**
+ * Puts one connection of each kind first, then a second of each, broken ones before others. The
+ * AI gets a limited number, and many Pods must not hide the Service in front of them.
+ */
+function mixKinds(edges: TypedEdge[], rankOf: (edge: TypedEdge) => number): TypedEdge[] {
+  const counts = new Map<string, number>();
+  return [...edges]
+    .sort((a, b) => rankOf(a) - rankOf(b))
+    .map((edge) => {
+      const kinds = `${edge.sourceKind}>${edge.targetKind}`;
+      const turn = counts.get(kinds) ?? 0;
+      counts.set(kinds, turn + 1);
+      return { edge, turn };
+    })
+    .sort((a, b) => a.turn - b.turn)
+    .map(({ edge }) => edge);
+}
+
+/**
+ * What depends on an object and what it needs, directly or through others. A Deployment reaches
+ * its Pods through a ReplicaSet, and users reach it through an Ingress and a Service.
+ */
+export function neighborhood(
+  graph: DependencyGraph,
+  focus: ResourceRef,
+): Extract<AiAttachmentSpec, { kind: 'topologyNeighborhood' }> {
+  const up = follow(graph.edges, focus.uid, 'targetUid', 'sourceUid');
+  const down = follow(graph.edges, focus.uid, 'sourceUid', 'targetUid');
+  const rank = (health: string) => (HEALTH_ORDER.indexOf(health) + HEALTH_ORDER.length + 1) % (HEALTH_ORDER.length + 1);
+  const ranks = new Map(graph.nodes.map((n) => [n.uid, rank(n.health)]));
+  const rankOf = (e: TypedEdge) => Math.min(ranks.get(e.sourceUid) ?? rank(''), ranks.get(e.targetUid) ?? rank(''));
+  return {
+    kind: 'topologyNeighborhood',
+    focus,
+    upstream: mixKinds(up.found, rankOf),
+    downstream: mixKinds(down.found, rankOf),
+    neighborSummaries: graph.nodes
+      .filter((n) => n.uid !== focus.uid && (up.seen.has(n.uid) || down.seen.has(n.uid)))
+      .sort((a, b) => rank(a.health) - rank(b.health))
+      .map((n) => `${n.kind}/${n.name} (${n.statusLabel}, health=${n.health})`),
+  };
+}
+
+/** Something the answer needs that is missing: in the app's own words for the AI, with the error for the user. */
+interface Gap {
+  what: string;
+  detail?: string;
+}
+type Evidence = { attachment?: AiAttachmentSpec; gaps: Gap[] };
+
+const messageOf = (err: unknown) =>
+  typeof err === 'object' && err && 'message' in err ? String(err.message) : String(err);
+
+async function readLogs(target: ResourceRef, { container, previous }: LogSource): Promise<Evidence> {
+  const name = `The ${previous ? 'previous ' : ''}logs of container '${container}'`;
+  const namespace = target.namespace ?? '';
+  try {
+    const lines = await getApi().fetchPodLogs(
+      target.contextId,
+      namespace,
+      target.name,
+      container,
+      previous,
+      true,
+      LOG_TAIL_LINES,
+    );
+    if (lines.length === 0) return { gaps: [{ what: `${name} are empty.` }] };
+    return { attachment: { kind: 'podLogs', namespace, podName: target.name, container, previous, lines }, gaps: [] };
+  } catch (err) {
+    return { gaps: [{ what: `${name} could not be read.`, detail: messageOf(err) }] };
+  }
+}
+
+async function readNeighbors(target: ResourceRef, generation: Generation): Promise<Evidence> {
+  const what = 'The connected resources could not be read.';
+  try {
+    const { data, error } = await getApi().getDependencyGraph(
+      target.contextId,
+      generation,
+      target.namespace ? { kind: 'single', namespace: target.namespace } : { kind: 'allNamespaces' },
+    );
+    if (!data) return { gaps: [{ what, detail: error?.message }] };
+    const gaps = data.unread.map(({ resource, error: reason }) => ({
+      what: `The ${resource} could not be read, so connections to them are unknown.`,
+      detail: reason.message,
+    }));
+    if (!data.nodes.some((n) => n.uid === target.uid)) {
+      return { gaps: [...gaps, { what: 'The dependency map does not include this resource.' }] };
+    }
+    return { attachment: neighborhood(data, target), gaps };
+  } catch (err) {
+    return { gaps: [{ what, detail: messageOf(err) }] };
+  }
+}
+
+interface ResourceQuestion {
+  target: ResourceRef;
+  detail: ResourceDetail | null;
+  generation: Generation;
+  question: Pick<AiPlaybook, 'taskKind' | 'prompt' | 'neighbors' | 'withoutLogs'>;
+  extraAttachments?: AiAttachmentSpec[];
+  includeYaml?: boolean;
+}
+
+/**
+ * Adds to a question what the state of the resource calls for, such as the logs of the run that
+ * crashed. The AI and the user are told what is missing.
+ */
+export async function buildResourceQuestion({
+  target,
+  detail,
+  generation,
+  question,
+  extraAttachments = [],
+  includeYaml = true,
+}: ResourceQuestion): Promise<{ request: PrepareAiPromptRequest; gaps: string[] }> {
+  const known =
+    detail ??
+    (await getApi()
+      .getResourceDetail(target, generation)
+      .then((res) => res.data)
+      .catch(() => null));
+  const needs = known ? evidenceFor(known, question) : { logs: undefined, neighbors: question.neighbors };
+  const has = (kind: AiAttachmentSpec['kind']) => extraAttachments.some((a) => a.kind === kind);
+  const read = await Promise.all([
+    ...(needs.logs && !has('podLogs') ? [readLogs(target, needs.logs)] : []),
+    ...(needs.neighbors && !has('topologyNeighborhood') ? [readNeighbors(target, generation)] : []),
+  ]);
+  const gaps = read.flatMap((r) => r.gaps);
+  return {
+    request: {
+      contextId: target.contextId,
+      generation,
+      taskKind: question.taskKind,
+      userPrompt: [question.prompt, ...(gaps.length > 0 ? [`Note: ${gaps.map((g) => g.what).join(' ')}`] : [])].join(
+        '\n\n',
+      ),
+      attachments: [
+        { kind: 'resourceSummary', target },
+        { kind: 'resourceEvents', target },
+        ...(includeYaml && target.kind !== 'Secret' ? [{ kind: 'resourceYaml' as const, target }] : []),
+        ...read.flatMap((r) => r.attachment ?? []),
+        ...extraAttachments,
+      ],
+    },
+    gaps: gaps.map((g) => (g.detail ? `${g.what} ${g.detail}` : g.what)),
+  };
+}
