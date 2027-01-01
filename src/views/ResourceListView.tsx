@@ -1021,7 +1021,7 @@ export function ResourceListView({
             .map(([k, v]) => `${k}: ${v}`)
             .join(' · ');
           return (
-            <span style={{ color: 'var(--isakoso-ink-muted)' }} title={text || undefined}>
+            <span style={{ color: 'var(--wackops-ink-muted)' }} title={text || undefined}>
               {text || '-'}
             </span>
           );
@@ -1122,14 +1122,14 @@ export function ResourceListView({
           {headingLevel === 'h2' ? (
             <h2 className="view-title">
               {titleLabel}{' '}
-              <span className="tabular" style={{ color: 'var(--isakoso-ink-muted)', fontWeight: 500 }}>
+              <span className="tabular" style={{ color: 'var(--wackops-ink-muted)', fontWeight: 500 }}>
                 ({countDisplay})
               </span>
             </h2>
           ) : (
             <h1 className="view-title">
               {titleLabel}{' '}
-              <span className="tabular" style={{ color: 'var(--isakoso-ink-muted)', fontWeight: 500 }}>
+              <span className="tabular" style={{ color: 'var(--wackops-ink-muted)', fontWeight: 500 }}>
                 ({countDisplay})
               </span>
             </h1>
@@ -1196,7 +1196,7 @@ export function ResourceListView({
                 {typeof tabCount === 'number' && (
                   <>
                     {' '}
-                    <span className="tabular" style={{ marginLeft: 3, color: 'var(--isakoso-ink-muted)', fontWeight: 500 }}>
+                    <span className="tabular" style={{ marginLeft: 3, color: 'var(--wackops-ink-muted)', fontWeight: 500 }}>
                       ({tabCount})
                     </span>
                   </>
@@ -1250,7 +1250,7 @@ export function ResourceListView({
                 />
                 <div className="dropdown-list" role="listbox" aria-label="Custom Resource Definitions">
                   {groupedCrds.length === 0 ? (
-                    <div style={{ padding: 10, fontSize: '0.8rem', color: 'var(--isakoso-ink-muted)' }}>
+                    <div style={{ padding: 10, fontSize: '0.8rem', color: 'var(--wackops-ink-muted)' }}>
                       No matching Custom Resource Definitions.
                     </div>
                   ) : (
@@ -1280,11 +1280,11 @@ export function ResourceListView({
                                 <div style={{ fontWeight: 600 }} className="mono">
                                   {c.kind}
                                 </div>
-                                <div style={{ fontSize: '0.72rem', color: 'var(--isakoso-ink-muted)' }} className="mono">
+                                <div style={{ fontSize: '0.72rem', color: 'var(--wackops-ink-muted)' }} className="mono">
                                   {c.apiVersion} · {c.namespaced ? 'Namespaced' : 'Cluster'}
                                 </div>
                               </div>
-                              {isSelected && <Check size={14} aria-hidden="true" style={{ color: 'var(--isakoso-brand-accent)', flexShrink: 0 }} />}
+                              {isSelected && <Check size={14} aria-hidden="true" style={{ color: 'var(--wackops-brand-accent)', flexShrink: 0 }} />}
                             </button>
                           );
                         })}

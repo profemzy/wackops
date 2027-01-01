@@ -190,7 +190,7 @@ export function MutationPreviewDialog({
                 <li key={i}>{line}</li>
               ))}
             </ul>
-            <p style={{ margin: '6px 0 0', fontSize: '0.78rem', color: 'var(--isakoso-ink-muted)' }}>
+            <p style={{ margin: '6px 0 0', fontSize: '0.78rem', color: 'var(--wackops-ink-muted)' }}>
               {preview.dryRunMessage}
             </p>
           </div>

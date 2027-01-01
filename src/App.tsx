@@ -1166,7 +1166,7 @@ export function App() {
                 size={14}
                 aria-hidden="true"
                 className="rail-ctx-chevron"
-                style={{ flexShrink: 0, color: 'var(--isakoso-rail-muted)' }}
+                style={{ flexShrink: 0, color: 'var(--wackops-rail-muted)' }}
               />
             </button>
 
@@ -1183,7 +1183,7 @@ export function App() {
                 />
                 <div className="dropdown-list" role="listbox" aria-label="Available contexts">
                   {filteredContexts.length === 0 ? (
-                    <div style={{ padding: 8, fontSize: '0.8rem', color: 'var(--isakoso-ink-muted)' }}>
+                    <div style={{ padding: 8, fontSize: '0.8rem', color: 'var(--wackops-ink-muted)' }}>
                       No matching contexts.
                     </div>
                   ) : (
@@ -1198,7 +1198,7 @@ export function App() {
                       >
                         <div style={{ minWidth: 0 }}>
                           <div style={{ fontWeight: 600 }}>{c.name}</div>
-                          <div className="mono" style={{ fontSize: '0.72rem', color: 'var(--isakoso-ink-muted)' }}>
+                          <div className="mono" style={{ fontSize: '0.72rem', color: 'var(--wackops-ink-muted)' }}>
                             {c.server}
                           </div>
                         </div>
@@ -1344,7 +1344,7 @@ export function App() {
               </div>
             </div>
             <div className="rail-zoom-row">
-              <span style={{ fontSize: '0.7rem', color: 'var(--isakoso-rail-muted)' }}>
+              <span style={{ fontSize: '0.7rem', color: 'var(--wackops-rail-muted)' }}>
                 v0.1.0 · {activeContext?.isDemo ? 'Demo' : 'Native Rust'}
               </span>
               <div className="rail-zoom-group" role="group" aria-label="Zoom controls">
@@ -1426,7 +1426,7 @@ export function App() {
                   >
                     <strong>All namespaces</strong>
                     {scope.kind === 'allNamespaces' && (
-                      <Check size={14} aria-hidden="true" style={{ color: 'var(--isakoso-brand-accent)' }} />
+                      <Check size={14} aria-hidden="true" style={{ color: 'var(--wackops-brand-accent)' }} />
                     )}
                   </button>
                   {recentNamespaces.length > 0 && !nsFilter.trim() && (
@@ -1446,7 +1446,7 @@ export function App() {
                         >
                           <span>{rn}</span>
                           {active && (
-                            <Check size={14} aria-hidden="true" style={{ color: 'var(--isakoso-brand-accent)' }} />
+                            <Check size={14} aria-hidden="true" style={{ color: 'var(--wackops-brand-accent)' }} />
                           )}
                         </button>
                       );
@@ -1465,7 +1465,7 @@ export function App() {
                       >
                         <span>{n}</span>
                         {active && (
-                          <Check size={14} aria-hidden="true" style={{ color: 'var(--isakoso-brand-accent)' }} />
+                          <Check size={14} aria-hidden="true" style={{ color: 'var(--wackops-brand-accent)' }} />
                         )}
                       </button>
                     );
@@ -1481,7 +1481,7 @@ export function App() {
             className="bar-chip command-search-btn"
             onClick={() => setPaletteOpen(true)}
           >
-            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, color: 'var(--isakoso-ink-muted)', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, color: 'var(--wackops-ink-muted)', overflow: 'hidden', textOverflow: 'ellipsis' }}>
               <Search size={14} aria-hidden="true" style={{ flexShrink: 0 }} />
               Jump to resource...
             </span>

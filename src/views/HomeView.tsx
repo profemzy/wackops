@@ -80,7 +80,7 @@ function HealthRing({
         cy="42"
         r={radius}
         fill="none"
-        stroke="var(--isakoso-border-subtle)"
+        stroke="var(--wackops-border-subtle)"
         strokeWidth="7"
         strokeDasharray={count === null ? '4 4' : undefined}
       />
@@ -90,7 +90,7 @@ function HealthRing({
           cy="42"
           r={radius}
           fill="none"
-          stroke={hasIncidents ? 'var(--isakoso-danger-icon)' : 'var(--isakoso-healthy-icon)'}
+          stroke={hasIncidents ? 'var(--wackops-danger-icon)' : 'var(--wackops-healthy-icon)'}
           strokeWidth="7"
           strokeLinecap="round"
           strokeDasharray={circumference}
@@ -102,7 +102,7 @@ function HealthRing({
         x="42"
         y="40"
         textAnchor="middle"
-        fill="var(--isakoso-ink-primary)"
+        fill="var(--wackops-ink-primary)"
         fontSize="18"
         fontWeight="700"
       >
@@ -112,7 +112,7 @@ function HealthRing({
         x="42"
         y="55"
         textAnchor="middle"
-        fill="var(--isakoso-ink-muted)"
+        fill="var(--wackops-ink-muted)"
         fontSize="9"
         fontWeight="600"
       >
@@ -334,14 +334,14 @@ export function HomeView({
               </div>
               <div
                 style={{
-                  borderTop: '1px solid var(--isakoso-border-subtle)',
+                  borderTop: '1px solid var(--wackops-border-subtle)',
                   margin: '2px 0',
                 }}
                 aria-hidden="true"
               />
               <div className="health-ring-row">
                 <span className="health-ring-label">Hygiene Checks</span>
-                <strong style={{ color: 'var(--isakoso-hygiene-text)' }}>
+                <strong style={{ color: 'var(--wackops-hygiene-text)' }}>
                   {fmtCount(scopedOverview?.podsState, scopedOverview?.hygieneCount)}
                 </strong>
               </div>
@@ -518,13 +518,13 @@ export function HomeView({
             </button>
           </div>
           {podsReadable && incidentsUnread.length > 0 && (
-            <p style={{ margin: 0, color: 'var(--isakoso-ink-muted)', fontSize: '0.83rem' }}>
+            <p style={{ margin: 0, color: 'var(--wackops-ink-muted)', fontSize: '0.83rem' }}>
               {topIncidents.length === 0 && 'No incidents found in what could be read. '}
               {incidentGapNote(incidentsUnread)}
             </p>
           )}
           {!podsReadable ? (
-            <p style={{ margin: 0, color: 'var(--isakoso-ink-muted)', fontSize: '0.83rem' }}>
+            <p style={{ margin: 0, color: 'var(--wackops-ink-muted)', fontSize: '0.83rem' }}>
               {contacted
                 ? 'Incident findings unavailable because Pods could not be read.'
                 : 'Incident findings unavailable until cluster contact succeeds.'}
@@ -539,8 +539,8 @@ export function HomeView({
                     gap: 8,
                     padding: '10px 12px',
                     borderRadius: 8,
-                    background: 'var(--isakoso-healthy-bg)',
-                    color: 'var(--isakoso-healthy-text)',
+                    background: 'var(--wackops-healthy-bg)',
+                    color: 'var(--wackops-healthy-text)',
                     fontSize: '0.83rem',
                     fontWeight: 500,
                   }}
@@ -559,7 +559,7 @@ export function HomeView({
                       justifyContent: 'space-between',
                       fontSize: '0.78rem',
                       fontWeight: 600,
-                      color: 'var(--isakoso-ink-muted)',
+                      color: 'var(--wackops-ink-muted)',
                       textTransform: 'uppercase',
                       letterSpacing: '0.04em',
                     }}
@@ -586,7 +586,7 @@ export function HomeView({
                           Advisory check · click to inspect affected containers in Incident Lens
                         </div>
                       </div>
-                      <ArrowRight size={14} aria-hidden="true" style={{ flexShrink: 0, color: 'var(--isakoso-ink-muted)' }} />
+                      <ArrowRight size={14} aria-hidden="true" style={{ flexShrink: 0, color: 'var(--wackops-ink-muted)' }} />
                     </button>
                   ))}
                 </div>
@@ -616,7 +616,7 @@ export function HomeView({
                     </div>
                     <div className="incident-row-summary">{inc.summary}</div>
                   </div>
-                  <ArrowRight size={14} aria-hidden="true" style={{ flexShrink: 0, color: 'var(--isakoso-ink-muted)' }} />
+                  <ArrowRight size={14} aria-hidden="true" style={{ flexShrink: 0, color: 'var(--wackops-ink-muted)' }} />
                 </button>
               ))}
             </div>
@@ -645,8 +645,8 @@ export function HomeView({
                     gap: 8,
                     padding: '10px 12px',
                     borderRadius: 8,
-                    background: 'var(--isakoso-healthy-bg)',
-                    color: 'var(--isakoso-healthy-text)',
+                    background: 'var(--wackops-healthy-bg)',
+                    color: 'var(--wackops-healthy-text)',
                     fontSize: '0.83rem',
                     fontWeight: 500,
                   }}
@@ -655,7 +655,7 @@ export function HomeView({
                   <span>No Warning events in {scopeLabel(scope)}.</span>
                 </div>
               ) : (
-                <p style={{ margin: 0, color: 'var(--isakoso-ink-muted)', fontSize: '0.83rem' }}>
+                <p style={{ margin: 0, color: 'var(--wackops-ink-muted)', fontSize: '0.83rem' }}>
                   {contacted
                     ? 'Events could not be read, so there may be Warning events you cannot see.'
                     : 'Event data unavailable until cluster contact succeeds.'}
@@ -669,13 +669,13 @@ export function HomeView({
                     style={{
                       padding: '8px 10px',
                       borderRadius: 6,
-                      background: 'var(--isakoso-bg-sunken)',
+                      background: 'var(--wackops-bg-sunken)',
                       fontSize: '0.8rem',
                     }}
                   >
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
                       <HealthBadge health="warning" label={ev.reason} />
-                      <span className="mono" style={{ color: 'var(--isakoso-ink-muted)', fontSize: '0.73rem' }}>
+                      <span className="mono" style={{ color: 'var(--wackops-ink-muted)', fontSize: '0.73rem' }}>
                         {ev.involvedKind}/{ev.involvedName} (x{ev.count})
                       </span>
                     </div>
@@ -698,7 +698,7 @@ export function HomeView({
               </button>
             </div>
             {!scopedOverview || scopedOverview.recentActivity.length === 0 ? (
-              <p style={{ margin: 0, color: 'var(--isakoso-ink-muted)', fontSize: '0.83rem' }}>
+              <p style={{ margin: 0, color: 'var(--wackops-ink-muted)', fontSize: '0.83rem' }}>
                 No write operations recorded in this context yet. Ìṣàkóso defaults to Read-Only mode.
               </p>
             ) : (
@@ -709,7 +709,7 @@ export function HomeView({
                       <strong className="mono" style={{ fontSize: '0.78rem' }}>
                         {act.action} {act.kind}/{act.name}
                       </strong>
-                      <div style={{ color: 'var(--isakoso-ink-muted)', fontSize: '0.74rem' }}>
+                      <div style={{ color: 'var(--wackops-ink-muted)', fontSize: '0.74rem' }}>
                         {formatUtcTimestamp(act.timestamp)} · {act.summary}
                         {act.correlationId ? ` · Ref ${act.correlationId.slice(0, 8)}` : ''}
                       </div>

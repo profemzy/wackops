@@ -4,126 +4,126 @@
   color-scheme: light dark;
 
   /* Light theme (Slate + Crimson brand harmony) */
-  --isakoso-bg-canvas: #f8fafc;
-  --isakoso-bg-surface: #ffffff;
-  --isakoso-bg-raised: #ffffff;
-  --isakoso-bg-sunken: #f1f5f9;
-  --isakoso-bg-hover: #e8eef5;
-  --isakoso-bg-selected: #fff1f2;
+  --wackops-bg-canvas: #f8fafc;
+  --wackops-bg-surface: #ffffff;
+  --wackops-bg-raised: #ffffff;
+  --wackops-bg-sunken: #f1f5f9;
+  --wackops-bg-hover: #e8eef5;
+  --wackops-bg-selected: #fff1f2;
 
-  --isakoso-ink-primary: #0f172a;
-  --isakoso-ink-muted: #475569;
+  --wackops-ink-primary: #0f172a;
+  --wackops-ink-muted: #475569;
 
-  --isakoso-brand-text: #be123c;
-  --isakoso-brand-fill: #be123c;
-  --isakoso-brand-fill-hover: #9f1239;
-  --isakoso-brand-on-fill: #ffffff;
-  --isakoso-brand-accent: #e11d48;
-  --isakoso-brand-subtle: #fff1f2;
+  --wackops-brand-text: #be123c;
+  --wackops-brand-fill: #be123c;
+  --wackops-brand-fill-hover: #9f1239;
+  --wackops-brand-on-fill: #ffffff;
+  --wackops-brand-accent: #e11d48;
+  --wackops-brand-subtle: #fff1f2;
 
   /* Benign Primary Action CTA (distinct from destructive danger red) */
-  --isakoso-action-fill: #1d4ed8;
-  --isakoso-action-fill-hover: #1e40af;
-  --isakoso-action-on-fill: #ffffff;
+  --wackops-action-fill: #1d4ed8;
+  --wackops-action-fill-hover: #1e40af;
+  --wackops-action-on-fill: #ffffff;
 
   /* Dependency Map Edges (>= 3:1 contrast in Light) */
-  --isakoso-map-edge-owner: #0284c7;
-  --isakoso-map-edge-node: #059669;
-  --isakoso-map-edge-svc: #d97706;
-  --isakoso-map-edge-ing: #be123c;
-  --isakoso-map-edge-cfg: #7c3aed;
+  --wackops-map-edge-owner: #0284c7;
+  --wackops-map-edge-node: #059669;
+  --wackops-map-edge-svc: #d97706;
+  --wackops-map-edge-ing: #be123c;
+  --wackops-map-edge-cfg: #7c3aed;
 
-  --isakoso-border-subtle: #e2e8f0;
-  --isakoso-border-control: #64748b;
-  --isakoso-focus-ring: #e11d48;
-  --isakoso-shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.06);
+  --wackops-border-subtle: #e2e8f0;
+  --wackops-border-control: #64748b;
+  --wackops-focus-ring: #e11d48;
+  --wackops-shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.06);
 
   /* Cohesive Light Theme Chrome (Slate + Crimson) */
-  --isakoso-titlebar-bg: #f1f5f9;
-  --isakoso-titlebar-accent: #e11d48;
-  --isakoso-titlebar-ink: #0f172a;
-  --isakoso-titlebar-sub: #475569;
-  --isakoso-titlebar-ctx: #334155;
-  --isakoso-titlebar-ctx-live: #047857;
-  --isakoso-titlebar-ctx-offline: #b91c1c;
-  --isakoso-titlebar-btn-hover: rgba(15, 23, 42, 0.08);
-  --isakoso-titlebar-btn-active: rgba(15, 23, 42, 0.14);
+  --wackops-titlebar-bg: #f1f5f9;
+  --wackops-titlebar-accent: #e11d48;
+  --wackops-titlebar-ink: #0f172a;
+  --wackops-titlebar-sub: #475569;
+  --wackops-titlebar-ctx: #334155;
+  --wackops-titlebar-ctx-live: #047857;
+  --wackops-titlebar-ctx-offline: #b91c1c;
+  --wackops-titlebar-btn-hover: rgba(15, 23, 42, 0.08);
+  --wackops-titlebar-btn-active: rgba(15, 23, 42, 0.14);
 
-  --isakoso-rail-bg: #f1f5f9;
-  --isakoso-rail-border: #cbd5e1;
-  --isakoso-rail-divider: rgba(15, 23, 42, 0.09);
-  --isakoso-rail-card-bg: #ffffff;
-  --isakoso-rail-card-hover: #f8fafc;
-  --isakoso-rail-card-border: #cbd5e1;
-  --isakoso-rail-card-border-hover: #94a3b8;
-  --isakoso-rail-footer-bg: #e8eef5;
-  --isakoso-rail-pill-bg: #ffffff;
-  --isakoso-rail-pill-border: #cbd5e1;
-  --isakoso-rail-hover-bg: rgba(15, 23, 42, 0.06);
-  --isakoso-rail-ink: #334155;
-  --isakoso-rail-ink-strong: #0f172a;
-  --isakoso-rail-muted: #475569;
-  --isakoso-rail-active-bg: #ffe4e6;
-  --isakoso-rail-active-border: #fda4af;
-  --isakoso-rail-active-ink: #881337;
-  --isakoso-rail-accent: #be123c;
-  --isakoso-rail-alert-bg: #ffe4e6;
-  --isakoso-rail-alert-ink: #9f1239;
-  --isakoso-rail-alert-border: #fda4af;
-  --isakoso-rail-zoomed-ink: #be123c;
+  --wackops-rail-bg: #f1f5f9;
+  --wackops-rail-border: #cbd5e1;
+  --wackops-rail-divider: rgba(15, 23, 42, 0.09);
+  --wackops-rail-card-bg: #ffffff;
+  --wackops-rail-card-hover: #f8fafc;
+  --wackops-rail-card-border: #cbd5e1;
+  --wackops-rail-card-border-hover: #94a3b8;
+  --wackops-rail-footer-bg: #e8eef5;
+  --wackops-rail-pill-bg: #ffffff;
+  --wackops-rail-pill-border: #cbd5e1;
+  --wackops-rail-hover-bg: rgba(15, 23, 42, 0.06);
+  --wackops-rail-ink: #334155;
+  --wackops-rail-ink-strong: #0f172a;
+  --wackops-rail-muted: #475569;
+  --wackops-rail-active-bg: #ffe4e6;
+  --wackops-rail-active-border: #fda4af;
+  --wackops-rail-active-ink: #881337;
+  --wackops-rail-accent: #be123c;
+  --wackops-rail-alert-bg: #ffe4e6;
+  --wackops-rail-alert-ink: #9f1239;
+  --wackops-rail-alert-border: #fda4af;
+  --wackops-rail-zoomed-ink: #be123c;
 
-  --isakoso-healthy-text: #047857;
-  --isakoso-healthy-bg: #ecfdf5;
-  --isakoso-healthy-icon: #10b981;
+  --wackops-healthy-text: #047857;
+  --wackops-healthy-bg: #ecfdf5;
+  --wackops-healthy-icon: #10b981;
 
-  --isakoso-warning-text: #b45309;
-  --isakoso-warning-bg: #fffbeb;
-  --isakoso-warning-icon: #f59e0b;
+  --wackops-warning-text: #b45309;
+  --wackops-warning-bg: #fffbeb;
+  --wackops-warning-icon: #f59e0b;
 
-  --isakoso-danger-text: #b91c1c;
-  --isakoso-danger-fill: #b91c1c;
-  --isakoso-danger-fill-hover: #991b1b;
-  --isakoso-danger-bg: #fef2f2;
-  --isakoso-danger-icon: #dc2626;
+  --wackops-danger-text: #b91c1c;
+  --wackops-danger-fill: #b91c1c;
+  --wackops-danger-fill-hover: #991b1b;
+  --wackops-danger-bg: #fef2f2;
+  --wackops-danger-icon: #dc2626;
 
-  --isakoso-info-text: #0369a1;
-  --isakoso-info-bg: #f0f9ff;
-  --isakoso-info-icon: #0ea5e9;
+  --wackops-info-text: #0369a1;
+  --wackops-info-bg: #f0f9ff;
+  --wackops-info-icon: #0ea5e9;
 
-  --isakoso-hygiene-text: #6d28d9;
-  --isakoso-hygiene-bg: #f5f3ff;
-  --isakoso-hygiene-icon: #8b5cf6;
+  --wackops-hygiene-text: #6d28d9;
+  --wackops-hygiene-bg: #f5f3ff;
+  --wackops-hygiene-icon: #8b5cf6;
 
   /* Optional AI Assistant (Petrol Cyan - distinct from Advisory Hygiene Violet & Brand Crimson) */
-  --isakoso-ai-bg: #f2f9fb;
-  --isakoso-ai-text: #0e5a6d;
-  --isakoso-ai-border: #0891b2;
-  --isakoso-ai-icon: #0891b2;
-  --isakoso-ai-bg-hover: #e0f2f7;
+  --wackops-ai-bg: #f2f9fb;
+  --wackops-ai-text: #0e5a6d;
+  --wackops-ai-border: #0891b2;
+  --wackops-ai-icon: #0891b2;
+  --wackops-ai-bg-hover: #e0f2f7;
 
-  --isakoso-stale-text: #475569;
-  --isakoso-stale-bg: #f1f5f9;
-  --isakoso-stale-icon: #64748b;
+  --wackops-stale-text: #475569;
+  --wackops-stale-bg: #f1f5f9;
+  --wackops-stale-icon: #64748b;
 
-  --isakoso-readonly-text: #1e293b;
-  --isakoso-readonly-bg: #f1f5f9;
-  --isakoso-readonly-border: #64748b;
+  --wackops-readonly-text: #1e293b;
+  --wackops-readonly-bg: #f1f5f9;
+  --wackops-readonly-border: #64748b;
 
-  --isakoso-writemode-text: #0b0e14;
-  --isakoso-writemode-bg: #f59e0b;
-  --isakoso-writemode-border: #d97706;
+  --wackops-writemode-text: #0b0e14;
+  --wackops-writemode-bg: #f59e0b;
+  --wackops-writemode-border: #d97706;
 
-  --isakoso-font-sans: 'Segoe UI Variable', 'Segoe UI', 'Noto Sans', 'IBM Plex Sans', system-ui, sans-serif;
-  --isakoso-font-mono: 'Cascadia Mono', 'Cascadia Code', 'Consolas', 'JetBrains Mono', monospace;
+  --wackops-font-sans: 'Segoe UI Variable', 'Segoe UI', 'Noto Sans', 'IBM Plex Sans', system-ui, sans-serif;
+  --wackops-font-mono: 'Cascadia Mono', 'Cascadia Code', 'Consolas', 'JetBrains Mono', monospace;
 
-  --isakoso-radius-sm: 5px;
-  --isakoso-radius-md: 8px;
-  --isakoso-radius-lg: 12px;
-  --isakoso-row-height: 40px;
+  --wackops-radius-sm: 5px;
+  --wackops-radius-md: 8px;
+  --wackops-radius-lg: 12px;
+  --wackops-row-height: 40px;
 
-  --isakoso-scrollbar-thumb: #64748b;
-  --isakoso-scrollbar-track: #f1f5f9;
-  accent-color: var(--isakoso-brand-accent);
+  --wackops-scrollbar-thumb: #64748b;
+  --wackops-scrollbar-track: #f1f5f9;
+  accent-color: var(--wackops-brand-accent);
 }
 
 :root[data-theme='light'] {
@@ -134,120 +134,120 @@
   color-scheme: dark;
 
   /* Exact Midnight Obsidian + Crimson Brand Palette */
-  --isakoso-bg-canvas: #0b0e14;
-  --isakoso-bg-surface: #151b28;
-  --isakoso-bg-raised: #1b2334;
-  --isakoso-bg-sunken: #0d1119;
-  --isakoso-bg-hover: #1c2436;
-  --isakoso-bg-selected: #2b1724;
+  --wackops-bg-canvas: #0b0e14;
+  --wackops-bg-surface: #151b28;
+  --wackops-bg-raised: #1b2334;
+  --wackops-bg-sunken: #0d1119;
+  --wackops-bg-hover: #1c2436;
+  --wackops-bg-selected: #2b1724;
 
-  --isakoso-ink-primary: #f8fafc;
-  --isakoso-ink-muted: #94a3b8;
+  --wackops-ink-primary: #f8fafc;
+  --wackops-ink-muted: #94a3b8;
 
-  --isakoso-brand-text: #fb7185;
-  --isakoso-brand-fill: #be123c;
-  --isakoso-brand-fill-hover: #d41642;
-  --isakoso-brand-on-fill: #ffffff;
-  --isakoso-brand-accent: #ea3654;
-  --isakoso-brand-subtle: #351420;
+  --wackops-brand-text: #fb7185;
+  --wackops-brand-fill: #be123c;
+  --wackops-brand-fill-hover: #d41642;
+  --wackops-brand-on-fill: #ffffff;
+  --wackops-brand-accent: #ea3654;
+  --wackops-brand-subtle: #351420;
 
   /* Benign Primary Action CTA (distinct from destructive danger red) */
-  --isakoso-action-fill: #2563eb;
-  --isakoso-action-fill-hover: #1d4ed8;
-  --isakoso-action-on-fill: #ffffff;
+  --wackops-action-fill: #2563eb;
+  --wackops-action-fill-hover: #1d4ed8;
+  --wackops-action-on-fill: #ffffff;
 
   /* Dependency Map Edges (>= 4.5:1 contrast on #0d1119 in Dark) */
-  --isakoso-map-edge-owner: #38bdf8;
-  --isakoso-map-edge-node: #34d399;
-  --isakoso-map-edge-svc: #fbbf24;
-  --isakoso-map-edge-ing: #fb7185;
-  --isakoso-map-edge-cfg: #c084fc;
+  --wackops-map-edge-owner: #38bdf8;
+  --wackops-map-edge-node: #34d399;
+  --wackops-map-edge-svc: #fbbf24;
+  --wackops-map-edge-ing: #fb7185;
+  --wackops-map-edge-cfg: #c084fc;
 
-  --isakoso-border-subtle: #21293a;
-  --isakoso-border-control: #64748b;
-  --isakoso-focus-ring: #ea3654;
-  --isakoso-shadow-sm: none;
+  --wackops-border-subtle: #21293a;
+  --wackops-border-control: #64748b;
+  --wackops-focus-ring: #ea3654;
+  --wackops-shadow-sm: none;
 
-  --isakoso-titlebar-bg: #121722;
-  --isakoso-titlebar-accent: #e32f4c;
-  --isakoso-titlebar-ink: #f8fafc;
-  --isakoso-titlebar-sub: #94a3b8;
-  --isakoso-titlebar-ctx: #cbd5e1;
-  --isakoso-titlebar-ctx-live: #34d399;
-  --isakoso-titlebar-ctx-offline: #fda4af;
-  --isakoso-titlebar-btn-hover: rgba(255, 255, 255, 0.11);
-  --isakoso-titlebar-btn-active: rgba(255, 255, 255, 0.18);
+  --wackops-titlebar-bg: #121722;
+  --wackops-titlebar-accent: #e32f4c;
+  --wackops-titlebar-ink: #f8fafc;
+  --wackops-titlebar-sub: #94a3b8;
+  --wackops-titlebar-ctx: #cbd5e1;
+  --wackops-titlebar-ctx-live: #34d399;
+  --wackops-titlebar-ctx-offline: #fda4af;
+  --wackops-titlebar-btn-hover: rgba(255, 255, 255, 0.11);
+  --wackops-titlebar-btn-active: rgba(255, 255, 255, 0.18);
 
-  --isakoso-rail-bg: #0f131c;
-  --isakoso-rail-border: #1e2636;
-  --isakoso-rail-divider: rgba(255, 255, 255, 0.08);
-  --isakoso-rail-card-bg: #141a26;
-  --isakoso-rail-card-hover: #1a2232;
-  --isakoso-rail-card-border: #263147;
-  --isakoso-rail-card-border-hover: #3b4b6b;
-  --isakoso-rail-footer-bg: #0c1018;
-  --isakoso-rail-pill-bg: #131926;
-  --isakoso-rail-pill-border: #242e42;
-  --isakoso-rail-hover-bg: rgba(255, 255, 255, 0.06);
-  --isakoso-rail-ink: #cbd5e1;
-  --isakoso-rail-ink-strong: #f8fafc;
-  --isakoso-rail-muted: #94a3b8;
-  --isakoso-rail-active-bg: #4d1323;
-  --isakoso-rail-active-border: #8c1d39;
-  --isakoso-rail-active-ink: #f8fafc;
-  --isakoso-rail-accent: #ea3654;
-  --isakoso-rail-alert-bg: rgba(234, 54, 84, 0.2);
-  --isakoso-rail-alert-ink: #fda4af;
-  --isakoso-rail-alert-border: rgba(234, 54, 84, 0.42);
-  --isakoso-rail-zoomed-ink: #fda4af;
+  --wackops-rail-bg: #0f131c;
+  --wackops-rail-border: #1e2636;
+  --wackops-rail-divider: rgba(255, 255, 255, 0.08);
+  --wackops-rail-card-bg: #141a26;
+  --wackops-rail-card-hover: #1a2232;
+  --wackops-rail-card-border: #263147;
+  --wackops-rail-card-border-hover: #3b4b6b;
+  --wackops-rail-footer-bg: #0c1018;
+  --wackops-rail-pill-bg: #131926;
+  --wackops-rail-pill-border: #242e42;
+  --wackops-rail-hover-bg: rgba(255, 255, 255, 0.06);
+  --wackops-rail-ink: #cbd5e1;
+  --wackops-rail-ink-strong: #f8fafc;
+  --wackops-rail-muted: #94a3b8;
+  --wackops-rail-active-bg: #4d1323;
+  --wackops-rail-active-border: #8c1d39;
+  --wackops-rail-active-ink: #f8fafc;
+  --wackops-rail-accent: #ea3654;
+  --wackops-rail-alert-bg: rgba(234, 54, 84, 0.2);
+  --wackops-rail-alert-ink: #fda4af;
+  --wackops-rail-alert-border: rgba(234, 54, 84, 0.42);
+  --wackops-rail-zoomed-ink: #fda4af;
 
-  --isakoso-healthy-text: #34d399;
-  --isakoso-healthy-bg: #0c261f;
-  --isakoso-healthy-icon: #10b981;
+  --wackops-healthy-text: #34d399;
+  --wackops-healthy-bg: #0c261f;
+  --wackops-healthy-icon: #10b981;
 
-  --isakoso-warning-text: #fbbf24;
-  --isakoso-warning-bg: #2a1f0b;
-  --isakoso-warning-icon: #f59e0b;
+  --wackops-warning-text: #fbbf24;
+  --wackops-warning-bg: #2a1f0b;
+  --wackops-warning-icon: #f59e0b;
 
-  --isakoso-danger-text: #fda4af;
-  --isakoso-danger-fill: #b91c1c;
-  --isakoso-danger-fill-hover: #dc2626;
-  --isakoso-danger-bg: #33131d;
-  --isakoso-danger-icon: #ff4d5e;
+  --wackops-danger-text: #fda4af;
+  --wackops-danger-fill: #b91c1c;
+  --wackops-danger-fill-hover: #dc2626;
+  --wackops-danger-bg: #33131d;
+  --wackops-danger-icon: #ff4d5e;
 
-  --isakoso-info-text: #7dd3fc;
-  --isakoso-info-bg: #0e2233;
-  --isakoso-info-icon: #38bdf8;
+  --wackops-info-text: #7dd3fc;
+  --wackops-info-bg: #0e2233;
+  --wackops-info-icon: #38bdf8;
 
-  --isakoso-hygiene-text: #c4b5fd;
-  --isakoso-hygiene-bg: #1e1833;
-  --isakoso-hygiene-icon: #a78bfa;
+  --wackops-hygiene-text: #c4b5fd;
+  --wackops-hygiene-bg: #1e1833;
+  --wackops-hygiene-icon: #a78bfa;
 
   /* Optional AI Assistant (Petrol Cyan - WCAG AA/AAA on Obsidian Crimson Dark) */
-  --isakoso-ai-bg: #0f1f26;
-  --isakoso-ai-text: #67e8f9;
-  --isakoso-ai-border: #22d3ee;
-  --isakoso-ai-icon: #22d3ee;
-  --isakoso-ai-bg-hover: #142c36;
+  --wackops-ai-bg: #0f1f26;
+  --wackops-ai-text: #67e8f9;
+  --wackops-ai-border: #22d3ee;
+  --wackops-ai-icon: #22d3ee;
+  --wackops-ai-bg-hover: #142c36;
 
-  --isakoso-stale-text: #cbd5e1;
-  --isakoso-stale-bg: #1a2130;
-  --isakoso-stale-icon: #94a3b8;
+  --wackops-stale-text: #cbd5e1;
+  --wackops-stale-bg: #1a2130;
+  --wackops-stale-icon: #94a3b8;
 
-  --isakoso-readonly-text: #cbd5e1;
-  --isakoso-readonly-bg: #151b28;
-  --isakoso-readonly-border: #52637a;
+  --wackops-readonly-text: #cbd5e1;
+  --wackops-readonly-bg: #151b28;
+  --wackops-readonly-border: #52637a;
 
-  --isakoso-writemode-text: #0b0e14;
-  --isakoso-writemode-bg: #f59e0b;
-  --isakoso-writemode-border: #fbbf24;
+  --wackops-writemode-text: #0b0e14;
+  --wackops-writemode-bg: #f59e0b;
+  --wackops-writemode-border: #fbbf24;
 
-  --isakoso-scrollbar-thumb: #475569;
-  --isakoso-scrollbar-track: #0d1119;
+  --wackops-scrollbar-thumb: #475569;
+  --wackops-scrollbar-track: #0d1119;
 }
 
 :root[data-density='compact'] {
-  --isakoso-row-height: 34px;
+  --wackops-row-height: 34px;
 }
 
 @media (prefers-reduced-motion: reduce) {

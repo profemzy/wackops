@@ -1,5 +1,9 @@
-use isakoso_diagnostics::AppPaths;
-use isakoso_domain::{
+use std::sync::Arc;
+use std::time::Instant;
+use tauri::ipc::Channel;
+use tauri::{Manager, State};
+use wackops_diagnostics::AppPaths;
+use wackops_domain::{
     ActionExecutionResult, ActionPreview, ActivityEntry, AiConnectionTestResult,
     AiContextEgressPolicy, AiContextPolicyEntry, AiModelsResult, AiProviderProfile,
     AiProviderProfileInput, AiSettings, AiStreamEnvelope, ApiResourceDescriptor, ContextId,
@@ -10,14 +14,10 @@ use isakoso_domain::{
     ResourceRef, ResourceSummary, ScopedResponse, SearchResultItem, UserPreferences,
     WriteModeState,
 };
-use isakoso_engine::IsakosoEngine;
-use std::sync::Arc;
-use std::time::Instant;
-use tauri::ipc::Channel;
-use tauri::{Manager, State};
+use wackops_engine::WackOpsEngine;
 
 struct AppState {
-    engine: Arc<IsakosoEngine>,
+    engine: Arc<WackOpsEngine>,
     started_at: Instant,
 }
 
@@ -580,12 +580,12 @@ async fn cancel_ai_analysis(state: State<'_, AppState>, stream_id: String) -> Re
 
 pub fn run() {
     let started_at = Instant::now();
-    isakoso_ai::ensure_rustls_ring_provider();
+    wackops_ai::ensure_rustls_ring_provider();
     tracing_subscriber::fmt()
-        .with_env_filter("isakoso=info,warn")
+        .with_env_filter("wackops=info,warn")
         .init();
 
-    let engine = Arc::new(IsakosoEngine::new(
+    let engine = Arc::new(WackOpsEngine::new(
         env!("CARGO_PKG_VERSION"),
         AppPaths::resolve(),
     ));

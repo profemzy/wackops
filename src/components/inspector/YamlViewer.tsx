@@ -265,7 +265,7 @@ export function YamlViewer({
             )}
           </>
         ) : (
-          <span style={{ flex: 1, fontSize: '0.8rem', color: 'var(--isakoso-ink-muted)' }}>
+          <span style={{ flex: 1, fontSize: '0.8rem', color: 'var(--wackops-ink-muted)' }}>
             Editing manifest draft (dry-run previewed before apply)
           </span>
         )}

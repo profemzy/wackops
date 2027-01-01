@@ -159,7 +159,7 @@ export function AiAnalysisCard({
             <span className="status-pill warning">Proposed Command · Does Not Auto-Run</span>
           </div>
           {draft.rationale && (
-            <p style={{ margin: 0, fontSize: '0.78rem', color: 'var(--isakoso-ink-muted)' }}>
+            <p style={{ margin: 0, fontSize: '0.78rem', color: 'var(--wackops-ink-muted)' }}>
               {draft.rationale}
             </p>
           )}
@@ -274,7 +274,7 @@ export function AiAnalysisCard({
           </div>
         </div>
         {draft.rationale && (
-          <p style={{ margin: 0, fontSize: '0.78rem', color: 'var(--isakoso-ink-muted)' }}>
+          <p style={{ margin: 0, fontSize: '0.78rem', color: 'var(--wackops-ink-muted)' }}>
             {draft.rationale}
           </p>
         )}
@@ -456,7 +456,7 @@ export function AiAnalysisCard({
       )}
 
       {streaming && !displayedMarkdown && (
-        <div style={{ fontSize: '0.8rem', color: 'var(--isakoso-ink-muted)', padding: '6px 0' }}>
+        <div style={{ fontSize: '0.8rem', color: 'var(--wackops-ink-muted)', padding: '6px 0' }}>
           Waiting for the answer from {endpointHost ?? 'the AI server'}. Some models think for a while first.
           <span className="ai-stream-cursor" aria-hidden="true" />
         </div>
@@ -475,7 +475,7 @@ export function AiAnalysisCard({
 
       {result && result.citations.length > 0 && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-          <span style={{ fontSize: '0.73rem', fontWeight: 600, color: 'var(--isakoso-ink-muted)' }}>
+          <span style={{ fontSize: '0.73rem', fontWeight: 600, color: 'var(--wackops-ink-muted)' }}>
             Evidence Citations (Rust-verified against sent context)
           </span>
           <div className="ai-citation-row">
@@ -512,7 +512,7 @@ export function AiAnalysisCard({
 
       {result && result.drafts.length > 0 && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-          <span style={{ fontSize: '0.74rem', fontWeight: 700, color: 'var(--isakoso-ink-muted)' }}>
+          <span style={{ fontSize: '0.74rem', fontWeight: 700, color: 'var(--wackops-ink-muted)' }}>
             Proposed Draft Remediations (Untrusted - Human Preview Required)
           </span>
           {result.drafts.map((d, idx) => renderDraftCard(d, idx))}
@@ -528,8 +528,8 @@ export function AiAnalysisCard({
             gap: 10,
             flexWrap: 'wrap',
             fontSize: '0.73rem',
-            color: 'var(--isakoso-ink-muted)',
-            borderTop: '1px solid var(--isakoso-border-subtle)',
+            color: 'var(--wackops-ink-muted)',
+            borderTop: '1px solid var(--wackops-border-subtle)',
             paddingTop: 6,
           }}
         >

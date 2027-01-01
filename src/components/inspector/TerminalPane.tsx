@@ -318,7 +318,7 @@ export function TerminalPane({
           <Network size={15} aria-hidden="true" />
           <strong style={{ fontSize: '0.86rem' }}>Port-Forward (loopback 127.0.0.1 only)</strong>
         </div>
-        <p style={{ margin: '0 0 8px', fontSize: '0.76rem', color: 'var(--isakoso-ink-muted)' }}>
+        <p style={{ margin: '0 0 8px', fontSize: '0.76rem', color: 'var(--wackops-ink-muted)' }}>
           Binds strictly to <code className="mono">127.0.0.1</code> for{' '}
           <code className="mono">
             {contextId}/{namespace}/{podName}
@@ -334,7 +334,7 @@ export function TerminalPane({
             alignItems: 'end',
           }}
         >
-          <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: '0.76rem', color: 'var(--isakoso-ink-muted)' }}>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: '0.76rem', color: 'var(--wackops-ink-muted)' }}>
             <span>Pod port</span>
             <input
               type="number"
@@ -346,7 +346,7 @@ export function TerminalPane({
               onChange={(e) => setRemotePort(Number(e.target.value))}
             />
           </label>
-          <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: '0.76rem', color: 'var(--isakoso-ink-muted)' }}>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: '0.76rem', color: 'var(--wackops-ink-muted)' }}>
             <span>Local port (0 = auto)</span>
             <input
               type="number"
@@ -387,7 +387,7 @@ export function TerminalPane({
                   gap: 8,
                   padding: '6px 10px',
                   borderRadius: 6,
-                  background: 'var(--isakoso-bg-sunken)',
+                  background: 'var(--wackops-bg-sunken)',
                   fontSize: '0.79rem',
                 }}
               >

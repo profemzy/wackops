@@ -458,7 +458,7 @@ export function AiSettingsSection({
     <section className="card" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          <BrainCircuit size={16} aria-hidden="true" style={{ color: 'var(--isakoso-ai-icon)' }} />
+          <BrainCircuit size={16} aria-hidden="true" style={{ color: 'var(--wackops-ai-icon)' }} />
           <h2 style={{ margin: 0, fontSize: '0.96rem' }}>Optional AI Assistant (OpenAI-Compatible)</h2>
           <span className={`status-pill ${settings.enabled && profiles.length > 0 ? 'ai' : 'stale'}`}>
             {settings.enabled && profiles.length > 0
@@ -491,7 +491,7 @@ export function AiSettingsSection({
         )}
       </div>
 
-      <p style={{ margin: 0, fontSize: '0.81rem', color: 'var(--isakoso-ink-muted)' }}>
+      <p style={{ margin: 0, fontSize: '0.81rem', color: 'var(--wackops-ink-muted)' }}>
         Disabled by default with zero network traffic and zero AI chrome elsewhere in the app. Bring your own
         local (Ollama, LiteLLM, vLLM, llama.cpp) or cloud (OpenAI, OpenRouter) endpoint. API keys stay strictly
         in Windows Credential Manager, and AI never executes cluster writes or tool calls.
@@ -552,7 +552,7 @@ export function AiSettingsSection({
                 <button
                   type="button"
                   className="btn btn-quiet"
-                  style={{ color: 'var(--isakoso-danger-text)' }}
+                  style={{ color: 'var(--wackops-danger-text)' }}
                   onClick={() => void handleDeleteProfile()}
                 >
                   <Trash2 size={13} aria-hidden="true" />
@@ -570,7 +570,7 @@ export function AiSettingsSection({
             {/* Profile Editor Form */}
             <div
               className="card"
-              style={{ background: 'var(--isakoso-bg-sunken)', padding: 12, display: 'flex', flexDirection: 'column', gap: 10 }}
+              style={{ background: 'var(--wackops-bg-sunken)', padding: 12, display: 'flex', flexDirection: 'column', gap: 10 }}
             >
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: 10 }}>
                 <label className="form-field">
@@ -669,7 +669,7 @@ export function AiSettingsSection({
                     </select>
                   )}
                   {modelsNote && (
-                    <span style={{ fontSize: '0.73rem', color: 'var(--isakoso-ink-muted)' }}>{modelsNote}</span>
+                    <span style={{ fontSize: '0.73rem', color: 'var(--wackops-ink-muted)' }}>{modelsNote}</span>
                   )}
                 </label>
 
@@ -794,7 +794,7 @@ export function AiSettingsSection({
 
               {/* Write-only Windows Credential Manager API Key control */}
               {keyWillBeRemoved && (
-                <p style={{ margin: 0, fontSize: '0.78rem', color: 'var(--isakoso-warning-text)' }}>
+                <p style={{ margin: 0, fontSize: '0.78rem', color: 'var(--wackops-warning-text)' }}>
                   The saved API key will be removed when you update this profile, because it belongs to{' '}
                   {originOf(selectedProfile.baseUrl)}. Enter a key for the new server if it needs one.
                 </p>
@@ -805,8 +805,8 @@ export function AiSettingsSection({
                   style={{
                     padding: 10,
                     borderRadius: 6,
-                    border: '1px solid var(--isakoso-border-subtle)',
-                    background: 'var(--isakoso-bg-surface)',
+                    border: '1px solid var(--wackops-border-subtle)',
+                    background: 'var(--wackops-bg-surface)',
                     display: 'flex',
                     flexDirection: 'column',
                     gap: 6,
@@ -1006,7 +1006,7 @@ export function AiSettingsSection({
                         flexWrap: 'wrap',
                         padding: '6px 10px',
                         borderRadius: 6,
-                        background: 'var(--isakoso-bg-sunken)',
+                        background: 'var(--wackops-bg-sunken)',
                         fontSize: '0.8rem',
                       }}
                     >
@@ -1045,7 +1045,7 @@ export function AiSettingsSection({
             style={{
               padding: 10,
               borderRadius: 6,
-              background: 'var(--isakoso-bg-sunken)',
+              background: 'var(--wackops-bg-sunken)',
               display: 'flex',
               flexDirection: 'column',
               gap: 8,
@@ -1053,10 +1053,10 @@ export function AiSettingsSection({
             }}
           >
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600 }}>
-              <ShieldCheck size={15} aria-hidden="true" style={{ color: 'var(--isakoso-healthy-icon)' }} />
+              <ShieldCheck size={15} aria-hidden="true" style={{ color: 'var(--wackops-healthy-icon)' }} />
               <span>Always-On Pre-Egress Redaction &amp; Context Bounds</span>
             </div>
-            <p style={{ margin: 0, fontSize: '0.77rem', color: 'var(--isakoso-ink-muted)' }}>
+            <p style={{ margin: 0, fontSize: '0.77rem', color: 'var(--wackops-ink-muted)' }}>
               Kubernetes Secret values, revealed Secrets, kubeconfig credentials, managedFields,
               last-applied-configuration, ConfigMap binaryData, Helm Secret manifests, JWTs, PEM/PGP private
               keys, vendor API keys, and Pod Exec transcripts are always blocked or scrubbed in Rust before any
@@ -1075,7 +1075,7 @@ export function AiSettingsSection({
                 Pseudonymize {PSEUDONYMIZED} in new requests
               </label>
             </div>
-            <p id="ai-masking-note" style={{ margin: 0, fontSize: '0.77rem', color: 'var(--isakoso-ink-muted)' }}>
+            <p id="ai-masking-note" style={{ margin: 0, fontSize: '0.77rem', color: 'var(--wackops-ink-muted)' }}>
               {STILL_VISIBLE} are not masked. If a context is set to Ask, you can turn masking on or off for each
               request before you send it. If it is set to Allow, requests are sent right away with this setting.
             </p>

@@ -1,0 +1,29 @@
+[package]
+name = "wackops-engine"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+wackops-ai = { path = "../wackops-ai" }
+wackops-diagnostics = { path = "../wackops-diagnostics" }
+wackops-domain = { path = "../wackops-domain" }
+wackops-graph = { path = "../wackops-graph" }
+wackops-kube = { path = "../wackops-kube" }
+wackops-storage = { path = "../wackops-storage" }
+chrono.workspace = true
+futures.workspace = true
+k8s-openapi.workspace = true
+kube.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tokio-tungstenite = "0.30"

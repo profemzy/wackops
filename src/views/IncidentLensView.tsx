@@ -210,7 +210,7 @@ export function IncidentLensView({
         <div>
           <h1 className="view-title">
             Incident Lens{' '}
-            <span className="tabular" style={{ color: 'var(--isakoso-ink-muted)', fontWeight: 500 }}>
+            <span className="tabular" style={{ color: 'var(--wackops-ink-muted)', fontWeight: 500 }}>
               ({shown ? `${totalIncidents} active · ${totalHygiene} hygiene` : '--'})
             </span>
           </h1>
@@ -424,8 +424,8 @@ export function IncidentLensView({
                         display: 'flex',
                         flexDirection: 'column',
                         gap: 8,
-                        borderColor: isActive ? 'var(--isakoso-brand-accent)' : undefined,
-                        background: isActive ? 'var(--isakoso-bg-selected)' : undefined,
+                        borderColor: isActive ? 'var(--wackops-brand-accent)' : undefined,
+                        background: isActive ? 'var(--wackops-bg-selected)' : undefined,
                       }}
                     >
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8, flexWrap: 'wrap' }}>
@@ -438,7 +438,7 @@ export function IncidentLensView({
                           {f.target.namespace && (
                             <span className="status-pill stale mono">{f.target.namespace}</span>
                           )}
-                          <span className="tabular" style={{ fontSize: '0.75rem', color: 'var(--isakoso-ink-muted)' }}>
+                          <span className="tabular" style={{ fontSize: '0.75rem', color: 'var(--wackops-ink-muted)' }}>
                             x{f.occurrenceCount}
                           </span>
                         </div>
@@ -473,7 +473,7 @@ export function IncidentLensView({
                           </div>
                         ))}
                       </div>
-                      <div style={{ fontSize: '0.8rem', color: 'var(--isakoso-ink-muted)' }}>
+                      <div style={{ fontSize: '0.8rem', color: 'var(--wackops-ink-muted)' }}>
                         <strong>Next step:</strong> {f.guidance}
                       </div>
                     </article>
@@ -487,15 +487,15 @@ export function IncidentLensView({
             <section style={{ display: 'flex', flexDirection: 'column', gap: 10, marginTop: 4 }}>
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
                 <h2 style={{ margin: 0, fontSize: '0.98rem', display: 'flex', alignItems: 'center', gap: 6 }}>
-                  <Sparkles size={16} aria-hidden="true" style={{ color: 'var(--isakoso-hygiene-icon)' }} />
+                  <Sparkles size={16} aria-hidden="true" style={{ color: 'var(--wackops-hygiene-icon)' }} />
                   Advisory Hygiene ({hygiene.length})
                 </h2>
-                <span style={{ fontSize: '0.78rem', color: 'var(--isakoso-ink-muted)' }}>
+                <span style={{ fontSize: '0.78rem', color: 'var(--wackops-ink-muted)' }}>
                   Grouped by rule · never inflates active incident counts
                 </span>
               </div>
               {groupedHygiene.length === 0 ? (
-                <div className="card" style={{ fontSize: '0.83rem', color: 'var(--isakoso-ink-muted)' }}>
+                <div className="card" style={{ fontSize: '0.83rem', color: 'var(--wackops-ink-muted)' }}>
                   No advisory hygiene findings match the active filter.
                 </div>
               ) : (
@@ -522,7 +522,7 @@ export function IncidentLensView({
                               {group.items.length} {group.items.length === 1 ? 'finding' : 'findings'}
                             </span>
                           </div>
-                          <span style={{ fontSize: '0.79rem', color: 'var(--isakoso-ink-muted)', paddingLeft: 23 }}>
+                          <span style={{ fontSize: '0.79rem', color: 'var(--wackops-ink-muted)', paddingLeft: 23 }}>
                             {group.guidance}
                           </span>
                         </div>

@@ -193,7 +193,7 @@ export function CommandPalette({
             {`${grouped.orderedFlat.length} matching results`}
           </div>
           {grouped.orderedFlat.length === 0 ? (
-            <div style={{ padding: 16, color: 'var(--isakoso-ink-muted)', fontSize: '0.84rem' }}>
+            <div style={{ padding: 16, color: 'var(--wackops-ink-muted)', fontSize: '0.84rem' }}>
               No matching views, namespaces, contexts, or resources in active scope.
             </div>
           ) : (
@@ -225,7 +225,7 @@ export function CommandPalette({
                         <div style={{ fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis' }}>
                           {item.title}
                         </div>
-                        <div style={{ fontSize: '0.75rem', color: 'var(--isakoso-ink-muted)' }}>
+                        <div style={{ fontSize: '0.75rem', color: 'var(--wackops-ink-muted)' }}>
                           {item.subtitle}
                         </div>
                       </div>

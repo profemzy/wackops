@@ -38,17 +38,17 @@ All contrast ratios below are calculated using the WCAG 2.2 relative luminance f
 
 | Token | Hex | Role | Verified Foreground / Background Pair | Contrast Ratio | WCAG 2.2 AA Status |
 | --- | --- | --- | --- | --- | --- |
-| `--isakoso-bg-canvas` | `#F7F5F0` | Primary workspace canvas | `#181C1E` on `#F7F5F0` | 15.75:1 | Pass (AAA) |
-| `--isakoso-bg-surface` | `#FCFBF8` | Elevated card, table, and inspector surface | `#181C1E` on `#FCFBF8` | 16.58:1 | Pass (AAA) |
-| `--isakoso-bg-sunken` | `#EFECE5` | Sunken toolbar wells, code blocks, filter trays | `#181C1E` on `#EFECE5` | 14.55:1 | Pass (AAA) |
-| `--isakoso-ink-primary` | `#181C1E` | Primary body text, headings, table cells | `#181C1E` on `#FCFBF8` | 16.58:1 | Pass (AAA) |
-| `--isakoso-ink-muted` | `#4B555B` | Secondary labels, timestamps, metadata | `#4B555B` on `#F7F5F0` / `#FCFBF8` / `#EFECE5` | 7.01:1 / 7.38:1 / 6.47:1 | Pass (AA+) |
-| `--isakoso-brand-text` | `#9E5522` | Accessible copper links, active tabs, primary button fill | `#9E5522` on `#F7F5F0` / `#FCFBF8` / `#EFECE5` | 5.10:1 / 5.37:1 / 4.71:1 | Pass (AA) |
-| `--isakoso-brand-on-fill` | `#FCFBF8` | Text and icons on primary `#9E5522` buttons | `#FCFBF8` on `#9E5522` | 5.37:1 | Pass (AA) |
-| `--isakoso-brand-accent` | `#B86B35` | Decorative brand rules, active indicator bars, icons (non-body-text) | `#B86B35` on `#F7F5F0` / `#FCFBF8` | 3.71:1 / 3.91:1 | Pass (3:1 UI/Graphic) |
-| `--isakoso-border-subtle` | `#DDD8CE` | Non-interactive structural dividers and table row hairlines | Decorative only | 1.37:1 | N/A (Decorative) |
-| `--isakoso-border-control` | `#78736A` | Interactive input, checkbox, select, and button boundaries | `#78736A` on `#F7F5F0` / `#FCFBF8` | 4.32:1 / 4.55:1 | Pass (3:1 UI) |
-| `--isakoso-focus-ring` | `#0E6B74` | Keyboard `:focus-visible` 2px outline with 2px offset | `#0E6B74` on `#F7F5F0` / `#FCFBF8` | 5.71:1 / 6.01:1 | Pass (3:1 Focus) |
+| `--wackops-bg-canvas` | `#F7F5F0` | Primary workspace canvas | `#181C1E` on `#F7F5F0` | 15.75:1 | Pass (AAA) |
+| `--wackops-bg-surface` | `#FCFBF8` | Elevated card, table, and inspector surface | `#181C1E` on `#FCFBF8` | 16.58:1 | Pass (AAA) |
+| `--wackops-bg-sunken` | `#EFECE5` | Sunken toolbar wells, code blocks, filter trays | `#181C1E` on `#EFECE5` | 14.55:1 | Pass (AAA) |
+| `--wackops-ink-primary` | `#181C1E` | Primary body text, headings, table cells | `#181C1E` on `#FCFBF8` | 16.58:1 | Pass (AAA) |
+| `--wackops-ink-muted` | `#4B555B` | Secondary labels, timestamps, metadata | `#4B555B` on `#F7F5F0` / `#FCFBF8` / `#EFECE5` | 7.01:1 / 7.38:1 / 6.47:1 | Pass (AA+) |
+| `--wackops-brand-text` | `#9E5522` | Accessible copper links, active tabs, primary button fill | `#9E5522` on `#F7F5F0` / `#FCFBF8` / `#EFECE5` | 5.10:1 / 5.37:1 / 4.71:1 | Pass (AA) |
+| `--wackops-brand-on-fill` | `#FCFBF8` | Text and icons on primary `#9E5522` buttons | `#FCFBF8` on `#9E5522` | 5.37:1 | Pass (AA) |
+| `--wackops-brand-accent` | `#B86B35` | Decorative brand rules, active indicator bars, icons (non-body-text) | `#B86B35` on `#F7F5F0` / `#FCFBF8` | 3.71:1 / 3.91:1 | Pass (3:1 UI/Graphic) |
+| `--wackops-border-subtle` | `#DDD8CE` | Non-interactive structural dividers and table row hairlines | Decorative only | 1.37:1 | N/A (Decorative) |
+| `--wackops-border-control` | `#78736A` | Interactive input, checkbox, select, and button boundaries | `#78736A` on `#F7F5F0` / `#FCFBF8` | 4.32:1 / 4.55:1 | Pass (3:1 UI) |
+| `--wackops-focus-ring` | `#0E6B74` | Keyboard `:focus-visible` 2px outline with 2px offset | `#0E6B74` on `#F7F5F0` / `#FCFBF8` | 5.71:1 / 6.01:1 | Pass (3:1 Focus) |
 
 ### 3.2 Navigation Rail Chrome
 
@@ -56,28 +56,28 @@ The left navigation rail anchors the shell in deep teal-navy in light mode and s
 
 | Token | Light Hex | Dark Hex | Verified Pair | Contrast Ratio | WCAG 2.2 AA Status |
 | --- | --- | --- | --- | --- | --- |
-| `--isakoso-rail-bg` | `#10232C` | `#0B161C` | `#F2EFE9` on `#10232C` / `#0B161C` | 14.09:1 / 15.97:1 | Pass (AAA) |
-| `--isakoso-rail-ink` | `#F2EFE9` | `#F2EFE9` | Active and default navigation item labels | 14.09:1 / 15.97:1 | Pass (AAA) |
-| `--isakoso-rail-muted` | `#A3B4BC` | `#9FB0B8` | Section headings (`Observe`, `Resources`, `Utilities`) | 7.55:1 / 8.18:1 | Pass (AAA) |
-| `--isakoso-rail-active-bg` | `#1B3642` | `#162933` | `#F2EFE9` on `#1B3642` | 11.07:1 | Pass (AAA) |
-| `--isakoso-rail-accent` | `#E09A60` | `#E09A60` | 3px active rail bar and keyboard focus ring on `#10232C` | 6.90:1 | Pass (AA+) |
+| `--wackops-rail-bg` | `#10232C` | `#0B161C` | `#F2EFE9` on `#10232C` / `#0B161C` | 14.09:1 / 15.97:1 | Pass (AAA) |
+| `--wackops-rail-ink` | `#F2EFE9` | `#F2EFE9` | Active and default navigation item labels | 14.09:1 / 15.97:1 | Pass (AAA) |
+| `--wackops-rail-muted` | `#A3B4BC` | `#9FB0B8` | Section headings (`Observe`, `Resources`, `Utilities`) | 7.55:1 / 8.18:1 | Pass (AAA) |
+| `--wackops-rail-active-bg` | `#1B3642` | `#162933` | `#F2EFE9` on `#1B3642` | 11.07:1 | Pass (AAA) |
+| `--wackops-rail-accent` | `#E09A60` | `#E09A60` | 3px active rail bar and keyboard focus ring on `#10232C` | 6.90:1 | Pass (AA+) |
 
 ### 3.3 Dark Theme ("Deep Ink")
 
 | Token | Hex | Role | Verified Foreground / Background Pair | Contrast Ratio | WCAG 2.2 AA Status |
 | --- | --- | --- | --- | --- | --- |
-| `--isakoso-bg-canvas` | `#0E1518` | Primary workspace canvas | `#F2EFE9` on `#0E1518` | 16.06:1 | Pass (AAA) |
-| `--isakoso-bg-surface` | `#141E22` | Card, table, and inspector surface | `#F2EFE9` on `#141E22` | 14.77:1 | Pass (AAA) |
-| `--isakoso-bg-raised` | `#1B282E` | Raised popovers, command palette, hover rows | `#F2EFE9` on `#1B282E` | 13.17:1 | Pass (AAA) |
-| `--isakoso-bg-sunken` | `#0A1013` | Sunken code/YAML panes, log streams, input wells | `#F2EFE9` on `#0A1013` | 16.69:1 | Pass (AAA) |
-| `--isakoso-ink-primary` | `#F2EFE9` | Primary warm off-white text | `#F2EFE9` on `#141E22` | 14.77:1 | Pass (AAA) |
-| `--isakoso-ink-muted` | `#A7B4B9` | Secondary labels, timestamps, metadata | `#A7B4B9` on `#0E1518` / `#141E22` / `#1B282E` | 8.67:1 / 7.97:1 / 7.10:1 | Pass (AAA) |
-| `--isakoso-brand-text` | `#E09A60` | Warm brass links, active tabs, primary button fill | `#E09A60` on `#0E1518` / `#141E22` / `#1B282E` | 7.87:1 / 7.23:1 / 6.45:1 | Pass (AA+) |
-| `--isakoso-brand-on-fill` | `#101619` | Text and icons on primary `#E09A60` buttons | `#101619` on `#E09A60` | 7.79:1 | Pass (AAA) |
-| `--isakoso-brand-accent` | `#D68C50` | Decorative brand rules and geometric icons | `#D68C50` on `#0E1518` | 6.78:1 | Pass (AA+) |
-| `--isakoso-border-subtle` | `#26363D` | Non-interactive structural dividers | Decorative only | 1.35:1 | N/A (Decorative) |
-| `--isakoso-border-control` | `#6A7D85` | Interactive input, checkbox, select, and button boundaries | `#6A7D85` on `#141E22` | 3.94:1 | Pass (3:1 UI) |
-| `--isakoso-focus-ring` | `#5EC2CC` | Keyboard `:focus-visible` 2px outline with 2px offset | `#5EC2CC` on `#141E22` | 8.13:1 | Pass (3:1 Focus) |
+| `--wackops-bg-canvas` | `#0E1518` | Primary workspace canvas | `#F2EFE9` on `#0E1518` | 16.06:1 | Pass (AAA) |
+| `--wackops-bg-surface` | `#141E22` | Card, table, and inspector surface | `#F2EFE9` on `#141E22` | 14.77:1 | Pass (AAA) |
+| `--wackops-bg-raised` | `#1B282E` | Raised popovers, command palette, hover rows | `#F2EFE9` on `#1B282E` | 13.17:1 | Pass (AAA) |
+| `--wackops-bg-sunken` | `#0A1013` | Sunken code/YAML panes, log streams, input wells | `#F2EFE9` on `#0A1013` | 16.69:1 | Pass (AAA) |
+| `--wackops-ink-primary` | `#F2EFE9` | Primary warm off-white text | `#F2EFE9` on `#141E22` | 14.77:1 | Pass (AAA) |
+| `--wackops-ink-muted` | `#A7B4B9` | Secondary labels, timestamps, metadata | `#A7B4B9` on `#0E1518` / `#141E22` / `#1B282E` | 8.67:1 / 7.97:1 / 7.10:1 | Pass (AAA) |
+| `--wackops-brand-text` | `#E09A60` | Warm brass links, active tabs, primary button fill | `#E09A60` on `#0E1518` / `#141E22` / `#1B282E` | 7.87:1 / 7.23:1 / 6.45:1 | Pass (AA+) |
+| `--wackops-brand-on-fill` | `#101619` | Text and icons on primary `#E09A60` buttons | `#101619` on `#E09A60` | 7.79:1 | Pass (AAA) |
+| `--wackops-brand-accent` | `#D68C50` | Decorative brand rules and geometric icons | `#D68C50` on `#0E1518` | 6.78:1 | Pass (AA+) |
+| `--wackops-border-subtle` | `#26363D` | Non-interactive structural dividers | Decorative only | 1.35:1 | N/A (Decorative) |
+| `--wackops-border-control` | `#6A7D85` | Interactive input, checkbox, select, and button boundaries | `#6A7D85` on `#141E22` | 3.94:1 | Pass (3:1 UI) |
+| `--wackops-focus-ring` | `#5EC2CC` | Keyboard `:focus-visible` 2px outline with 2px offset | `#5EC2CC` on `#141E22` | 8.13:1 | Pass (3:1 Focus) |
 
 ### 3.4 Semantic State Colors and Mandatory Non-Color Pairing
 

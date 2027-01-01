@@ -176,7 +176,7 @@ export function ProjectsView({
               aria-expanded={nsPickerOpen}
               onClick={() => setNsPickerOpen((o) => !o)}
             >
-              <span className="mono" style={{ overflow: 'hidden', textOverflow: 'ellipsis', color: selectedNamespaces.length === 0 ? 'var(--isakoso-ink-muted)' : undefined }}>
+              <span className="mono" style={{ overflow: 'hidden', textOverflow: 'ellipsis', color: selectedNamespaces.length === 0 ? 'var(--wackops-ink-muted)' : undefined }}>
                 {selectedNamespaces.length > 0
                   ? selectedNamespaces.join(', ')
                   : 'Select cluster namespaces...'}
@@ -211,7 +211,7 @@ export function ProjectsView({
                 </div>
                 <div className="dropdown-list" role="listbox" aria-multiselectable="true" aria-label="Available cluster namespaces">
                   {filteredNamespaces.length === 0 ? (
-                    <div style={{ padding: 8, fontSize: '0.78rem', color: 'var(--isakoso-ink-muted)' }}>
+                    <div style={{ padding: 8, fontSize: '0.78rem', color: 'var(--wackops-ink-muted)' }}>
                       {availableNamespaces.length === 0
                         ? 'Sync a cluster to pick live namespaces, or type a name and click Add.'
                         : 'No matching cluster namespaces.'}
@@ -229,7 +229,7 @@ export function ProjectsView({
                           onClick={() => toggleNamespace(ns)}
                         >
                           <span>{ns}</span>
-                          {picked && <Check size={14} aria-hidden="true" style={{ color: 'var(--isakoso-brand-accent)' }} />}
+                          {picked && <Check size={14} aria-hidden="true" style={{ color: 'var(--wackops-brand-accent)' }} />}
                         </button>
                       );
                     })
@@ -305,7 +305,7 @@ export function ProjectsView({
                   <Trash2 size={14} aria-hidden="true" />
                 </button>
               </div>
-              <p style={{ margin: 0, fontSize: '0.82rem', color: 'var(--isakoso-ink-muted)' }}>{p.description}</p>
+              <p style={{ margin: 0, fontSize: '0.82rem', color: 'var(--wackops-ink-muted)' }}>{p.description}</p>
               <div style={{ fontSize: '0.76rem' }}>
                 <strong>Contexts:</strong> <span className="mono">{p.contextIds.join(', ') || 'Any'}</span>
               </div>
