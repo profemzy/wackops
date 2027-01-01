@@ -9,7 +9,9 @@ import type {
   PrepareAiPromptRequest,
   ResourceDetail,
   ResourceRef,
+  ScopedResponse,
   TypedEdge,
+  UnreadSource,
 } from '@/types/ipc';
 import { incidentGapNote } from '@/types/ipc';
 import { crashLogs, evidenceFor, type AiPlaybook, type LogSource } from './playbooks';
@@ -127,6 +129,53 @@ async function readNeighbors(target: ResourceRef, generation: Generation): Promi
   }
 }
 
+/** Takes a part of the evidence, or says what is missing. */
+async function take<T>(what: string, read: Promise<ScopedResponse<T>>): Promise<{ data: T | null; gaps: Gap[] }> {
+  try {
+    const { data, error } = await read;
+    return { data, gaps: data && !error ? [] : [{ what: `${what} could not be read.`, detail: error?.message }] };
+  } catch (err) {
+    return { data: null, gaps: [{ what: `${what} could not be read.`, detail: messageOf(err) }] };
+  }
+}
+
+/** What is known about the GPUs of a Pod or Node, and about all of them if the Pod waits for one. */
+async function readGpu(target: ResourceRef, generation: Generation): Promise<Evidence> {
+  const { contextId } = target;
+  const unreadGaps = (unread: UnreadSource[] = []) =>
+    unread.map(({ resource, error }) => ({ what: `${resource} could not be read.`, detail: error.message }));
+  const details = await take('The GPU details', getApi().getGpuDetails(target, generation));
+  if (!details.data) return details;
+  const { pod, node, unread } = details.data;
+  const gaps = unreadGaps(unread);
+  if (!node) {
+    const waits = pod !== null && pod.pod.gpus > 0 && unread.length === 0;
+    if (!waits) return { attachment: { kind: 'gpu', pod, nodes: [], live: null }, gaps };
+    const all = await take(
+      'The GPU nodes',
+      getApi().getGpuOverview(contextId, generation, { kind: 'allNamespaces' }),
+    );
+    return {
+      attachment: { kind: 'gpu', pod, nodes: all.data?.nodes ?? [], live: null },
+      gaps: [...all.gaps, ...unreadGaps(all.data?.unread)],
+    };
+  }
+  const [whole, live] = await Promise.all([
+    // The details of a Pod do not say who else uses its node
+    pod ? take('The other GPU Pods on the node', getApi().getGpuDetails(node.target, generation)) : details,
+    take('The live GPU data', getApi().getGpuLive(contextId, generation, node.target.name)),
+  ]);
+  return {
+    attachment: {
+      kind: 'gpu',
+      pod,
+      nodes: [whole.data?.node ?? node],
+      live: live.gaps.length > 0 ? null : live.data,
+    },
+    gaps: [...gaps, ...(pod ? [...whole.gaps, ...unreadGaps(whole.data?.unread)] : []), ...live.gaps],
+  };
+}
+
 export interface ResourceQuestionSpec extends Pick<AiPlaybook, 'taskKind' | 'prompt' | 'neighbors' | 'withoutLogs'> {
   /** Read these logs, whatever the state of the Pod calls for. */
   logs?: LogSource;
@@ -173,6 +222,7 @@ export async function buildResourceQuestion({
   const read = await Promise.all([
     ...(logs && !has('podLogs') ? [readLogs(target, logs)] : []),
     ...(needs.neighbors && !has('topologyNeighborhood') ? [readNeighbors(target, generation)] : []),
+    ...(known?.usesGpu ? [readGpu(target, generation)] : []),
   ]);
   const gaps = read.flatMap((r) => r.gaps);
   return {

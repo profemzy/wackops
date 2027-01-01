@@ -26,6 +26,7 @@ const ATTACHMENT: Record<string, string> = {
   logs: 'Logs',
   incidents: 'Incidents',
   overview: 'Cluster overview',
+  gpu: 'GPU data',
   rbac: 'RBAC denial',
   topology: 'Dependencies',
   helmDiff: 'Helm changes',

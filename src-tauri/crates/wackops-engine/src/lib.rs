@@ -1,3 +1,4 @@
+mod ai_gpu;
 pub mod ai_orchestrator;
 mod blast;
 pub mod demo;
@@ -5295,6 +5296,42 @@ mod tests {
         assert!(text(0).contains("\nNodes: ") && !text(0).contains("could not be read"));
         assert!(
             text(1).starts_with("Found: ") && text(1).contains("\nActive now:\n- [Critical] [")
+        );
+
+        // A question about a GPU node has what the details panel shows
+        let node = ResourceRef {
+            context_id: ctx_a.clone(),
+            api_version: "v1".into(),
+            kind: "Node".into(),
+            plural: "nodes".into(),
+            namespace: None,
+            name: "k8s-gpu-01".into(),
+            uid: String::new(),
+            resource_version: None,
+        };
+        let details = engine.get_gpu_details(&node, gen1).await.data.unwrap();
+        let live = engine.get_gpu_live(&ctx_a, gen1, Some(&node.name)).await;
+        let gpu = serde_json::from_value(serde_json::json!({
+            "kind": "gpu", "pod": null, "nodes": [details.node], "live": live.data
+        }));
+        let about_gpu = engine
+            .prepare_ai_prompt(PrepareAiPromptRequest {
+                context_id: ctx_a.clone(),
+                generation: gen1,
+                task_kind: AiTaskKind::AskQuestion,
+                profile_id: Some(prof.id.clone()),
+                user_prompt: "Is the GPU used well?".into(),
+                attachments: vec![gpu.unwrap()],
+                disabled_attachment_ids: Vec::new(),
+                scrub_network_and_pii: None,
+            })
+            .await
+            .unwrap();
+        let sent = &about_gpu.attachments[0].redacted_preview;
+        assert!(sent.starts_with("Node k8s-gpu-01: Ready, "), "{sent}");
+        assert!(
+            sent.contains("live GPU data is turned off") && sent.contains("Held by [Pod/"),
+            "{sent}"
         );
 
         // A follow-up carries the conversation as the interface sends it, without secrets

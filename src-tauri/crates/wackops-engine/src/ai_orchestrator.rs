@@ -1,3 +1,4 @@
+use crate::ai_gpu::{gpu_refs, gpu_text};
 use crate::{ActiveStream, WackOpsEngine};
 use chrono::Utc;
 use std::collections::HashSet;
@@ -771,6 +772,23 @@ impl WackOpsEngine {
                         resource_refs: Vec::new(),
                     });
                 }
+                AiAttachmentSpec::Gpu { pod, nodes, live } => {
+                    let refs = gpu_refs(pod.as_ref(), &nodes);
+                    att_inputs.push(ContextAttachmentInput {
+                        id: format!("gpu-{idx}"),
+                        label: "GPU data".into(),
+                        kind: "gpu".into(),
+                        priority: 1,
+                        raw_text: gpu_text(pod.as_ref(), &nodes, live.as_ref()),
+                        raw_json: None,
+                        log_seqs: Vec::new(),
+                        event_reasons: Vec::new(),
+                        resource_refs: refs
+                            .into_iter()
+                            .map(|r| (r.kind, r.name, r.namespace))
+                            .collect(),
+                    });
+                }
                 AiAttachmentSpec::Incidents { findings } => {
                     let (raw_text, shown, found) = findings_text(&findings);
                     let is_event = |source: &str| source.eq_ignore_ascii_case("Event");
@@ -1534,7 +1552,7 @@ fn overview_text(overview: &HomeOverview, scope: &NamespaceScope) -> String {
 }
 
 /// Says that a list was cut, so that the AI does not take it for complete.
-fn left_out(total: usize, shown: usize) -> Option<String> {
+pub(crate) fn left_out(total: usize, shown: usize) -> Option<String> {
     (total > shown).then(|| format!("  - ({} more, not listed)", total - shown))
 }
 

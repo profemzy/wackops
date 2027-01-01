@@ -1027,6 +1027,7 @@ export type AiAttachmentSpec =
       diff: HelmRevisionDiff;
     }
   | { kind: 'clusterOverview'; scope: NamespaceScope; overview: HomeOverview }
+  | { kind: 'gpu'; pod: GpuPodDetails | null; nodes: GpuNode[]; live: GpuLive | null }
   | { kind: 'conversation'; turns: AiConversationTurn[] };
 
 /** A question of the user with the answer of the AI. */
