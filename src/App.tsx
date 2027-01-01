@@ -244,6 +244,7 @@ export function App() {
   const [aiProfiles, setAiProfiles] = useState<AiProviderProfile[]>([]);
   const [aiContextPolicies, setAiContextPolicies] = useState<AiContextPolicyEntry[]>([]);
   const [inspectorAiTrigger, setInspectorAiTrigger] = useState<InspectorAiTrigger | null>(null);
+  const [clusterCheck, setClusterCheck] = useState<string | null>(null);
   const [externalRbacDenial, setExternalRbacDenial] = useState<ExternalRbacDenialTrigger | null>(null);
   const aiTriggerSeqRef = useRef(0);
   const aiStreamCtrlRef = useRef<{ streaming: boolean; stop: () => void }>({
@@ -1036,6 +1037,16 @@ export function App() {
     n.toLowerCase().includes(nsFilter.trim().toLowerCase()),
   );
 
+  // The check-up that was asked for on Home, until Incident Lens starts it. Another cluster, scope or view drops it.
+  const clusterCheckKey = `${activeContextId}\n${scopeLabel(scope)}`;
+  const requestClusterCheck = () => {
+    handleNavigate('incidents');
+    setClusterCheck(clusterCheckKey);
+  };
+  useEffect(() => {
+    if (route !== 'incidents') setClusterCheck(null);
+  }, [route]);
+
   const triggerExplainIncident = useCallback((finding: IncidentFinding) => {
     setSelectedResource(finding.target);
     setRequestedInspectorTab('ai');
@@ -1544,6 +1555,7 @@ export function App() {
                 onSync={() => activeContext && void syncContextNow(activeContext.id, true)}
                 onEnableDemo={() => void handleEnableDemo()}
                 onSelectResource={handleOpenResource}
+                onCheckCluster={aiAvailability === 'ready' ? requestClusterCheck : undefined}
                 onOverviewLoaded={handleOverviewLoaded}
                 onFreshness={reportContextFreshness}
               />
@@ -1630,6 +1642,8 @@ export function App() {
                 selectedUid={selectedResource?.uid ?? null}
                 aiAvailability={aiAvailability}
                 onSelectResource={setSelectedResource}
+                checkRequested={clusterCheck !== null && clusterCheck === clusterCheckKey}
+                onCheckHandled={() => setClusterCheck(null)}
                 onExplainIncident={triggerExplainIncident}
                 onPreviewMutation={(req) => void handlePreviewMutation(req)}
                 onOpenAiSettings={() => handleNavigate('settings')}

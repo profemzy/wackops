@@ -408,7 +408,7 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
     });
 
     // Zero AI chrome on Home / Nav
-    expect(screen.queryByText(/Synthesize Incidents/i)).toBeNull();
+    expect(screen.queryByText(/^Check Cluster$/)).toBeNull();
     expect(screen.queryByRole('tab', { name: /^AI$/i })).toBeNull();
     expect(screen.queryByText(/AI Hypothesis/i)).toBeNull();
 
@@ -417,7 +417,7 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
     await waitFor(() => {
       expect(screen.getByRole('heading', { name: /Incident Lens/i })).toBeTruthy();
     });
-    expect(screen.queryByText(/Synthesize Incidents/i)).toBeNull();
+    expect(screen.queryByText(/^Check Cluster$/)).toBeNull();
 
     // Zero outbound AI calls were made on startup or navigation
     expect(testConnSpy).not.toHaveBeenCalled();
@@ -997,7 +997,7 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
         onSelectResource={() => {}}
       />,
     );
-    fireEvent.click(await screen.findByRole('button', { name: /Synthesize Incidents/i }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Check Cluster' }));
     await waitFor(() => expect(prepareSpy).toHaveBeenCalled());
     expect(prepareSpy.mock.calls[0]![0].userPrompt).toContain(
       'Some incidents may be missing or out of date. Could not read: Jobs.',
@@ -1027,13 +1027,15 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
       />
     );
     const { rerender } = render(lens({ kind: 'allNamespaces' }));
-    fireEvent.click(await screen.findByRole('button', { name: /Synthesize Incidents/i }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Check Cluster' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Which is worst?' }));
     await waitFor(() => expect(sent).toHaveLength(2));
     expect(sent[1]!.taskKind).toBe('askQuestion');
     expect(sent[1]!.userPrompt).toMatch(/^Which is worst\? .*Could not read: Jobs\./);
-    const [incidents, conversation] = sent[1]!.attachments;
-    expect(incidents).toEqual(sent[0]!.attachments[0]);
+    expect(sent[0]).toMatchObject({ taskKind: 'checkCluster', attachments: [{ kind: 'clusterOverview' }, {}] });
+    const [overview, incidents, conversation] = sent[1]!.attachments;
+    expect([overview, incidents]).toEqual(sent[0]!.attachments);
+    expect(incidents).toMatchObject({ kind: 'incidents', findings: [{ title: 'Pod CrashLoopBackOff' }] });
     expect(conversation).toMatchObject({ kind: 'conversation', turns: [{ answer: 'One.' }] });
     expect(JSON.stringify(conversation)).not.toContain('Could not read');
 

@@ -541,6 +541,9 @@ fn build_system_prompt(task_kind: AiTaskKind, nonce: &str) -> String {
         AiTaskKind::AnalyzeHelmDiff => {
             "Review the deterministic Helm revision diff (values and rendered manifests): breaking changes, rollout risks, image/resource shifts, and how to roll back."
         }
+        AiTaskKind::CheckCluster => {
+            "Check up everything in scope and put it in order of urgency: first what users notice now, then what is about to fail, then the rest. Findings with the same cause are one problem. These headings replace the usual ones: ### Verdict (one sentence), ### Problems (a numbered list of at most 5, each with what is broken as [<Kind>/<name>] and its namespace, the most probable cause, and the first step to fix it), ### Also worth fixing (at most 3). Say how many problems you left out and what could not be read. If nothing is broken, leave out ### Problems."
+        }
     };
 
     format!(
@@ -1196,6 +1199,7 @@ mod tests {
             AiTaskKind::DiagnoseRbac,
             AiTaskKind::AnalyzeBlastRadius,
             AiTaskKind::AnalyzeHelmDiff,
+            AiTaskKind::CheckCluster,
         ] {
             let prompt = build_system_prompt(task, "n0nce");
             for part in [

@@ -3,12 +3,16 @@ import type {
   AiAttachmentSpec,
   DependencyGraph,
   Generation,
+  IncidentFinding,
+  IncidentReport,
+  NamespaceScope,
   PrepareAiPromptRequest,
   ResourceDetail,
   ResourceRef,
   TypedEdge,
 } from '@/types/ipc';
-import { evidenceFor, type AiPlaybook, type LogSource } from './playbooks';
+import { incidentGapNote } from '@/types/ipc';
+import { crashLogs, evidenceFor, type AiPlaybook, type LogSource } from './playbooks';
 
 const LOG_TAIL_LINES = 200;
 const HEALTH_ORDER = ['danger', 'warning', 'unknown'];
@@ -188,6 +192,57 @@ export async function buildResourceQuestion({
       ],
     },
     question: question.prompt,
+    gaps: gaps.map((g) => (g.detail ? `${g.what} ${g.detail}` : g.what)),
+  };
+}
+
+/** Takes the logs of the first of the most urgent incidents that is a crash. Line numbers of more Pods would be mixed up. */
+async function readWorstCrash(findings: IncidentFinding[], generation: Generation): Promise<Evidence> {
+  const pods = findings.filter((f) => f.category === 'incident' && f.target.kind === 'Pod').slice(0, 5);
+  const details = await Promise.all(
+    pods.map(({ target }) =>
+      getApi()
+        .getResourceDetail(target, generation)
+        .then((res) => res.data)
+        .catch(() => null),
+    ),
+  );
+  for (const detail of details) {
+    const logs = detail && crashLogs(detail);
+    if (logs) {
+      const { resourceRef } = detail.summary;
+      const read = await readLogs(resourceRef, logs);
+      return { ...read, gaps: read.gaps.map((g) => ({ ...g, what: `Pod ${resourceRef.name}: ${g.what}` })) };
+    }
+  }
+  return { gaps: [] };
+}
+
+interface ClusterCheck {
+  contextId: string;
+  generation: Generation;
+  scope: NamespaceScope;
+  report: IncidentReport;
+  question: string;
+  taskKind: 'checkCluster' | 'askQuestion';
+}
+
+/** A question about everything in scope, with the incidents, the counts and the logs of the worst crash. */
+export async function buildClusterCheck({ contextId, generation, scope, report, question, taskKind }: ClusterCheck) {
+  const findings = report.findings.filter((f) => f.category !== 'hygiene');
+  const { attachment, gaps } = await readWorstCrash(findings, generation);
+  const notes = [
+    ...(report.unread.length > 0 ? [incidentGapNote(report.unread.map((u) => u.resource))] : []),
+    ...gaps.map((g) => g.what),
+  ];
+  const attachments: AiAttachmentSpec[] = [
+    { kind: 'clusterOverview', scope },
+    { kind: 'incidents', findings },
+    ...(attachment ? [attachment] : []),
+  ];
+  return {
+    request: { contextId, generation, taskKind, userPrompt: [question, ...notes].join(' '), attachments },
+    question,
     gaps: gaps.map((g) => (g.detail ? `${g.what} ${g.detail}` : g.what)),
   };
 }

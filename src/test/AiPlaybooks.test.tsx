@@ -2,12 +2,15 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { resetApiClient, setApiClientForTesting, type WackOpsApi } from '@/api/client';
 import { ResourceInspector, type InspectorAiTrigger } from '@/components/inspector/ResourceInspector';
-import { buildResourceQuestion, neighborhood } from '@/components/ai/evidence';
+import { buildClusterCheck, buildResourceQuestion, neighborhood } from '@/components/ai/evidence';
 import { evidenceFor, playbooksFor } from '@/components/ai/playbooks';
 import type {
   AiStreamEnvelope,
   ContainerSummary,
   DependencyGraph,
+  ErrorDetail,
+  IncidentFinding,
+  IncidentReport,
   LogLine,
   PrepareAiPromptRequest,
   PreparedPromptManifest,
@@ -934,6 +937,51 @@ describe('ready-made questions in the details panel', () => {
     const question = { taskKind: 'analyzeBlastRadius' as const, prompt: 'Who needs it?', neighbors: true };
     await buildResourceQuestion({ target, detail, generation: 1, question });
     expect(getDependencyGraph.mock.calls.map((call) => call[2])).toEqual(scope ? [scope] : []);
+  });
+
+  it('checks the cluster with the logs of the most urgent crash only', async () => {
+    const pod = (name: string, over: Partial<ResourceSummary> = crashing.summary) =>
+      detailOf('Pod', { ...over, resourceRef: { ...crashing.summary.resourceRef, name, uid: name } });
+    const details = [pod('waits', { containers: [container({ state: 'Waiting', ready: false })] }), pod('api'), pod('db')];
+    const finding = ({ summary }: ResourceDetail, category = 'incident') =>
+      ({ id: summary.resourceRef.name, category, title: 't', target: summary.resourceRef }) as IncidentFinding;
+    const fetchPodLogs = vi.fn(async (): Promise<unknown[]> => [{ seq: 1, timestamp: null, text: 'panic' }]);
+    setApiClientForTesting({
+      getResourceDetail: async ({ name }: ResourceRef) => ({
+        data: details.find((d) => d.summary.resourceRef.name === name),
+      }),
+      fetchPodLogs,
+    } as unknown as WackOpsApi);
+    const scope = { kind: 'allNamespaces' } as const;
+    const check = (findings: IncidentFinding[], unread: IncidentReport['unread'] = []) =>
+      buildClusterCheck({
+        contextId: 'ctx-1',
+        generation: 1,
+        scope,
+        report: { findings, unread },
+        question: 'What is wrong?',
+        taskKind: 'checkCluster',
+      });
+
+    const found = [...details.map((d) => finding(d)), finding(pod('old'), 'past')];
+    const { request, gaps } = await check([...found, finding(pod('advice'), 'hygiene')]);
+    expect(request.attachments).toEqual([
+      { kind: 'clusterOverview', scope },
+      { kind: 'incidents', findings: found },
+      expect.objectContaining({ kind: 'podLogs', podName: 'api', previous: true }),
+    ]);
+    expect(fetchPodLogs).toHaveBeenCalledTimes(1);
+    expect([request.userPrompt, gaps]).toEqual(['What is wrong?', []]);
+
+    // A healthy cluster can be checked too, and what is missing is said
+    const error = { code: 'FORBIDDEN', message: 'no', httpStatus: 403 } as ErrorDetail;
+    const healthy = await check([], [{ resource: 'Nodes', error }]);
+    expect(healthy.request.attachments).toHaveLength(2);
+    expect(healthy.request.userPrompt).toContain('Could not read: Nodes.');
+    fetchPodLogs.mockResolvedValueOnce([]);
+    const empty = await check(found);
+    expect(empty.request.userPrompt).toContain("Pod api: The previous logs of container 'api' are empty.");
+    expect(empty.gaps).toHaveLength(1);
   });
 
   it('does not ask for a resource that was left while its logs were read', async () => {

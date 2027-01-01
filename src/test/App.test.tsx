@@ -637,6 +637,47 @@ describe('WackOps UI truthfulness and safety invariants', () => {
     );
   });
 
+  it('checks the cluster from Home with one click, and not again when Incident Lens is opened later', async () => {
+    const api = buildMockApi({ offline: false });
+    const settings = await api.getAiSettings();
+    const profile = await api.saveAiProfile({ name: 'Local', model: 'm' } as Parameters<WackOpsApi['saveAiProfile']>[0]);
+    const { getIncidents } = api;
+    let loaded = () => {};
+    const prepareAiPrompt = vi.fn(async (_req: PrepareAiPromptRequest) => new Promise<never>(() => {}));
+    Object.assign(api, {
+      getAiSettings: async () => ({ ...settings, enabled: true }),
+      listAiProfiles: async () => [profile],
+      prepareAiPrompt,
+      getIncidents: async (...args: Parameters<WackOpsApi['getIncidents']>) => {
+        await new Promise<void>((resolve) => (loaded = resolve));
+        return getIncidents(...args);
+      },
+    });
+    setApiClientForTesting(api);
+    render(<App />);
+    const go = (name: string | RegExp) => fireEvent.click(screen.getByRole('button', { name }));
+    await screen.findByRole('button', { name: 'Check Cluster' });
+    go('Check Cluster');
+    await screen.findByRole('button', { name: /Re-analyze/ });
+    expect(prepareAiPrompt).not.toHaveBeenCalled();
+    await act(async () => loaded());
+    await waitFor(() => expect(prepareAiPrompt).toHaveBeenCalledTimes(1));
+    expect(prepareAiPrompt.mock.calls[0]![0]).toMatchObject({ taskKind: 'checkCluster' });
+
+    for (const leaveEarly of [false, true]) {
+      go(/^Home/);
+      if (leaveEarly) {
+        await screen.findByRole('button', { name: 'Check Cluster' });
+        go('Check Cluster');
+        go(/^Home/);
+      }
+      fireEvent.click(screen.getAllByRole('button', { name: /^Incident Lens/ })[0]!);
+      await act(async () => loaded());
+      await screen.findByRole('button', { name: 'Check Cluster' });
+      expect(prepareAiPrompt).toHaveBeenCalledTimes(1);
+    }
+  });
+
   it('shows Access denied on Helm 403 instead of a misleading 0 releases', async () => {
     setApiClientForTesting(buildMockApi({ offline: false }));
     render(<App />);

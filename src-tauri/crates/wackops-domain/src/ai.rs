@@ -1,6 +1,6 @@
 use crate::{
-    ContextId, ErrorDetail, Generation, HelmRevisionDiff, IncidentFinding, LogLine, RequestState,
-    ResourceRef, TypedEdge,
+    ContextId, ErrorDetail, Generation, HelmRevisionDiff, IncidentFinding, LogLine, NamespaceScope,
+    RequestState, ResourceRef, TypedEdge,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -334,6 +334,7 @@ pub enum AiTaskKind {
     DiagnoseRbac,
     AnalyzeBlastRadius,
     AnalyzeHelmDiff,
+    CheckCluster,
 }
 
 impl AiTaskKind {
@@ -346,6 +347,7 @@ impl AiTaskKind {
             Self::DiagnoseRbac => "RBAC Denial Diagnosis",
             Self::AnalyzeBlastRadius => "Blast-Radius Analysis",
             Self::AnalyzeHelmDiff => "Helm Upgrade Risk Analysis",
+            Self::CheckCluster => "Cluster Check-up",
         }
     }
 }
@@ -405,6 +407,10 @@ pub enum AiAttachmentSpec {
         #[serde(rename = "toRevision")]
         to_revision: i32,
         diff: HelmRevisionDiff,
+    },
+    /// Counts of nodes, Pods, workloads and GPUs, which the engine reads.
+    ClusterOverview {
+        scope: NamespaceScope,
     },
     /// Earlier questions and answers that the request follows up on, oldest first.
     Conversation {

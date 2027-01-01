@@ -5,6 +5,7 @@ import { HealthBadge } from '@/components/StatusBadge';
 import { RequestStateBanner } from '@/components/RequestStateBanner';
 import { AiContextManifest } from '@/components/ai/AiContextManifest';
 import { AiAnalysisCard } from '@/components/ai/AiAnalysisCard';
+import { buildClusterCheck } from '@/components/ai/evidence';
 import { AiConversation } from '@/components/ai/AiConversation';
 import { useAiSession } from '@/components/ai/useAiSession';
 import type {
@@ -17,7 +18,6 @@ import type {
   IncidentReport,
   MutationRequest,
   NamespaceScope,
-  PrepareAiPromptRequest,
   RequestState,
   ResourceRef,
 } from '@/types/ipc';
@@ -30,6 +30,9 @@ interface IncidentLensViewProps {
   scope: NamespaceScope;
   selectedUid?: string | null;
   aiAvailability?: AiAvailability;
+  /** Starts the check-up once the findings are there. */
+  checkRequested?: boolean;
+  onCheckHandled?: () => void;
   onSelectResource: (ref: ResourceRef) => void;
   onExplainIncident?: (finding: IncidentFinding) => void;
   onPreviewMutation?: (req: MutationRequest) => void;
@@ -74,6 +77,8 @@ export function IncidentLensView({
   scope,
   selectedUid = null,
   aiAvailability = 'unconfigured',
+  checkRequested = false,
+  onCheckHandled,
   onSelectResource,
   onExplainIncident,
   onPreviewMutation,
@@ -206,17 +211,33 @@ export function IncidentLensView({
   const totalHygiene = findings.filter((f) => f.category === 'hygiene').length;
 
   const gapNote = unread.length > 0 ? incidentGapNote(unread.map((u) => u.resource)) : null;
-  const askAboutIncidents = (question: string, followsUp = false) => {
-    if (!context) return;
-    const request: PrepareAiPromptRequest = {
-      contextId: context.id,
-      generation: effectiveAiGen,
-      taskKind: followsUp ? 'askQuestion' : 'diagnoseIncident',
-      userPrompt: [question, gapNote].filter(Boolean).join(' '),
-      attachments: [{ kind: 'incidents', findings: incidents }],
-    };
-    void aiSession.prepare(async () => ({ request, gaps: [], question }), { mode: followsUp ? 'followUp' : 'new' });
+  const askAboutCluster = (question: string, followsUp = false) => {
+    if (!context || !report) return;
+    void aiSession.prepare(
+      () =>
+        buildClusterCheck({
+          contextId: context.id,
+          generation: effectiveAiGen,
+          scope,
+          report,
+          question,
+          taskKind: followsUp ? 'askQuestion' : 'checkCluster',
+        }),
+      { mode: followsUp ? 'followUp' : 'new' },
+    );
   };
+  const checkCluster = () =>
+    askAboutCluster(
+      `Check up ${scope.kind === 'single' ? `the namespace ${scope.namespace}` : 'the cluster'}: what is wrong, what is most urgent, and how do I fix it?`,
+    );
+
+  // Home asks for the check-up, which needs the findings
+  useEffect(() => {
+    if (!checkRequested || state === 'idle' || state === 'loading') return;
+    onCheckHandled?.();
+    if (aiReady && shown) checkCluster();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [checkRequested, state, aiReady, shown]);
 
   const toggleRule = (rule: string) => {
     setCollapsedRules((prev) => ({ ...prev, [rule]: !prev[rule] }));
@@ -238,19 +259,15 @@ export function IncidentLensView({
           </p>
         </div>
         <div className="toolbar-row">
-          {aiReady && shown && totalIncidents > 0 && context && (
+          {aiReady && shown && context && (
             <button
               type="button"
               className="btn btn-ai"
               disabled={aiSession.state.preparing || aiSession.state.streaming}
-              onClick={() =>
-                askAboutIncidents(
-                  `Synthesize the ${incidents.length} active runtime incident(s) in ${scopeLabel(scope)}, group correlated failures, and prioritize safe investigation steps.`,
-                )
-              }
+              onClick={checkCluster}
             >
               <BrainCircuit size={14} aria-hidden="true" />
-              Synthesize Incidents
+              {scope.kind === 'single' ? 'Check Namespace' : 'Check Cluster'}
             </button>
           )}
           <button type="button" className="btn" onClick={() => void load()} disabled={!context}>
@@ -342,6 +359,27 @@ export function IncidentLensView({
         </div>
       )}
 
+      {aiReady && (
+        <div className="ai-preparing">
+          <span role="status">{aiSession.state.preparing && 'Reading what the answer needs...'}</span>
+          {aiSession.state.preparing && (
+            <button type="button" className="btn btn-quiet" onClick={() => void aiSession.cancelQuestion()}>
+              Cancel
+            </button>
+          )}
+        </div>
+      )}
+
+      {aiSession.state.gaps.length > 0 && (
+        <div className="state-banner warning" role="status">
+          <ul className="ai-gaps" aria-label="Missing from this question">
+            {aiSession.state.gaps.map((gap) => (
+              <li key={gap}>{gap}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+
       {aiReady && <AiConversation turns={aiSession.state.turns} onStartOver={() => void aiSession.clear()} />}
 
       {aiReady &&
@@ -367,7 +405,7 @@ export function IncidentLensView({
           aiSession.state.streamText ||
           aiSession.state.errorDetail) && (
           <AiAnalysisCard
-            title={`Incident Synthesis (${scopeLabel(scope)})`}
+            title={`Check-up (${scopeLabel(scope)})`}
             question={aiSession.state.turns.length > 0 ? aiSession.state.question : null}
             modelLabel={aiSession.state.manifest?.model}
             endpointHost={aiSession.state.manifest?.endpointHost}
@@ -386,8 +424,16 @@ export function IncidentLensView({
             onStop={() => void aiSession.stopStream()}
             onRegenerate={() => void aiSession.regenerate()}
             onClear={() => void aiSession.clear()}
-            onAsk={(question) => askAboutIncidents(question, true)}
+            onAsk={(question) => askAboutCluster(question, true)}
             onClickCitation={(cite: AiCitation) => {
+              const logs = aiSession.lastRequest()?.attachments.find((a) => a.kind === 'podLogs');
+              if (cite.kind === 'log' && logs) {
+                const pod = findings.find(
+                  ({ target }) =>
+                    target.kind === 'Pod' && target.name === logs.podName && target.namespace === logs.namespace,
+                );
+                if (pod) onSelectResource(pod.target);
+              }
               if (cite.kind === 'resource' && cite.resourceKind && cite.resourceName) {
                 const match = findings.find(
                   (f) =>
