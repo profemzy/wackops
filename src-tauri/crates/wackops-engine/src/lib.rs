@@ -5023,9 +5023,9 @@ mod tests {
             }
             self.inner.delete_secret(id)
         }
-        fn import_legacy_secret(&self, id: &str) -> Result<(), wackops_ai::AiError> {
+        fn import_legacy_secret(&self, id: &str) -> Result<bool, wackops_ai::AiError> {
             self.imported.lock().unwrap().push(id.into());
-            Ok(())
+            Ok(true)
         }
     }
 
@@ -5062,6 +5062,45 @@ mod tests {
         assert!(!has_key());
     }
 
+    /// Like a Linux computer without a keyring.
+    struct NoKeyStore;
+
+    impl SecretStore for NoKeyStore {
+        fn store_secret(
+            &self,
+            _: &str,
+            _: &wackops_ai::credentials::ApiKeySecret,
+        ) -> Result<(), wackops_ai::AiError> {
+            Err(wackops_ai::AiError::Credential("no keyring".into()))
+        }
+        fn load_secret(
+            &self,
+            _: &str,
+        ) -> Result<Option<wackops_ai::credentials::ApiKeySecret>, wackops_ai::AiError> {
+            Err(wackops_ai::AiError::Credential("no keyring".into()))
+        }
+        fn delete_secret(&self, _: &str) -> Result<(), wackops_ai::AiError> {
+            Err(wackops_ai::AiError::Credential("no keyring".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn ai_without_a_key_works_without_a_key_store() {
+        let tmp = std::env::temp_dir().join(format!("wackops-test-{}", Uuid::new_v4()));
+        let paths = AppPaths::from_root(&tmp);
+        let engine = WackOpsEngine::new_with_secret_store("test", paths, Arc::new(NoKeyStore));
+        for url in ["http://127.0.0.1:11434/v1", "http://127.0.0.1:8000/v1"] {
+            engine.save_ai_profile(ai_profile(url)).await.unwrap();
+            assert!(engine.ai_profile_with_key("p").await.unwrap().1.is_none());
+        }
+        let key = "sk-this-server-1234".to_string();
+        let refused = engine.set_ai_profile_secret("p", key).await.unwrap_err();
+        assert_eq!(refused.code, "AI_CREDENTIAL_ERROR");
+        assert!(!engine.list_ai_profiles()[0].has_api_key);
+        engine.delete_ai_profile("p").await.unwrap();
+        assert!(engine.list_ai_profiles().is_empty());
+    }
+
     #[tokio::test]
     async fn an_ai_key_that_its_profile_does_not_know_is_not_used() {
         let tmp = std::env::temp_dir().join(format!("wackops-test-{}", Uuid::new_v4()));
@@ -5077,6 +5116,11 @@ mod tests {
         let key = "sk-this-server-1234".to_string();
         engine.set_ai_profile_secret("p", key).await.unwrap();
         assert!(engine.ai_profile_with_key("p").await.unwrap().1.is_some());
+
+        // Removed with a tool of the operating system
+        store.delete_secret("p").unwrap();
+        let missing = engine.ai_profile_with_key("p").await.unwrap_err();
+        assert_eq!(missing.code, "AI_KEY_MISSING");
     }
 
     #[tokio::test]
@@ -5127,7 +5171,9 @@ mod tests {
         let old_url = format!("http://{}/v1", old_server.local_addr().unwrap());
 
         for request in ["test", "models", "prompt"] {
-            let old = engine.save_ai_profile(ai_profile(&old_url)).await.unwrap();
+            engine.save_ai_profile(ai_profile(&old_url)).await.unwrap();
+            let key = "sk-old-server-1234".to_string();
+            let old = engine.set_ai_profile_secret("p", key).await.unwrap();
             let manifest = prepare_prompt(&engine, &ctx, generation).await;
             let (storage, keys) = (Arc::clone(&engine.storage), store.clone());
             *store.before_load.lock().unwrap() = Some(Box::new(move || {

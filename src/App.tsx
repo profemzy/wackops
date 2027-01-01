@@ -1272,7 +1272,7 @@ export function App() {
               <button
                 type="button"
                 className="rail-util-btn rail-util-icon rail-theme-compact-btn"
-                aria-label={`Switch theme (current: ${preferences.theme}${preferences.theme === 'system' ? `, Windows ${systemTheme}` : ''})`}
+                aria-label={`Switch theme (current: ${preferences.theme}${preferences.theme === 'system' ? `, system ${systemTheme}` : ''})`}
                 title={`Theme: ${preferences.theme}${preferences.theme === 'system' ? ` (${systemTheme})` : ''}`}
                 onClick={() => void cycleThemeSmart()}
               >
@@ -1291,8 +1291,8 @@ export function App() {
                   type="button"
                   className="rail-theme-btn"
                   aria-pressed={preferences.theme === 'system'}
-                  aria-label={`Follow Windows theme (currently ${systemTheme})`}
-                  title={`Follow Windows theme (${systemTheme})`}
+                  aria-label={`Follow system theme (currently ${systemTheme})`}
+                  title={`Follow system theme (${systemTheme})`}
                   onClick={() => void setThemeMode('system')}
                 >
                   <Monitor size={12} aria-hidden="true" />

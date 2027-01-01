@@ -1015,7 +1015,7 @@ describe('WackOps UI truthfulness and safety invariants', () => {
       expect(document.documentElement.dataset.theme).toBe('dark');
     });
 
-    fireEvent.click(screen.getByRole('button', { name: /Follow Windows theme/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Follow system theme/i }));
     await waitFor(() => {
       expect(themeSelect.value).toBe('system');
     });

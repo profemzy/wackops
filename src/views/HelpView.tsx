@@ -10,7 +10,7 @@ export function HelpView() {
           <div>
             <h1 className="view-title">Getting Started with WackOps</h1>
             <p className="view-scope-subtitle">
-              Truthful, read&#8209;only&#8209;by&#8209;default Kubernetes operations on Windows without external CLI dependencies.
+              Truthful, read&#8209;only&#8209;by&#8209;default Kubernetes operations without external CLI dependencies.
             </p>
             <p className="view-scope-subtitle">
               A product of InfoTitans. <span className="mono">wackops.com</span> |{' '}

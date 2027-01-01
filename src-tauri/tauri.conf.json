@@ -35,8 +35,8 @@
     "targets": ["nsis"],
     "publisher": "InfoTitans",
     "homepage": "https://wackops.com",
-    "shortDescription": "WackOps by InfoTitans - Native Rust Kubernetes operations workbench for Windows, with read-only-by-default guarded writes and optional private BYO-AI",
-    "longDescription": "WackOps (wackops.com) by InfoTitans (infotitans.com): fast, truthful, zero-account native Windows desktop Kubernetes workbench built in Rust, featuring read-only-by-default guarded writes and optional private OpenAI-compatible AI triage.",
+    "shortDescription": "WackOps by InfoTitans - native Kubernetes operations desktop app built in Rust, with read-only-by-default guarded writes and optional private AI",
+    "longDescription": "WackOps (wackops.com) by InfoTitans (infotitans.com): fast, truthful, zero-account native desktop Kubernetes workbench built in Rust, featuring read-only-by-default guarded writes and optional private OpenAI-compatible AI triage.",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

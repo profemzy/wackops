@@ -127,7 +127,7 @@ export function SettingsView({
                 }
               }}
             >
-              <option value="system">Follow Windows theme</option>
+              <option value="system">Follow system theme</option>
               <option value="light">Slate Crimson (Light)</option>
               <option value="dark">Obsidian Crimson (Dark)</option>
             </select>

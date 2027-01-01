@@ -29,6 +29,7 @@ import type {
   AiStructuredOutputMode,
   ContextInfo,
 } from '@/types/ipc';
+import { KEY_STORE_NAME } from '@/platform';
 
 interface AiSettingsSectionProps {
   contexts: ContextInfo[];
@@ -376,7 +377,7 @@ export function AiSettingsSection({
       setTypedKey(null);
       setReplacingKey(false);
       await onRefreshAiState();
-      onToast?.('healthy', 'API key stored in Windows Credential Manager');
+      onToast?.('healthy', `API key stored in ${KEY_STORE_NAME}`);
     } catch (err) {
       setFormError(errorText(err));
     } finally {
@@ -393,7 +394,7 @@ export function AiSettingsSection({
       setTypedKey(null);
       setReplacingKey(false);
       await onRefreshAiState();
-      onToast?.('info', 'API key removed from Windows Credential Manager');
+      onToast?.('info', `API key removed from ${KEY_STORE_NAME}`);
     } catch (err) {
       setFormError(errorText(err));
     } finally {
@@ -494,7 +495,7 @@ export function AiSettingsSection({
       <p style={{ margin: 0, fontSize: '0.81rem', color: 'var(--wackops-ink-muted)' }}>
         Disabled by default with zero network traffic and zero AI chrome elsewhere in the app. Bring your own
         local (Ollama, LiteLLM, vLLM, llama.cpp) or cloud (OpenAI, OpenRouter) endpoint. API keys stay strictly
-        in Windows Credential Manager, and AI never executes cluster writes or tool calls.
+        in {KEY_STORE_NAME}, and AI never executes cluster writes or tool calls.
       </p>
 
       {showSetup && (
@@ -792,7 +793,7 @@ export function AiSettingsSection({
                 </label>
               </div>
 
-              {/* Write-only Windows Credential Manager API Key control */}
+              {/* Write-only API Key control */}
               {keyWillBeRemoved && (
                 <p style={{ margin: 0, fontSize: '0.78rem', color: 'var(--wackops-warning-text)' }}>
                   The saved API key will be removed when you update this profile, because it belongs to{' '}
@@ -815,7 +816,7 @@ export function AiSettingsSection({
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
                     <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: '0.8rem', fontWeight: 600 }}>
                       <KeyRound size={14} aria-hidden="true" />
-                      API Key (Windows Credential Manager - write-only, never stored in SQLite)
+                      API Key (write-only, stored in {KEY_STORE_NAME})
                     </span>
                     {selectedProfile?.hasApiKey && (
                       <span className="status-pill healthy mono">

@@ -3,6 +3,7 @@
 - **Status:** Accepted
 - **Date:** 2026-12-31
 - **Owners:** Systems Architect, DevOps/SRE Lead, Security Lead, UI/UX Lead
+- **Amended:** 2026-12-31, for macOS and Linux (section 3.2)
 - **Product:** Ìṣàkóso (`Ìṣàkóso - Management / Operations`)
 - **Related:** [ADR 0001: Architecture, Technology Stack, and Workspace Layout](./0001-architecture-and-stack.md), [ADR 0002: State Truthfulness, Security Model, and Kubernetes Engine Semantics](./0002-state-security-and-kube-engine.md)
 
@@ -63,7 +64,7 @@ flowchart TD
 Because `src-tauri/Cargo.lock` already includes `reqwest 0.13.6`, `rustls 0.23.49`, `ring 0.17.14`, `rustls-platform-verifier 0.7.1`, `hyper 1.13.1`, `url 2.5.9`, `secrecy 0.10.3`, `zeroize 1.9.2`, and `windows-sys 0.61.2`:
 
 - `reqwest` MUST use `default-features = false` with `features = ["rustls-no-provider", "http2", "system-proxy", "stream", "json", "gzip"]` and explicit `rustls::crypto::ring::default_provider().install_default()` once at startup.
-- Do NOT enable `reqwest 0.13`'s default `rustls` feature (which pulls `aws-lc-rs`), do NOT enable `native-tls`/OpenSSL, and do NOT bundle `tiktoken-rs` or `keyring`.
+- Do NOT enable `reqwest 0.13`'s default `rustls` feature (which pulls `aws-lc-rs`), do NOT enable `native-tls`/OpenSSL, and do NOT bundle `tiktoken-rs` or, on Windows and macOS, `keyring` (see the amendment in section 3.2).
 - Token estimation uses conservative deterministic sizing (`ceil(bytes / 3.5) + framing` with a 10% safety reserve).
 - The Windows NSIS installer MUST remain strictly under 25 MB, and idle memory with AI disabled MUST remain under 200 MB with zero startup overhead.
 
@@ -76,6 +77,12 @@ Because `src-tauri/Cargo.lock` already includes `reqwest 0.13.6`, `rustls 0.23.4
 - All outbound LLM requests execute strictly inside Rust.
 
 ### 3.2 Windows Credential Manager Storage
+
+**Amendment for macOS and Linux:** the rules below describe Windows.
+On macOS, keys are stored in Keychain through `security-framework`, which `rustls-platform-verifier` already brings in.
+On Linux, they are stored in the Secret Service (GNOME Keyring, KWallet) through `keyring`.
+Without a usable key store, saving a key fails: there is no fallback to a file or to memory.
+The other rules apply on every system: no key in the database, no command that reads a key back to the UI, and the same size and character limits.
 
 - User API keys are stored exclusively in Windows Credential Manager via `CredWriteW` (`CRED_TYPE_GENERIC`, `CRED_PERSIST_LOCAL_MACHINE`, target `app.isakoso.desktop/ai-profile/{profile_id}`, max `2048` UTF-8 bytes, rejecting `\r`/`\n`/`\0`).
 - An RAII guard scrubs OS-allocated credential blob bytes with `write_bytes(..., 0, len)` before calling `CredFree`.
