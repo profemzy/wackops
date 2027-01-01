@@ -40,7 +40,7 @@ export function WriteModeDialog({
       <div className="dialog-inner">
         <div className="dialog-header">
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <ShieldAlert size={18} aria-hidden="true" style={{ color: 'var(--isakoso-brand-text)' }} />
+            <ShieldAlert size={18} aria-hidden="true" style={{ color: 'var(--wackops-brand-text)' }} />
             <h1 id="write-mode-dialog-title">Enable Write Mode for this context</h1>
           </div>
           <button type="button" className="btn btn-quiet" aria-label="Close" onClick={onCancel}>
@@ -52,7 +52,7 @@ export function WriteModeDialog({
             You are about to enable <strong>Write Mode</strong> for context{' '}
             <strong className="mono">{contextName}</strong>.
           </p>
-          <ul style={{ margin: 0, paddingLeft: 18, fontSize: '0.84rem', color: 'var(--isakoso-ink-muted)' }}>
+          <ul style={{ margin: 0, paddingLeft: 18, fontSize: '0.84rem', color: 'var(--wackops-ink-muted)' }}>
             <li>Every write still requires a structured diff preview, RBAC check, and explicit confirmation.</li>
             <li>Write Mode automatically locks back to Read-Only after {timeoutMinutes} minutes or immediately if you switch contexts.</li>
             <li>Every attempted mutation is recorded in local Session Activity with secrets redacted.</li>

@@ -17,12 +17,12 @@ Native Windows desktop Kubernetes operations workbench built with Rust, Tauri 2,
 ```text
 src/                             React 19 + TypeScript (strict) + Vite UI
 src-tauri/                       Tauri 2 native Windows host and Cargo workspace
-  crates/isakoso-domain/         Pure domain models, RequestState, IPC DTOs
-  crates/isakoso-kube/           Multi-file kubeconfig, kube-rs/rustls client, Helm v3, RBAC, mutations
-  crates/isakoso-engine/         Per-context isolated engine, generation guards, fuzzy search, demo sandbox
-  crates/isakoso-storage/        Bundled SQLite (%APPDATA%\Isakoso) for prefs, Projects, redacted Activity
-  crates/isakoso-graph/          Typed Kubernetes dependency graph with provenance and Incident Lens
-  crates/isakoso-diagnostics/    Secret redactor, rolling logs (%LOCALAPPDATA%\Isakoso\logs), zip exporter
+  crates/wackops-domain/         Pure domain models, RequestState, IPC DTOs
+  crates/wackops-kube/           Multi-file kubeconfig, kube-rs/rustls client, Helm v3, RBAC, mutations
+  crates/wackops-engine/         Per-context isolated engine, generation guards, fuzzy search, demo sandbox
+  crates/wackops-storage/        Bundled SQLite (%APPDATA%\Isakoso) for prefs, Projects, redacted Activity
+  crates/wackops-graph/          Typed Kubernetes dependency graph with provenance and Incident Lens
+  crates/wackops-diagnostics/    Secret redactor, rolling logs (%LOCALAPPDATA%\Isakoso\logs), zip exporter
 docs/adr/                        Architecture Decision Records
 docs/design/                     Warm Precision design system and accessibility specification
 docs/release/                    Performance budgets, Windows packaging spec, release checklist

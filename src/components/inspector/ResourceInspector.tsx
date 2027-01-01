@@ -703,7 +703,7 @@ export function ResourceInspector({
                 onClick={onTogglePin}
                 title={pinned ? 'Pinned across navigation within scope' : 'Pin inspector'}
               >
-                <Pin size={14} aria-hidden="true" style={pinned ? { color: 'var(--isakoso-brand-text)' } : undefined} />
+                <Pin size={14} aria-hidden="true" style={pinned ? { color: 'var(--wackops-brand-text)' } : undefined} />
               </button>
               <button
                 type="button"
@@ -759,7 +759,7 @@ export function ResourceInspector({
             className="mono"
             style={{
               fontSize: '0.75rem',
-              color: 'var(--isakoso-ink-muted)',
+              color: 'var(--wackops-ink-muted)',
               overflow: 'hidden',
               textOverflow: 'ellipsis',
               whiteSpace: 'nowrap',
@@ -800,7 +800,7 @@ export function ResourceInspector({
             >
               {t.id === 'ai' ? (
                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                  <BrainCircuit size={13} aria-hidden="true" style={{ color: 'var(--isakoso-ai-icon)' }} />
+                  <BrainCircuit size={13} aria-hidden="true" style={{ color: 'var(--wackops-ai-icon)' }} />
                   {t.label}
                 </span>
               ) : (
@@ -916,9 +916,9 @@ export function ResourceInspector({
                     style={{
                       marginTop: 10,
                       paddingTop: 8,
-                      borderTop: '1px solid var(--isakoso-border-subtle)',
+                      borderTop: '1px solid var(--wackops-border-subtle)',
                       fontSize: '0.74rem',
-                      color: 'var(--isakoso-ink-muted)',
+                      color: 'var(--wackops-ink-muted)',
                     }}
                   >
                     {detail.metricsNote}
@@ -947,7 +947,7 @@ export function ResourceInspector({
                           style={{
                             padding: 9,
                             borderRadius: 6,
-                            background: 'var(--isakoso-bg-sunken)',
+                            background: 'var(--wackops-bg-sunken)',
                             fontSize: '0.8rem',
                           }}
                         >
@@ -958,11 +958,11 @@ export function ResourceInspector({
                               label={c.reason ?? c.state}
                             />
                           </div>
-                          <div className="mono" style={{ fontSize: '0.74rem', color: 'var(--isakoso-ink-muted)', marginTop: 4, wordBreak: 'break-all' }}>
+                          <div className="mono" style={{ fontSize: '0.74rem', color: 'var(--wackops-ink-muted)', marginTop: 4, wordBreak: 'break-all' }}>
                             {c.image}
                           </div>
-                          <div className="tabular mono" style={{ fontSize: '0.74rem', marginTop: 5, color: 'var(--isakoso-ink-muted)', display: 'flex', flexWrap: 'wrap', gap: '4px 12px' }}>
-                            <span>Restarts: <strong style={{ color: 'var(--isakoso-ink-primary)' }}>{c.restarts}</strong></span>
+                          <div className="tabular mono" style={{ fontSize: '0.74rem', marginTop: 5, color: 'var(--wackops-ink-muted)', display: 'flex', flexWrap: 'wrap', gap: '4px 12px' }}>
+                            <span>Restarts: <strong style={{ color: 'var(--wackops-ink-primary)' }}>{c.restarts}</strong></span>
                             <span>CPU: {cpuSpec}</span>
                             <span>Mem: {memSpec}</span>
                           </div>
@@ -972,8 +972,8 @@ export function ResourceInspector({
                                 fontSize: '0.76rem',
                                 marginTop: 5,
                                 color: c.lastTermination.exitCode === 0
-                                  ? 'var(--isakoso-ink-muted)'
-                                  : 'var(--isakoso-warning-text)',
+                                  ? 'var(--wackops-ink-muted)'
+                                  : 'var(--wackops-warning-text)',
                               }}
                             >
                               Previous run ended: {c.lastTermination.reason ?? 'Unknown reason'}
@@ -991,7 +991,7 @@ export function ResourceInspector({
               {detail.secretKeys && (
                 <section className="card" style={{ padding: 12 }}>
                   <h3 style={{ margin: '0 0 6px', fontSize: '0.84rem' }}>Secret Keys (Masked by default)</h3>
-                  <p style={{ margin: '0 0 8px', fontSize: '0.76rem', color: 'var(--isakoso-ink-muted)' }}>
+                  <p style={{ margin: '0 0 8px', fontSize: '0.76rem', color: 'var(--wackops-ink-muted)' }}>
                     Revealed values stay strictly in memory and are cleared when you navigate away.
                   </p>
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
@@ -1004,7 +1004,7 @@ export function ResourceInspector({
                           gap: 4,
                           padding: 8,
                           borderRadius: 6,
-                          background: 'var(--isakoso-bg-sunken)',
+                          background: 'var(--wackops-bg-sunken)',
                         }}
                       >
                         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
@@ -1085,16 +1085,16 @@ export function ResourceInspector({
                       const isLast = idx === detail.conditions.length - 1;
                       const statusColor =
                         c.status === 'True'
-                          ? 'var(--isakoso-healthy-text)'
+                          ? 'var(--wackops-healthy-text)'
                           : c.status === 'False'
-                            ? 'var(--isakoso-ink-muted)'
-                            : 'var(--isakoso-warning-text)';
+                            ? 'var(--wackops-ink-muted)'
+                            : 'var(--wackops-warning-text)';
                       return (
                         <div
                           key={idx}
                           style={{
                             fontSize: '0.8rem',
-                            borderBottom: isLast ? 'none' : '1px solid var(--isakoso-border-subtle)',
+                            borderBottom: isLast ? 'none' : '1px solid var(--wackops-border-subtle)',
                             paddingBottom: isLast ? 0 : 6,
                           }}
                         >
@@ -1104,7 +1104,7 @@ export function ResourceInspector({
                               {c.status}
                             </span>
                           </div>
-                          {c.message && <div style={{ color: 'var(--isakoso-ink-muted)', marginTop: 2 }}>{c.message}</div>}
+                          {c.message && <div style={{ color: 'var(--wackops-ink-muted)', marginTop: 2 }}>{c.message}</div>}
                         </div>
                       );
                     })}
@@ -1189,7 +1189,7 @@ export function ResourceInspector({
                           health={ev.eventType === 'Warning' ? 'warning' : 'info'}
                           label={`${ev.eventType}: ${ev.reason}`}
                         />
-                        <span className="tabular" style={{ color: 'var(--isakoso-ink-muted)' }}>
+                        <span className="tabular" style={{ color: 'var(--wackops-ink-muted)' }}>
                           x{ev.count}
                         </span>
                       </div>
@@ -1305,7 +1305,7 @@ export function ResourceInspector({
               {isRestartable && (
                 <section className="card" style={{ padding: 12 }}>
                   <h3 style={{ margin: '0 0 8px', fontSize: '0.86rem' }}>Rollout restart</h3>
-                  <p style={{ margin: '0 0 8px', fontSize: '0.8rem', color: 'var(--isakoso-ink-muted)' }}>
+                  <p style={{ margin: '0 0 8px', fontSize: '0.8rem', color: 'var(--wackops-ink-muted)' }}>
                     Patches the pod template restart annotation to roll pods safely.
                   </p>
                   <button
@@ -1374,11 +1374,11 @@ export function ResourceInspector({
                 </section>
               )}
 
-              <section className="card" style={{ padding: 12, borderColor: 'var(--isakoso-danger-icon)' }}>
-                <h3 style={{ margin: '0 0 6px', fontSize: '0.86rem', color: 'var(--isakoso-danger-text)' }}>
+              <section className="card" style={{ padding: 12, borderColor: 'var(--wackops-danger-icon)' }}>
+                <h3 style={{ margin: '0 0 6px', fontSize: '0.86rem', color: 'var(--wackops-danger-text)' }}>
                   Delete {effectiveKind}
                 </h3>
-                <p style={{ margin: '0 0 8px', fontSize: '0.8rem', color: 'var(--isakoso-ink-muted)' }}>
+                <p style={{ margin: '0 0 8px', fontSize: '0.8rem', color: 'var(--wackops-ink-muted)' }}>
                   Requires Write Mode, RBAC authorization, preview, and typing the exact resource name.
                 </p>
                 <button
@@ -1567,7 +1567,7 @@ export function ResourceInspector({
               {maximized && splitEvidence && detail && (
                 <div
                   className="ai-split-col"
-                  style={{ borderLeft: '1px solid var(--isakoso-border-subtle)', paddingLeft: 12 }}
+                  style={{ borderLeft: '1px solid var(--wackops-border-subtle)', paddingLeft: 12 }}
                 >
                   <div className="segmented-group" role="group" aria-label="Evidence panel view">
                     {(['yaml', 'events', ...(isPod ? (['logs'] as const) : [])] as const).map((evTab) => (

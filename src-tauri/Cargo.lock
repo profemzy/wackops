@@ -1803,13 +1803,6 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "directories",
- "isakoso-ai",
- "isakoso-diagnostics",
- "isakoso-domain",
- "isakoso-engine",
- "isakoso-graph",
- "isakoso-kube",
- "isakoso-storage",
  "serde",
  "serde_json",
  "tauri",
@@ -1817,138 +1810,13 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
-]
-
-[[package]]
-name = "isakoso-ai"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "chrono",
- "futures",
- "http",
- "http-body-util",
- "hyper",
- "hyper-util",
- "isakoso-diagnostics",
- "isakoso-domain",
- "regex",
- "reqwest",
- "rustls",
- "serde",
- "serde_json",
- "serde_yaml_ng",
- "thiserror 2.0.27",
- "tokio",
- "tokio-util",
- "tracing",
- "url",
- "uuid",
- "windows-sys 0.61.2",
- "zeroize",
-]
-
-[[package]]
-name = "isakoso-diagnostics"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "directories",
- "isakoso-domain",
- "regex",
- "serde",
- "serde_json",
- "thiserror 2.0.27",
- "uuid",
- "zip",
-]
-
-[[package]]
-name = "isakoso-domain"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "serde",
- "serde_json",
- "uuid",
-]
-
-[[package]]
-name = "isakoso-engine"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "futures",
- "isakoso-ai",
- "isakoso-diagnostics",
- "isakoso-domain",
- "isakoso-graph",
- "isakoso-kube",
- "isakoso-storage",
- "k8s-openapi",
- "kube",
- "serde",
- "serde_json",
- "serde_yaml_ng",
- "sha2",
- "thiserror 2.0.27",
- "tokio",
- "tokio-tungstenite",
- "tokio-util",
- "tracing",
- "url",
- "uuid",
-]
-
-[[package]]
-name = "isakoso-graph"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "isakoso-domain",
- "serde",
-]
-
-[[package]]
-name = "isakoso-kube"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "bytes",
- "chrono",
- "directories",
- "flate2",
- "futures",
- "http",
- "hyper-util",
- "isakoso-diagnostics",
- "isakoso-domain",
- "k8s-openapi",
- "kube",
- "serde",
- "serde_json",
- "serde_yaml_ng",
- "thiserror 2.0.27",
- "tokio",
- "tokio-util",
- "tower",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "isakoso-storage"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "directories",
- "isakoso-diagnostics",
- "isakoso-domain",
- "rusqlite",
- "serde",
- "serde_json",
- "thiserror 2.0.27",
- "uuid",
+ "wackops-ai",
+ "wackops-diagnostics",
+ "wackops-domain",
+ "wackops-engine",
+ "wackops-graph",
+ "wackops-kube",
+ "wackops-storage",
 ]
 
 [[package]]
@@ -4793,6 +4661,138 @@ checksum = "fb067e4cbd1ff067d1df46c9194b5de0e98efd2810bbc95c5d5e5f25a3231150"
 dependencies = [
  "cc",
  "libc",
+]
+
+[[package]]
+name = "wackops-ai"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "chrono",
+ "futures",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "regex",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
+ "thiserror 2.0.27",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "url",
+ "uuid",
+ "wackops-diagnostics",
+ "wackops-domain",
+ "windows-sys 0.61.2",
+ "zeroize",
+]
+
+[[package]]
+name = "wackops-diagnostics"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "directories",
+ "regex",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.27",
+ "uuid",
+ "wackops-domain",
+ "zip",
+]
+
+[[package]]
+name = "wackops-domain"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
+name = "wackops-engine"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "futures",
+ "k8s-openapi",
+ "kube",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
+ "sha2",
+ "thiserror 2.0.27",
+ "tokio",
+ "tokio-tungstenite",
+ "tokio-util",
+ "tracing",
+ "url",
+ "uuid",
+ "wackops-ai",
+ "wackops-diagnostics",
+ "wackops-domain",
+ "wackops-graph",
+ "wackops-kube",
+ "wackops-storage",
+]
+
+[[package]]
+name = "wackops-graph"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "wackops-domain",
+]
+
+[[package]]
+name = "wackops-kube"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "chrono",
+ "directories",
+ "flate2",
+ "futures",
+ "http",
+ "hyper-util",
+ "k8s-openapi",
+ "kube",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
+ "thiserror 2.0.27",
+ "tokio",
+ "tokio-util",
+ "tower",
+ "tracing",
+ "uuid",
+ "wackops-diagnostics",
+ "wackops-domain",
+]
+
+[[package]]
+name = "wackops-storage"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "directories",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.27",
+ "uuid",
+ "wackops-diagnostics",
+ "wackops-domain",
 ]
 
 [[package]]

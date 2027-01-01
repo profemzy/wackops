@@ -1,7 +1,7 @@
 import { describe, expect, it, afterEach, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { App } from '@/App';
-import { resetApiClient, setApiClientForTesting, type IsakosoApi } from '@/api/client';
+import { resetApiClient, setApiClientForTesting, type WackOpsApi } from '@/api/client';
 import type {
   ContextInfo,
   HomeOverview,
@@ -14,7 +14,7 @@ import type {
 } from '@/types/ipc';
 import { formatOutcomeLabel, formatRelativeTime, formatUtcTimestamp } from '@/types/ipc';
 
-function buildMockApi(options?: { offline?: boolean }): IsakosoApi {
+function buildMockApi(options?: { offline?: boolean }): WackOpsApi {
   const offline = Boolean(options?.offline);
   let generation = 1;
   let writeEnabled = false;

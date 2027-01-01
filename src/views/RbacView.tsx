@@ -166,7 +166,7 @@ export function RbacView({
               <span>Access / RBAC - SelfSubjectAccessReview</span>
             </button>
           </h1>
-          <span style={{ fontSize: '0.76rem', color: 'var(--isakoso-ink-muted)' }}>
+          <span style={{ fontSize: '0.76rem', color: 'var(--wackops-ink-muted)' }}>
             Live API server check · separate from local Read&#8209;Only mode
           </span>
         </div>

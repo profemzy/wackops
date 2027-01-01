@@ -215,7 +215,7 @@ export function EventsView({
         <div>
           <h1 className="view-title">
             Events{' '}
-            <span className="tabular" style={{ color: 'var(--isakoso-ink-muted)', fontWeight: 500 }}>
+            <span className="tabular" style={{ color: 'var(--wackops-ink-muted)', fontWeight: 500 }}>
               ({allowsNumericCount(state) ? filtered.length : '--'})
             </span>
           </h1>

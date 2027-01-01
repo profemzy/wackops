@@ -296,7 +296,7 @@ export function HelmView({
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
             <h1 className="view-title">
               Helm Releases{' '}
-              <span className="tabular" style={{ color: 'var(--isakoso-ink-muted)', fontWeight: 500 }}>
+              <span className="tabular" style={{ color: 'var(--wackops-ink-muted)', fontWeight: 500 }}>
                 ({allowsNumericCount(state) ? filteredReleases.length : '--'})
               </span>
             </h1>
@@ -388,7 +388,7 @@ export function HelmView({
               style={{
                 padding: 10,
                 borderRadius: 6,
-                background: 'var(--isakoso-bg-sunken)',
+                background: 'var(--wackops-bg-sunken)',
                 display: 'flex',
                 flexDirection: 'column',
                 gap: 8,
@@ -461,14 +461,14 @@ export function HelmView({
               </div>
 
               {loadingDiff && (
-                <div style={{ fontSize: '0.77rem', color: 'var(--isakoso-ink-muted)' }}>
+                <div style={{ fontSize: '0.77rem', color: 'var(--wackops-ink-muted)' }}>
                   Computing redacted revision diff...
                 </div>
               )}
 
               {revDiff && (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                  <div style={{ fontSize: '0.76rem', color: 'var(--isakoso-ink-muted)' }}>
+                  <div style={{ fontSize: '0.76rem', color: 'var(--wackops-ink-muted)' }}>
                     Chart: <span className="mono">{revDiff.fromChartVersion} -&gt; {revDiff.toChartVersion}</span> · Values changes:{' '}
                     <strong className="tabular">{revDiff.valuesDiff.length}</strong> · Resource diffs:{' '}
                     <strong className="tabular">{revDiff.resourceDiffs.length}</strong>

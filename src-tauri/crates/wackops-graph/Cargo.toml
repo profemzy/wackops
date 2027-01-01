@@ -1,0 +1,9 @@
+[package]
+name = "wackops-graph"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+wackops-domain = { path = "../wackops-domain" }
+chrono.workspace = true
+serde.workspace = true

@@ -11,7 +11,7 @@ import { AiContextManifest } from '@/components/ai/AiContextManifest';
 import { useAiSession } from '@/components/ai/useAiSession';
 import { ResourceInspector } from '@/components/inspector/ResourceInspector';
 import { MutationPreviewDialog } from '@/components/MutationPreviewDialog';
-import { resetApiClient, setApiClientForTesting, type IsakosoApi } from '@/api/client';
+import { resetApiClient, setApiClientForTesting, type WackOpsApi } from '@/api/client';
 import { ActivityView } from '@/views/ActivityView';
 import { IncidentLensView } from '@/views/IncidentLensView';
 import type {
@@ -70,7 +70,7 @@ function sampleProfile(): AiProviderProfile {
   };
 }
 
-function buildMinimalMockApi(overrides: Partial<IsakosoApi> = {}): IsakosoApi {
+function buildMinimalMockApi(overrides: Partial<WackOpsApi> = {}): WackOpsApi {
   const ctx: ContextInfo = {
     id: 'ctx-1',
     name: 'cluster-1',

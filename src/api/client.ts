@@ -46,7 +46,7 @@ export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 }
 
-export interface IsakosoApi {
+export interface WackOpsApi {
   setZoomLevel(zoomPercent: number): Promise<number>;
   getStartupMetrics(): Promise<number>;
   listContexts(): Promise<ContextInfo[]>;
@@ -198,7 +198,7 @@ export interface IsakosoApi {
   cancelAiAnalysis(streamId: string): Promise<void>;
 }
 
-const tauriApi: IsakosoApi = {
+const tauriApi: WackOpsApi = {
   setZoomLevel: (zoomPercent) => invoke<number>('set_zoom_level', { zoomPercent }),
   getStartupMetrics: () => invoke<number>('get_startup_metrics'),
   listContexts: () => invoke<ContextInfo[]>('list_contexts'),
@@ -336,9 +336,9 @@ const tauriApi: IsakosoApi = {
   cancelAiAnalysis: (streamId) => invoke<void>('cancel_ai_analysis', { streamId }),
 };
 
-let activeClient: IsakosoApi = tauriApi;
+let activeClient: WackOpsApi = tauriApi;
 
-export function setApiClientForTesting(mock: IsakosoApi): void {
+export function setApiClientForTesting(mock: WackOpsApi): void {
   activeClient = mock;
 }
 
@@ -346,6 +346,6 @@ export function resetApiClient(): void {
   activeClient = tauriApi;
 }
 
-export function getApi(): IsakosoApi {
+export function getApi(): WackOpsApi {
   return activeClient;
 }

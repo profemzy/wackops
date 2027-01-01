@@ -34,7 +34,7 @@ export function ToastRegion({ toasts, onDismiss }: ToastRegionProps) {
               <div>
                 <div style={{ fontWeight: 600 }}>{t.title}</div>
                 {t.detail && (
-                  <div style={{ fontSize: '0.78rem', color: 'var(--isakoso-ink-muted)', marginTop: 2 }}>
+                  <div style={{ fontSize: '0.78rem', color: 'var(--wackops-ink-muted)', marginTop: 2 }}>
                     {t.detail}
                   </div>
                 )}

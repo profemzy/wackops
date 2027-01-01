@@ -117,7 +117,7 @@ export function DiagnosticsView() {
               <div className="kv-pair kv-pair-full">
                 <span className="kv-key">External CLI</span>
                 <span className="kv-val" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                  <CheckCircle2 size={14} aria-hidden="true" style={{ color: 'var(--isakoso-healthy-icon)', flexShrink: 0 }} />
+                  <CheckCircle2 size={14} aria-hidden="true" style={{ color: 'var(--wackops-healthy-icon)', flexShrink: 0 }} />
                   Native Rust Kubernetes API client (kubectl required: {String(report.kubectlDependencyRequired)})
                 </span>
               </div>

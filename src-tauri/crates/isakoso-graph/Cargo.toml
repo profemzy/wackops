@@ -1,9 +1,0 @@
-[package]
-name = "isakoso-graph"
-version.workspace = true
-edition.workspace = true
-
-[dependencies]
-isakoso-domain = { path = "../isakoso-domain" }
-chrono.workspace = true
-serde.workspace = true

@@ -52,7 +52,7 @@ export function AiContextManifest({
         <button
           type="button"
           className="btn btn-quiet"
-          style={{ padding: '2px 4px', minHeight: 24, fontWeight: 600, fontSize: '0.8rem', color: 'var(--isakoso-ai-text)' }}
+          style={{ padding: '2px 4px', minHeight: 24, fontWeight: 600, fontSize: '0.8rem', color: 'var(--wackops-ai-text)' }}
           aria-expanded={expanded}
           onClick={() => setExpanded((v) => !v)}
         >
@@ -103,7 +103,7 @@ export function AiContextManifest({
       {expanded && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap', fontSize: '0.76rem' }}>
-            <span style={{ color: 'var(--isakoso-ink-muted)' }}>
+            <span style={{ color: 'var(--wackops-ink-muted)' }}>
               Model: <strong className="mono">{manifest.model}</strong> ({manifest.profileName})
             </span>
             <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
@@ -117,7 +117,7 @@ export function AiContextManifest({
               Pseudonymize {PSEUDONYMIZED}
             </label>
           </div>
-          <p id={maskingNoteId} style={{ margin: 0, fontSize: '0.74rem', color: 'var(--isakoso-ink-muted)' }}>
+          <p id={maskingNoteId} style={{ margin: 0, fontSize: '0.74rem', color: 'var(--wackops-ink-muted)' }}>
             {manifest.scrubNetworkAndPii
               ? `${STILL_VISIBLE} stay visible to the AI server.`
               : 'Apart from secrets, names and addresses are sent as they are.'}
@@ -134,8 +134,8 @@ export function AiContextManifest({
                   gap: 8,
                   padding: '5px 8px',
                   borderRadius: 5,
-                  background: 'var(--isakoso-bg-surface)',
-                  border: '1px solid var(--isakoso-border-subtle)',
+                  background: 'var(--wackops-bg-surface)',
+                  border: '1px solid var(--wackops-border-subtle)',
                   fontSize: '0.78rem',
                 }}
               >
@@ -152,7 +152,7 @@ export function AiContextManifest({
                   {att.truncated && <span className="status-pill warning">Truncated</span>}
                 </label>
                 <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
-                  <span className="tabular" style={{ fontSize: '0.72rem', color: 'var(--isakoso-ink-muted)' }}>
+                  <span className="tabular" style={{ fontSize: '0.72rem', color: 'var(--wackops-ink-muted)' }}>
                     ~{att.estimatedTokens} tok
                   </span>
                   <button
@@ -172,7 +172,7 @@ export function AiContextManifest({
 
           {activePreview && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-              <div style={{ fontSize: '0.74rem', fontWeight: 600, color: 'var(--isakoso-ink-muted)' }}>
+              <div style={{ fontSize: '0.74rem', fontWeight: 600, color: 'var(--wackops-ink-muted)' }}>
                 Exact redacted payload for {activePreview.label}:
               </div>
               <pre className="code-box wrap" style={{ margin: 0, maxHeight: 180, fontSize: '0.74rem' }}>

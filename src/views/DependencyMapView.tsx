@@ -39,11 +39,11 @@ interface DependencyMapViewProps {
 }
 
 const EDGE_LABELS: Record<EdgeKind, { label: string; color: string }> = {
-  ownerRef: { label: 'Ownership (ownerRef)', color: 'var(--isakoso-map-edge-owner)' },
-  scheduledOn: { label: 'Hosted on Node (spec.nodeName)', color: 'var(--isakoso-map-edge-node)' },
-  serviceSelector: { label: 'Service Selector → Pod', color: 'var(--isakoso-map-edge-svc)' },
-  ingressBackend: { label: 'Ingress → Service', color: 'var(--isakoso-map-edge-ing)' },
-  configRef: { label: 'Config / Secret / PVC Ref', color: 'var(--isakoso-map-edge-cfg)' },
+  ownerRef: { label: 'Ownership (ownerRef)', color: 'var(--wackops-map-edge-owner)' },
+  scheduledOn: { label: 'Hosted on Node (spec.nodeName)', color: 'var(--wackops-map-edge-node)' },
+  serviceSelector: { label: 'Service Selector → Pod', color: 'var(--wackops-map-edge-svc)' },
+  ingressBackend: { label: 'Ingress → Service', color: 'var(--wackops-map-edge-ing)' },
+  configRef: { label: 'Config / Secret / PVC Ref', color: 'var(--wackops-map-edge-cfg)' },
 };
 
 const COLUMN_GROUPS: Array<{ id: string; title: string; kinds: string[] }> = [
@@ -537,7 +537,7 @@ export function DependencyMapView({
         <div>
           <h1 className="view-title">
             Dependency Map{' '}
-            <span className="tabular" style={{ color: 'var(--isakoso-ink-muted)', fontWeight: 500 }}>
+            <span className="tabular" style={{ color: 'var(--wackops-ink-muted)', fontWeight: 500 }}>
               (
               {allowsNumericCount(state) && graph
                 ? `${displayedNodes.length}${truncated ? ` of ${totalMatchingNodes}` : ''} nodes · ${visibleEdges.length} typed edges`
@@ -611,7 +611,7 @@ export function DependencyMapView({
       {/* Single consolidated local namespace quick-scope bar (no redundant 3rd selector) */}
       {scope.kind !== 'single' && namespacesWithCounts.length > 1 && (
         <div className="toolbar-row" style={{ gap: 6 }}>
-          <span style={{ fontSize: '0.74rem', color: 'var(--isakoso-ink-muted)', fontWeight: 600 }}>
+          <span style={{ fontSize: '0.74rem', color: 'var(--wackops-ink-muted)', fontWeight: 600 }}>
             Focus namespace:
           </span>
           <button
@@ -649,7 +649,7 @@ export function DependencyMapView({
         </div>
         {truncated && (
           <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-            <span style={{ color: 'var(--isakoso-ink-muted)' }}>
+            <span style={{ color: 'var(--wackops-ink-muted)' }}>
               Showing top {OVERVIEW_NODE_LIMIT} connected/unhealthy nodes out of {totalMatchingNodes}.
             </span>
             <button
@@ -680,7 +680,7 @@ export function DependencyMapView({
                 Accessible Node Directory ({displayedNodes.length})
               </h2>
               {displayedNodes.length === 0 ? (
-                <p style={{ margin: 0, color: 'var(--isakoso-ink-muted)', fontSize: '0.82rem' }}>
+                <p style={{ margin: 0, color: 'var(--wackops-ink-muted)', fontSize: '0.82rem' }}>
                   No nodes match the current filter.
                 </p>
               ) : (
@@ -692,7 +692,7 @@ export function DependencyMapView({
                       key={node.uid}
                       type="button"
                       className="incident-row"
-                      style={isSel ? { borderColor: 'var(--isakoso-brand-accent)', background: 'var(--isakoso-bg-selected)' } : undefined}
+                      style={isSel ? { borderColor: 'var(--wackops-brand-accent)', background: 'var(--wackops-bg-selected)' } : undefined}
                       onClick={() => setSelectedNode(node)}
                     >
                       <div className="incident-row-main">
@@ -807,7 +807,7 @@ export function DependencyMapView({
                         y={HEADER_Y}
                         fontSize={12}
                         fontWeight={700}
-                        fill="var(--isakoso-ink-muted)"
+                        fill="var(--wackops-ink-muted)"
                       >
                         {h.title} ({h.count})
                       </text>
@@ -935,21 +935,21 @@ export function DependencyMapView({
                       const dimmed = Boolean(selectedNode && !isSel && !connectedToSel);
                       const stripeColor =
                         node.health === 'healthy'
-                          ? 'var(--isakoso-healthy-icon)'
+                          ? 'var(--wackops-healthy-icon)'
                           : node.health === 'danger'
-                            ? 'var(--isakoso-danger-icon)'
+                            ? 'var(--wackops-danger-icon)'
                             : node.health === 'warning'
-                              ? 'var(--isakoso-warning-icon)'
+                              ? 'var(--wackops-warning-icon)'
                               : node.health === 'info'
-                                ? 'var(--isakoso-info-icon)'
-                                : 'var(--isakoso-stale-icon)';
+                                ? 'var(--wackops-info-icon)'
+                                : 'var(--wackops-stale-icon)';
                       const stroke = isSel
-                        ? 'var(--isakoso-brand-accent)'
+                        ? 'var(--wackops-brand-accent)'
                         : node.health === 'danger'
-                          ? 'var(--isakoso-danger-icon)'
+                          ? 'var(--wackops-danger-icon)'
                           : node.health === 'warning'
-                            ? 'var(--isakoso-warning-icon)'
-                            : 'var(--isakoso-border-control)';
+                            ? 'var(--wackops-warning-icon)'
+                            : 'var(--wackops-border-control)';
                       return (
                         <g
                           key={node.uid}
@@ -975,7 +975,7 @@ export function DependencyMapView({
                             width={CARD_W}
                             height={CARD_H}
                             rx={8}
-                            fill="var(--isakoso-bg-surface)"
+                            fill="var(--wackops-bg-surface)"
                             stroke={stroke}
                             strokeWidth={isSel ? 2.2 : 1.15}
                           />
@@ -987,13 +987,13 @@ export function DependencyMapView({
                             rx={2}
                             fill={stripeColor}
                           />
-                          <text x={13} y={19} fontSize={10} fontWeight={600} fill="var(--isakoso-ink-muted)">
+                          <text x={13} y={19} fontSize={10} fontWeight={600} fill="var(--wackops-ink-muted)">
                             {(() => {
                               const hdr = `${node.kind}${node.namespace ? ` · ${node.namespace}` : ''}`;
                               return hdr.length > 28 ? `${hdr.slice(0, 27)}…` : hdr;
                             })()}
                           </text>
-                          <text x={13} y={38} fontSize={12} fontWeight={600} fill="var(--isakoso-ink-primary)">
+                          <text x={13} y={38} fontSize={12} fontWeight={600} fill="var(--wackops-ink-primary)">
                             {compactCardName(node.name, 25)}
                           </text>
                           <title>{`${node.kind} ${node.namespace ? `${node.namespace}/` : ''}${node.name} (${node.statusLabel})`}</title>
@@ -1016,7 +1016,7 @@ export function DependencyMapView({
                 <h2 className="mono" style={{ margin: '8px 0 2px', fontSize: '0.94rem', wordBreak: 'break-word' }}>
                   {selectedNode.name}
                 </h2>
-                <div style={{ fontSize: '0.76rem', color: 'var(--isakoso-ink-muted)' }}>
+                <div style={{ fontSize: '0.76rem', color: 'var(--wackops-ink-muted)' }}>
                   {selectedNode.namespace ?? 'Cluster-scoped'}
                 </div>
                 <div className="toolbar-row" style={{ marginTop: 8 }}>
@@ -1066,7 +1066,7 @@ export function DependencyMapView({
                     : `Incoming / Owned Dependencies (${selectedEdges.hostedOrDependents.length})`}
                 </h3>
                 {selectedEdges.hostedOrDependents.length === 0 ? (
-                  <p style={{ margin: 0, fontSize: '0.78rem', color: 'var(--isakoso-ink-muted)' }}>None observed.</p>
+                  <p style={{ margin: 0, fontSize: '0.78rem', color: 'var(--wackops-ink-muted)' }}>None observed.</p>
                 ) : (
                   <ul style={{ margin: 0, paddingLeft: 16, fontSize: '0.78rem' }}>
                     {selectedEdges.hostedOrDependents.map((e) => (
@@ -1084,7 +1084,7 @@ export function DependencyMapView({
                   Outgoing References ({selectedEdges.outgoing.length})
                 </h3>
                 {selectedEdges.outgoing.length === 0 ? (
-                  <p style={{ margin: 0, fontSize: '0.78rem', color: 'var(--isakoso-ink-muted)' }}>None observed.</p>
+                  <p style={{ margin: 0, fontSize: '0.78rem', color: 'var(--wackops-ink-muted)' }}>None observed.</p>
                 ) : (
                   <ul style={{ margin: 0, paddingLeft: 16, fontSize: '0.78rem' }}>
                     {selectedEdges.outgoing.map((e) => (

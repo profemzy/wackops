@@ -106,7 +106,7 @@ export function SettingsView({
       <section className="card" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: 8, flexWrap: 'wrap' }}>
           <h2 style={{ margin: 0, fontSize: '0.96rem' }}>Appearance &amp; Accessibility</h2>
-          <span style={{ fontSize: '0.75rem', color: 'var(--isakoso-ink-muted)' }}>
+          <span style={{ fontSize: '0.75rem', color: 'var(--wackops-ink-muted)' }}>
             Theme saves immediately · Density, zoom, and reduced motion apply on Save
           </span>
         </div>
@@ -224,7 +224,7 @@ export function SettingsView({
 
       <section className="card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
         <h2 style={{ margin: 0, fontSize: '0.96rem' }}>Opt-in Local Demo Sandbox</h2>
-        <p style={{ margin: 0, fontSize: '0.82rem', color: 'var(--isakoso-ink-muted)' }}>
+        <p style={{ margin: 0, fontSize: '0.82rem', color: 'var(--wackops-ink-muted)' }}>
           Demo fixtures are clearly labeled and never replace a real cluster silently. Use them to test multi-context
           switching, restricted RBAC, guarded writes, and offline truthfulness safely.
         </p>

@@ -2,13 +2,13 @@
 resolver = "2"
 members = [
     ".",
-    "crates/isakoso-domain",
-    "crates/isakoso-diagnostics",
-    "crates/isakoso-storage",
-    "crates/isakoso-graph",
-    "crates/isakoso-kube",
-    "crates/isakoso-ai",
-    "crates/isakoso-engine",
+    "crates/wackops-domain",
+    "crates/wackops-diagnostics",
+    "crates/wackops-storage",
+    "crates/wackops-graph",
+    "crates/wackops-kube",
+    "crates/wackops-ai",
+    "crates/wackops-engine",
 ]
 
 [workspace.package]
@@ -50,20 +50,20 @@ edition.workspace = true
 description = "Ìṣàkóso — Management / Operations: native Windows Kubernetes operations desktop application"
 
 [lib]
-name = "isakoso_lib"
+name = "wackops_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-isakoso-ai = { path = "crates/isakoso-ai" }
-isakoso-diagnostics = { path = "crates/isakoso-diagnostics" }
-isakoso-domain = { path = "crates/isakoso-domain" }
-isakoso-engine = { path = "crates/isakoso-engine" }
-isakoso-graph = { path = "crates/isakoso-graph" }
-isakoso-kube = { path = "crates/isakoso-kube" }
-isakoso-storage = { path = "crates/isakoso-storage" }
+wackops-ai = { path = "crates/wackops-ai" }
+wackops-diagnostics = { path = "crates/wackops-diagnostics" }
+wackops-domain = { path = "crates/wackops-domain" }
+wackops-engine = { path = "crates/wackops-engine" }
+wackops-graph = { path = "crates/wackops-graph" }
+wackops-kube = { path = "crates/wackops-kube" }
+wackops-storage = { path = "crates/wackops-storage" }
 chrono.workspace = true
 directories.workspace = true
 serde.workspace = true
