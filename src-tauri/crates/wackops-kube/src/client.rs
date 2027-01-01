@@ -1,5 +1,5 @@
 use crate::KubeError;
-use crate::gitops::build_git_patch;
+use crate::gitops::{build_git_patch, with_rejection};
 use crate::helm::decode_helm_secret;
 use crate::projection::{apply_printer_columns, build_resource_detail, project_dynamic_object};
 use base64::Engine;
@@ -946,6 +946,8 @@ pub async fn preview_mutation(
         }
     };
 
+    let may_write = rbac_verdict.is_allowed();
+    let change_rejected = matches!(&dry_run_result, Err(e) if e.rejects_change(may_write));
     let (dry_run_passed, dry_run_message) = match dry_run_result {
         Ok(msg) => (true, msg),
         // The YAML carries the version it was loaded at, so refreshing the preview cannot fix this
@@ -983,6 +985,13 @@ pub async fn preview_mutation(
         let live = serde_json::to_value(&object).unwrap_or_default();
         let patch = build_git_patch(&live, &object_summary, req, &summary, &now);
         (object_summary.gitops_owner(), patch.ok())
+    });
+    let git_patch = git_patch.filter(|_| !is_noop).map(|patch| {
+        if change_rejected {
+            with_rejection(patch)
+        } else {
+            patch
+        }
     });
 
     Ok(ActionPreview {

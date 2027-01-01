@@ -27,6 +27,11 @@ pub struct DemoCluster {
     pub simulated_offline: bool,
 }
 
+pub fn is_suspended(cron_job: &ResourceSummary) -> bool {
+    let suspended = cron_job.summary_fields.get("Suspended");
+    suspended.is_some_and(|value| value == "Yes")
+}
+
 impl DemoCluster {
     /// Readings that fit the GPU Pods of the demo cluster.
     pub fn gpu_readings(&self) -> Vec<GpuNodeReadings> {
@@ -802,6 +807,10 @@ impl DemoCluster {
         );
         if let Some(replicas) = summary.replicas_desired {
             yaml += &format!("spec:\n  replicas: {replicas}\n");
+        }
+        if let Some(schedule) = summary.summary_fields.get("Schedule") {
+            let suspend = is_suspended(&summary);
+            yaml += &format!("spec:\n  schedule: \"{schedule}\"\n  suspend: {suspend}\n");
         }
 
         let conditions = vec![ConditionSummary {

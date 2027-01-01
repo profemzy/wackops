@@ -49,6 +49,27 @@ fn describe_with_causes(err: &(dyn std::error::Error + 'static)) -> String {
 }
 
 impl KubeError {
+    /// Whether a failed dry-run shows that the cluster does not accept the change itself.
+    /// `may_write` tells if the user has the permission to make such changes.
+    pub fn rejects_change(&self, may_write: bool) -> bool {
+        match self {
+            // The API server answers 500 if edited YAML has an unknown field
+            Self::Api { message, .. }
+                if message.contains("failed to create typed patch object") =>
+            {
+                true
+            }
+            // Such a webhook did not look at the change
+            Self::Api { message, .. } if message.contains("does not support dry run") => false,
+            Self::Api { status, .. } => match status {
+                400 | 422 => true,
+                403 => may_write,
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
     /// Whether a write that failed this way may still have been carried out.
     pub fn outcome_unknown(&self) -> bool {
         match self {

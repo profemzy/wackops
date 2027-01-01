@@ -104,6 +104,17 @@ pub fn build_git_patch(
     })
 }
 
+/// Warns that the dry-run failed. The reason is left out, because it can contain values.
+pub fn with_rejection(mut patch: GitPatch) -> GitPatch {
+    patch.notes.insert(
+        0,
+        "The cluster rejected this change in the dry-run, so it can fail from Git too.".into(),
+    );
+    patch.description +=
+        "\n**Warning:** the cluster rejected this change in a dry-run. Check it before merging.\n";
+    patch
+}
+
 /// JSON that stays the same as part of YAML, which takes some more characters for line breaks.
 fn to_json_text(value: &Value) -> Result<String, KubeError> {
     let text =
