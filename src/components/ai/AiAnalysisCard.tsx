@@ -15,6 +15,7 @@ import {
 import { AiMarkdown } from './AiMarkdown';
 import type {
   AiAnalysisStructuredResult,
+  AiAnswerEnd,
   AiCitation,
   AiDraftRemediation,
   AiTokenUsage,
@@ -36,7 +37,7 @@ interface AiAnalysisCardProps {
   errorDetail: ErrorDetail | null;
   usage: AiTokenUsage | null;
   durationMs: number | null;
-  truncated: boolean;
+  answerEnd: AiAnswerEnd | null;
   isStaleGeneration: boolean;
   gitOpsOwner?: GitOpsOwnership | null;
   onStop: () => void;
@@ -61,6 +62,21 @@ export function formatShellCommand(argv: string[]): string {
   return argv.map(formatShellArg).join(' ');
 }
 
+const INCOMPLETE: Record<Exclude<AiAnswerEnd, 'finished'>, { reason: string; nextStep: string }> = {
+  tokenLimit: {
+    reason: 'The model ran out of tokens.',
+    nextStep: 'Raise Max Output Tokens in AI Settings or attach less context, then try again.',
+  },
+  contentFilter: {
+    reason: "The AI provider's content filter stopped it.",
+    nextStep: 'Change the question or attach less context, or choose another model in AI Settings.',
+  },
+  interrupted: {
+    reason: 'The AI server stopped before it was done.',
+    nextStep: 'Try again. If it keeps happening, check the AI server.',
+  },
+};
+
 export function AiAnalysisCard({
   title,
   modelLabel,
@@ -73,7 +89,7 @@ export function AiAnalysisCard({
   errorDetail,
   usage,
   durationMs,
-  truncated,
+  answerEnd,
   isStaleGeneration,
   gitOpsOwner = null,
   onStop,
@@ -85,6 +101,7 @@ export function AiAnalysisCard({
   onLoadDiagnosticExec,
   onOpenSettings,
 }: AiAnalysisCardProps) {
+  const incomplete = answerEnd && answerEnd !== 'finished' ? INCOMPLETE[answerEnd] : null;
   const [copied, setCopied] = useState(false);
   const [copiedDraftIdx, setCopiedDraftIdx] = useState<number | null>(null);
   const [liveStatus, setLiveStatus] = useState('');
@@ -105,8 +122,8 @@ export function AiAnalysisCard({
       }
       if (errorDetail) {
         setLiveStatus(`AI analysis failed: ${errorDetail.message}`);
-      } else if (truncated) {
-        setLiveStatus(`AI analysis for ${title} is incomplete: the model ran out of tokens.`);
+      } else if (incomplete) {
+        setLiveStatus(`AI analysis for ${title} is incomplete. ${incomplete.reason}`);
       } else if (result) {
         setLiveStatus(`AI analysis complete for ${title}.`);
       } else {
@@ -120,7 +137,7 @@ export function AiAnalysisCard({
         stillGeneratingTimerRef.current = null;
       }
     };
-  }, [streaming, title, result, errorDetail, truncated]);
+  }, [streaming, title, result, errorDetail, incomplete]);
 
   const displayedMarkdown = result?.rawMarkdown || streamText;
   const attribution = [endpointHost, modelLabel].filter(Boolean).join('/') || 'AI Assistant';
@@ -418,13 +435,12 @@ export function AiAnalysisCard({
         </div>
       )}
 
-      {!streaming && truncated && (
+      {!streaming && incomplete && (
         <div className="state-banner warning">
           <div style={{ display: 'flex', alignItems: 'flex-start', gap: 8 }}>
             <AlertTriangle size={15} aria-hidden="true" style={{ flexShrink: 0, marginTop: 2 }} />
             <div>
-              <strong>This answer is incomplete.</strong> The model ran out of tokens. Raise Max Output Tokens
-              in AI Settings or attach less context, then try again.
+              <strong>This answer is incomplete.</strong> {incomplete.reason} {incomplete.nextStep}
             </div>
           </div>
           <div className="toolbar-row" style={{ flexShrink: 0 }}>
@@ -529,7 +545,7 @@ export function AiAnalysisCard({
         >
           {durationMs !== null && (
             <span>
-              {truncated ? 'Stopped after' : 'Completed in'} {(durationMs / 1000).toFixed(1)}s
+              {incomplete ? 'Stopped after' : 'Completed in'} {(durationMs / 1000).toFixed(1)}s
             </span>
           )}
           {usage?.totalTokens && (

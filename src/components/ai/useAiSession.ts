@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { getApi } from '@/api/client';
 import type {
   AiAnalysisStructuredResult,
+  AiAnswerEnd,
   AiStreamEnvelope,
   AiTokenUsage,
   ContextId,
@@ -24,7 +25,8 @@ export interface AiSessionState {
   errorDetail: ErrorDetail | null;
   usage: AiTokenUsage | null;
   durationMs: number | null;
-  truncated: boolean;
+  /** Null while there is no answer. */
+  answerEnd: AiAnswerEnd | null;
   startedGeneration: Generation | null;
 }
 
@@ -40,7 +42,7 @@ const INITIAL_STATE: AiSessionState = {
   errorDetail: null,
   usage: null,
   durationMs: null,
-  truncated: false,
+  answerEnd: null,
   startedGeneration: null,
 };
 
@@ -103,7 +105,7 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
       errorDetail: null,
       usage: null,
       durationMs: null,
-      truncated: false,
+      answerEnd: null,
       startedGeneration: manifest.generation,
     }));
 
@@ -134,7 +136,7 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
             result: p.result,
             usage: p.usage ?? null,
             durationMs: p.durationMs,
-            truncated: p.truncated,
+            answerEnd: p.end,
           }));
         } else if (p.type === 'cancelled') {
           streamIdRef.current = null;
@@ -198,7 +200,7 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
         errorDetail: null,
         usage: null,
         durationMs: null,
-        truncated: false,
+        answerEnd: null,
       }));
 
       try {

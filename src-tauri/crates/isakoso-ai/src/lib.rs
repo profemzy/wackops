@@ -4,7 +4,7 @@ pub mod context;
 pub mod credentials;
 pub mod sse;
 
-use isakoso_domain::{AiEndpointClass, ErrorDetail, RequestState};
+use isakoso_domain::{AiAnswerEnd, AiEndpointClass, ErrorDetail, RequestState};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::OnceLock;
 use thiserror::Error;
@@ -55,9 +55,9 @@ pub enum AiError {
     Cancelled,
     #[error("AI stream protocol error: {0}")]
     Protocol(String),
-    /// The model finished without any answer text. `output_limit` is set if that limit stopped it.
+    /// The model ended without any answer text.
     #[error("AI model returned no answer")]
-    NoAnswer { output_limit: Option<u32> },
+    NoAnswer { end: AiAnswerEnd, output_limit: u32 },
 }
 
 impl AiError {
@@ -188,13 +188,21 @@ impl AiError {
                 true,
                 Some("Verify the endpoint implements the OpenAI Chat Completions API.".into()),
             ),
-            Self::NoAnswer { output_limit } => {
-                let (message, next_step) = match output_limit {
-                    Some(limit) => (
-                        format!("The model ran out of tokens before giving an answer (the output limit is {limit})."),
+            Self::NoAnswer { end, output_limit } => {
+                let (message, next_step) = match end {
+                    AiAnswerEnd::TokenLimit => (
+                        format!("The model ran out of tokens before giving an answer (the output limit is {output_limit})."),
                         "Reasoning uses tokens too. Raise Max Output Tokens in Settings -> AI Assistant or attach less context, then try again.",
                     ),
-                    None => (
+                    AiAnswerEnd::ContentFilter => (
+                        "The AI provider's content filter blocked the answer.".into(),
+                        "Change the question or attach less context, or choose another model in Settings -> AI Assistant.",
+                    ),
+                    AiAnswerEnd::Interrupted => (
+                        "The AI server stopped before giving an answer.".into(),
+                        "Try again. If it keeps happening, check the AI server.",
+                    ),
+                    AiAnswerEnd::Finished => (
                         "The model finished without giving an answer.".into(),
                         "Try again, or choose another model in Settings -> AI Assistant.",
                     ),

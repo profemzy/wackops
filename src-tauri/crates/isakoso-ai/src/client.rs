@@ -8,7 +8,7 @@ use crate::{
 use futures::StreamExt;
 use isakoso_diagnostics::redact_text;
 use isakoso_domain::{
-    AiAuthMode, AiConnectionTestResult, AiEndpointClass, AiModelInfo, AiModelsResult,
+    AiAnswerEnd, AiAuthMode, AiConnectionTestResult, AiEndpointClass, AiModelInfo, AiModelsResult,
     AiProviderProfile, AiProxyMode, AiTokenUsage, RequestState,
 };
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
@@ -44,7 +44,7 @@ pub struct StreamCompletionOutcome {
     pub full_reasoning: String,
     pub usage: Option<AiTokenUsage>,
     pub structured_mode_used: String,
-    pub truncated: bool,
+    pub end: AiAnswerEnd,
     pub duration_ms: u64,
 }
 
@@ -775,7 +775,8 @@ impl OpenAiCompatProvider {
         let mut full_text = String::new();
         let mut full_reasoning = String::new();
         let mut final_usage: Option<AiTokenUsage> = None;
-        let mut truncated = false;
+        let mut end = AiAnswerEnd::Interrupted;
+        let mut stated_end = false;
 
         let mut stream = resp.bytes_stream();
         let total_deadline = tokio::time::Instant::now() + TOTAL_STREAM_TIMEOUT;
@@ -821,8 +822,12 @@ impl OpenAiCompatProvider {
                         if let Some(u) = usage {
                             final_usage = Some(u);
                         }
-                        if finish_reason.as_deref() == Some("length") {
-                            truncated = true;
+                        if let Some(reason) = finish_reason {
+                            let stated = answer_end(&reason);
+                            if !stated_end || stated != AiAnswerEnd::Finished {
+                                end = stated;
+                            }
+                            stated_end = true;
                         }
                         if let Some(ref c) = content {
                             full_text.push_str(c);
@@ -837,7 +842,12 @@ impl OpenAiCompatProvider {
                             });
                         }
                     }
-                    SseParsedEvent::Done => break 'answer,
+                    SseParsedEvent::Done => {
+                        if !stated_end {
+                            end = AiAnswerEnd::Finished;
+                        }
+                        break 'answer;
+                    }
                 }
             }
 
@@ -848,7 +858,8 @@ impl OpenAiCompatProvider {
 
         if full_text.trim().is_empty() {
             return Err(AiError::NoAnswer {
-                output_limit: truncated.then(|| output_token_limit(profile)),
+                end,
+                output_limit: output_token_limit(profile),
             });
         }
         Ok(StreamCompletionOutcome {
@@ -856,9 +867,26 @@ impl OpenAiCompatProvider {
             full_reasoning,
             usage: final_usage,
             structured_mode_used: used_tier.as_str().to_string(),
-            truncated,
+            end,
             duration_ms: started.elapsed().as_millis() as u64,
         })
+    }
+}
+
+/// What a `finish_reason` says about the answer.
+fn answer_end(reason: &str) -> AiAnswerEnd {
+    let reason = reason.to_ascii_lowercase();
+    if reason.starts_with("content_filter") {
+        return AiAnswerEnd::ContentFilter;
+    }
+    match reason.as_str() {
+        "length" | "max_tokens" | "model_length" => AiAnswerEnd::TokenLimit,
+        "safety" | "recitation" | "prohibited_content" | "blocklist" => AiAnswerEnd::ContentFilter,
+        // The app offers no tools, so a tool call is never an answer
+        "error" | "abort" | "tool_calls" | "function_call" | "insufficient_system_resource" => {
+            AiAnswerEnd::Interrupted
+        }
+        _ => AiAnswerEnd::Finished,
     }
 }
 
@@ -1326,7 +1354,7 @@ mod tests {
         };
 
         let partial = ask("partial").await.unwrap();
-        assert!(partial.truncated);
+        assert_eq!(partial.end, AiAnswerEnd::TokenLimit);
         assert_eq!(partial.full_text, "The pod is heal");
 
         let detail = ask("only-reasoning").await.unwrap_err().to_error_detail();
@@ -1334,8 +1362,30 @@ mod tests {
         assert!(detail.message.contains("512"), "{}", detail.message);
 
         let blank = ask("blank").await.unwrap_err();
-        assert!(matches!(blank, AiError::NoAnswer { output_limit: None }));
+        assert_eq!(
+            blank.to_error_detail().message,
+            "The model finished without giving an answer."
+        );
         server_handle.abort();
+    }
+
+    #[test]
+    fn finish_reasons_say_whether_the_answer_is_complete() {
+        for (reason, end) in [
+            ("stop", AiAnswerEnd::Finished),
+            ("end_turn", AiAnswerEnd::Finished),
+            ("eos_token", AiAnswerEnd::Finished),
+            ("length", AiAnswerEnd::TokenLimit),
+            ("MAX_TOKENS", AiAnswerEnd::TokenLimit),
+            ("content_filter", AiAnswerEnd::ContentFilter),
+            ("content_filter: RECITATION", AiAnswerEnd::ContentFilter),
+            ("PROHIBITED_CONTENT", AiAnswerEnd::ContentFilter),
+            ("tool_calls", AiAnswerEnd::Interrupted),
+            ("error", AiAnswerEnd::Interrupted),
+            ("abort", AiAnswerEnd::Interrupted),
+        ] {
+            assert_eq!(answer_end(reason), end, "{reason}");
+        }
     }
 
     #[test]

@@ -16,6 +16,7 @@ pub enum SseParsedEvent {
         usage: Option<AiTokenUsage>,
         finish_reason: Option<String>,
     },
+    /// The server said that the answer is done. The end of the stream alone does not say that.
     Done,
 }
 
@@ -149,10 +150,10 @@ impl SseParser {
         {
             events.push(ev);
         }
-        if !self.done {
-            self.done = true;
+        if !self.done && !self.saw_any_sse_frame {
             events.push(SseParsedEvent::Done);
         }
+        self.done = true;
         Ok(events)
     }
 
@@ -273,6 +274,7 @@ pub fn parse_openai_json_payload(raw: &str) -> Result<Option<SseParsedEvent>, Ai
         finish_reason = c
             .get("finish_reason")
             .and_then(Value::as_str)
+            .filter(|reason| !reason.is_empty())
             .map(String::from);
 
         // Streaming delta or non-SSE complete message (NEVER deserialize tool_calls/function_call)
@@ -408,7 +410,8 @@ mod tests {
             .unwrap();
         assert_eq!(evs.len(), 1);
         let tail = p1.finish().unwrap();
-        assert!(matches!(tail.last(), Some(SseParsedEvent::Done)));
+        assert!(tail.is_empty());
+        assert!(p1.is_done());
 
         let mut p2 = SseParser::new();
         let body = br#"{"choices":[{"message":{"content":"plain json response"},"finish_reason":"stop"}]}"#;

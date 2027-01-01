@@ -4976,19 +4976,15 @@ mod tests {
         assert_eq!(sent.unwrap_err().code, "AI_ENDPOINT_CHANGED");
     }
 
-    #[tokio::test]
-    async fn ai_answer_cut_off_at_the_output_limit_is_recorded_as_partial() {
-        use isakoso_domain::AiStreamPayload;
+    /// Sends a prompt to a server that answers with `body`, and returns the final event and the
+    /// recorded activity.
+    async fn ask_ai(body: &'static str) -> (isakoso_domain::AiStreamPayload, ActivityEntry) {
         use tokio::io::AsyncWriteExt;
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/v1", listener.local_addr().unwrap());
         tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
-            let body = concat!(
-                r#"data: {"choices":[{"delta":{"content":"The pod is heal"},"finish_reason":"length"}]}"#,
-                "\n\ndata: [DONE]\n\n"
-            );
             let head = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n",
                 body.len()
@@ -5017,18 +5013,82 @@ mod tests {
         while let Some(event) = received.recv().await {
             last = Some(event);
         }
-        assert!(
-            matches!(
-                last,
-                Some(AiStreamPayload::Completed {
-                    truncated: true,
-                    ..
-                })
+        let activity = engine.list_activity(Some(ctx.as_str()), 1).remove(0);
+        (last.unwrap(), activity)
+    }
+
+    #[tokio::test]
+    async fn only_a_finished_ai_answer_is_recorded_as_succeeded() {
+        use isakoso_domain::{AiAnswerEnd, AiStreamPayload};
+        for (body, outcome, expected) in [
+            (
+                "data: {\"choices\":[{\"delta\":{\"content\":\"The pod is\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "succeeded",
+                AiAnswerEnd::Finished,
             ),
-            "{last:?}"
-        );
-        let activity = engine.list_activity(Some(ctx.as_str()), 1);
-        assert_eq!(activity[0].outcome, "partial");
-        assert!(activity[0].error_message.is_some());
+            (
+                "data: {\"choices\":[{\"delta\":{\"content\":\"The pod is\"}}]}\n\ndata: [DONE]\n\n",
+                "succeeded",
+                AiAnswerEnd::Finished,
+            ),
+            (
+                "data: {\"choices\":[{\"delta\":{\"content\":\"The pod is\"},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n",
+                "partial",
+                AiAnswerEnd::TokenLimit,
+            ),
+            (
+                "data: {\"choices\":[{\"delta\":{\"content\":\"The pod is\"},\"finish_reason\":\"content_filter\"}]}\n\ndata: [DONE]\n\n",
+                "partial",
+                AiAnswerEnd::ContentFilter,
+            ),
+            (
+                "data: {\"choices\":[{\"delta\":{\"content\":\"The pod is\"},\"finish_reason\":\"length\"}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                "partial",
+                AiAnswerEnd::TokenLimit,
+            ),
+            (
+                "data: {\"choices\":[{\"delta\":{\"content\":\"The pod is\"},\"finish_reason\":\"\"}]}\n\ndata: [DONE]",
+                "succeeded",
+                AiAnswerEnd::Finished,
+            ),
+            // A plain JSON reply is complete if it can be parsed
+            (
+                "{\"choices\":[{\"message\":{\"content\":\"The pod is\"}}]}\n",
+                "succeeded",
+                AiAnswerEnd::Finished,
+            ),
+            // The connection closes before the server says that it is done
+            (
+                "data: {\"choices\":[{\"delta\":{\"content\":\"The pod is\"}}]}\n\n",
+                "partial",
+                AiAnswerEnd::Interrupted,
+            ),
+        ] {
+            let (last, activity) = ask_ai(body).await;
+            assert!(
+                matches!(last, AiStreamPayload::Completed { end, .. } if end == expected),
+                "{last:?}"
+            );
+            assert_eq!(activity.outcome, outcome, "{body}");
+            assert_eq!(activity.error_message.is_some(), outcome == "partial");
+        }
+    }
+
+    #[tokio::test]
+    async fn blocked_or_interrupted_ai_answers_without_text_say_why() {
+        for (body, reason) in [
+            (
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\ndata: [DONE]\n\n",
+                "content filter",
+            ),
+            (": waiting\n\n", "stopped before"),
+        ] {
+            let (last, activity) = ask_ai(body).await;
+            let isakoso_domain::AiStreamPayload::Error { error, .. } = last else {
+                panic!("{last:?}");
+            };
+            assert!(error.message.contains(reason), "{}", error.message);
+            assert_eq!(activity.outcome, "failed");
+        }
     }
 }
