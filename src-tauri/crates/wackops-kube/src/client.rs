@@ -13,7 +13,7 @@ use k8s_openapi::api::core::v1::{Event, Namespace, Pod, Secret};
 use kube::Client;
 use kube::api::{
     Api, DeleteParams, DynamicObject, ListParams, LogParams, Patch, PatchParams, PostParams,
-    Preconditions,
+    Preconditions, ValidationDirective,
 };
 use kube::discovery::{ApiCapabilities, ApiGroup, ApiResource, Discovery, Scope};
 use serde_json::{Value, json};
@@ -703,6 +703,8 @@ pub async fn preview_mutation(
     let mut target = req.target.clone();
     let mut live = None;
     let mut after = None;
+    // The YAML asks for a change, but the cluster would leave the object as it is
+    let mut keeps_all = false;
     let now = Utc::now().to_rfc3339();
     let summary;
 
@@ -926,23 +928,14 @@ pub async fn preview_mutation(
             }
         }
         MutationKind::CreateYaml => {
-            let parsed = parse_yaml_of(req, namespaced)?;
+            let parsed = without_server_fields(&parse_yaml_of(req, namespaced)?);
             summary = format!("Create YAML for {} '{}'", req.target.kind, req.target.name);
             impact_lines.push("Creates a new object from this YAML.".into());
             diff_lines = diff_json_values("", &json!({}), &parsed);
             security_warnings = lint_k8s_security_risks(&req.target.kind, None, &parsed);
-            let dyn_obj: DynamicObject = serde_json::from_value(parsed).map_err(|e| {
-                KubeError::InvalidInput(format!("Invalid Kubernetes manifest: {e}"))
-            })?;
-            api.create(
-                &PostParams {
-                    dry_run: true,
-                    ..Default::default()
-                },
-                &dyn_obj,
-            )
-            .await
-            .map(|_| "Server-side dry-run create passed.".to_string())
+            create_object(client, &api, &parsed, true)
+                .await
+                .map(|_| "Server-side dry-run create passed.".to_string())
             .map_err(KubeError::from_kube)
         }
         MutationKind::ApplyYaml | MutationKind::PatchYaml => {
@@ -984,20 +977,19 @@ pub async fn preview_mutation(
                 Ok(object) => {
                     let result = serde_json::to_value(&object).unwrap_or_default();
                     diff_lines = diff_json_values("", &current, &result);
-                    if !partial {
-                        impact_lines.extend(kept_fields_note(&asked_lines, &diff_lines));
-                    }
+                    impact_lines.extend(kept_fields_note(&current, &asked, &result));
                     is_noop = diff_lines.is_empty();
+                    keeps_all = is_noop && !asked_lines.is_empty();
                     let verb = if partial { "change" } else { "apply" };
                     (result, Ok(format!("Server-side dry-run {verb} passed.")))
                 }
                 Err(e) => {
                     diff_lines = asked_lines;
-                    (asked, Err(KubeError::from_kube(e)))
+                    (asked.clone(), Err(KubeError::from_kube(e)))
                 }
             };
             security_warnings = lint_k8s_security_risks(&req.target.kind, Some(&current), &result);
-            after = Some(result);
+            after = Some(if keeps_all { asked } else { result });
             outcome
         }
         MutationKind::RolloutUndo => {
@@ -1016,6 +1008,13 @@ pub async fn preview_mutation(
     let change_rejected = matches!(&dry_run_result, Err(e) if e.rejects_change(may_write));
     let (dry_run_passed, dry_run_message) = match dry_run_result {
         Ok(msg) => (true, msg),
+        Err(e)
+            if req.mutation_kind == MutationKind::PatchYaml
+                && e.to_string().contains("object has been modified") =>
+        {
+            let message = "The object changed while this preview was made. Refresh the preview.";
+            (false, message.to_string())
+        }
         // The YAML carries the version it was loaded at, so refreshing the preview cannot fix this
         Err(e) if e.to_string().contains("object has been modified") => (
             false,
@@ -1031,7 +1030,12 @@ pub async fn preview_mutation(
         .requires_typed_confirmation(&req.target.kind, req.desired_replicas)
         || !security_warnings.is_empty();
 
-    let blocked_reason = if is_noop {
+    let blocked_reason = if keeps_all {
+        Some(
+            "The cluster would leave the object as it is, so there is nothing to apply."
+                .to_string(),
+        )
+    } else if is_noop {
         Some("No-op change: target already matches requested state.".to_string())
     } else if !write_mode_active {
         Some(
@@ -1052,7 +1056,7 @@ pub async fn preview_mutation(
         let patch = build_git_patch(&live, after.as_ref(), &object_summary, req, &summary, &now);
         (object_summary.gitops_owner(), patch.ok())
     });
-    let git_patch = git_patch.filter(|_| !is_noop).map(|patch| {
+    let git_patch = git_patch.filter(|_| !is_noop || keeps_all).map(|patch| {
         if change_rejected {
             with_rejection(patch)
         } else {
@@ -1210,12 +1214,8 @@ pub async fn execute_mutation(
             res.metadata.resource_version
         }
         MutationKind::CreateYaml => {
-            let parsed = parse_yaml_of(req, namespaced)?;
-            let dyn_obj: DynamicObject = serde_json::from_value(parsed).map_err(|e| {
-                KubeError::InvalidInput(format!("Invalid Kubernetes manifest: {e}"))
-            })?;
-            let res = api
-                .create(&PostParams::default(), &dyn_obj)
+            let object = without_server_fields(&parse_yaml_of(req, namespaced)?);
+            let res = create_object(client, &api, &object, false)
                 .await
                 .map_err(KubeError::from_kube)?;
             res.metadata.resource_version
@@ -1277,7 +1277,13 @@ fn parse_yaml_of(req: &MutationRequest, namespaced: bool) -> Result<Value, KubeE
 /// The AI only sees placeholders for hidden values. They must not replace the real ones.
 pub fn refuse_placeholders(yaml: &Value) -> Result<(), KubeError> {
     fn find(path: &str, value: &Value) -> Option<String> {
+        // Without quotes, YAML reads the brackets of a placeholder as a list
+        let unquoted = |item: &Value| {
+            let text = item.as_str().map(|text| format!("[{text}]"));
+            text.is_some_and(|text| wackops_diagnostics::has_placeholder(&text))
+        };
         match value {
+            Value::Array(items) if items.iter().any(unquoted) => Some(path.to_string()),
             Value::String(text) => {
                 wackops_diagnostics::has_placeholder(text).then(|| path.to_string())
             }
@@ -1294,7 +1300,7 @@ pub fn refuse_placeholders(yaml: &Value) -> Result<(), KubeError> {
     }
     find("", yaml).map_or(Ok(()), |path| {
         Err(KubeError::InvalidInput(format!(
-            "{path} has a placeholder instead of the real value, which the AI did not see. Open the YAML in the editor, and enter the value or remove the field."
+            "{path} has a placeholder instead of the real value, because WackOps hides it from the AI. Ask for a draft without this field, or make the change yourself."
         )))
     })
 }
@@ -1308,7 +1314,28 @@ pub fn partial_change(yaml: &Value, target: &ResourceRef) -> Value {
     change
 }
 
-/// Changes only the fields in `changes`. Built-in kinds merge lists like the containers by name.
+/// Creates an object. Unlike `Api::create`, it fails if the object has unknown fields, which the
+/// cluster would drop without an error.
+async fn create_object(
+    client: &Client,
+    api: &Api<DynamicObject>,
+    object: &Value,
+    dry_run: bool,
+) -> Result<DynamicObject, kube::Error> {
+    let url = format!(
+        "{}?fieldValidation=Strict&fieldManager={FIELD_MANAGER}{}",
+        api.resource_url(),
+        if dry_run { "&dryRun=All" } else { "" }
+    );
+    let body = serde_json::to_vec(object).map_err(kube::Error::SerdeError)?;
+    let request = http::Request::post(url)
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .body(body)
+        .map_err(kube::Error::HttpError)?;
+    client.request(request).await
+}
+
+/// Changes only the fields in `changes`, and fails if one is unknown. Built-in kinds merge lists like the containers by name.
 /// Custom resources cannot do that, so there a list replaces the whole one.
 async fn patch_fields(
     api: &Api<DynamicObject>,
@@ -1318,6 +1345,8 @@ async fn patch_fields(
 ) -> Result<DynamicObject, kube::Error> {
     let params = PatchParams {
         dry_run,
+        field_manager: Some(FIELD_MANAGER.into()),
+        field_validation: Some(ValidationDirective::Strict),
         ..Default::default()
     };
     match api.patch(name, &params, &Patch::Strategic(changes)).await {
@@ -1360,31 +1389,69 @@ pub fn merge_partial(live: &Value, changes: &Value) -> Value {
     }
 }
 
-/// Names fields that the YAML leaves out and that stay all the same.
-fn kept_fields_note(asked: &[SemanticDiffLine], real: &[SemanticDiffLine]) -> Option<String> {
+/// Names the fields that the YAML leaves out and that stay all the same.
+fn kept_fields_note(live: &Value, asked: &Value, result: &Value) -> Option<String> {
     const SHOWN: usize = 5;
-    let changes = |path: &str| {
-        let mut real = real.iter();
-        real.any(|line| {
-            let rest = line.path.strip_prefix(path);
-            rest.is_some_and(|r| r.is_empty() || r.starts_with(['.', '[']))
-        })
-    };
-    let kept: Vec<&str> = asked
-        .iter()
-        .filter(|line| line.kind == DiffLineKind::Removed && !changes(&line.path))
-        .map(|line| line.path.as_str())
-        .collect();
+    let mut kept = Vec::new();
+    find_kept_fields("", live, asked, result, &mut kept);
     let more = match kept.len().saturating_sub(SHOWN) {
         0 => String::new(),
         more => format!(" and {more} more"),
     };
     (!kept.is_empty()).then(|| {
         format!(
-            "The cluster keeps fields that this YAML leaves out, because WackOps did not set them: {}{more}.",
+            "The cluster keeps fields that this YAML removes, because something else sets them too or they have a default: {}{more}.",
             kept[..kept.len().min(SHOWN)].join(", ")
         )
     })
+}
+
+/// Finds list entries by name, because their position changes if one is removed.
+fn find_kept_fields(
+    path: &str,
+    live: &Value,
+    asked: &Value,
+    result: &Value,
+    kept: &mut Vec<String>,
+) {
+    let mut compare =
+        |path: String, live: &Value, asked: Option<&Value>, result: Option<&Value>| match (
+            asked, result,
+        ) {
+            _ if is_ignored_k8s_diff_field(&path) => {}
+            (None, Some(result)) if result == live => kept.push(path),
+            (asked, Some(result)) => {
+                let asked = asked.unwrap_or(&Value::Null);
+                find_kept_fields(&path, live, asked, result, kept);
+            }
+            (_, None) => {}
+        };
+    match live {
+        Value::Object(fields) => {
+            for (key, field) in fields {
+                compare(join_path(path, key), field, asked.get(key), result.get(key));
+            }
+        }
+        Value::Array(entries) => {
+            for (i, entry) in entries.iter().enumerate() {
+                let name = entry["name"].as_str();
+                let same = |list: &Value| -> Option<Value> {
+                    let mut list = list.as_array()?.iter();
+                    list.find(|other| match name {
+                        Some(name) => other["name"] == name,
+                        None => *other == entry,
+                    })
+                    .cloned()
+                };
+                let path = match name {
+                    Some(name) => format!("{path}[{name}]"),
+                    None => format!("{path}[{i}]"),
+                };
+                compare(path, entry, same(asked).as_ref(), same(result).as_ref());
+            }
+        }
+        _ => {}
+    }
 }
 
 pub fn parse_single_yaml_document(yaml_str: &str) -> Result<Value, KubeError> {
@@ -2349,8 +2416,10 @@ mod tests {
         let writes = writes.lock().unwrap();
         let (dry_run, real) = (&writes[0], &writes[1]);
         assert!(dry_run.1.contains("dryRun=All") && !real.1.contains("dryRun"));
-        for (method, _, content_type, body) in [dry_run, real] {
+        for (method, query, content_type, body) in [dry_run, real] {
             assert_eq!(method, "PATCH");
+            // Otherwise the cluster drops a misspelled field without an error
+            assert!(query.contains("fieldValidation=Strict"), "{query}");
             assert!(content_type.contains("strategic-merge-patch"));
             // For the version that the preview read, and without what only Kubernetes sets
             assert_eq!(
@@ -2366,15 +2435,25 @@ mod tests {
     async fn a_partial_yaml_creates_an_object_that_does_not_exist() {
         let role = json!({
             "apiVersion": "rbac.authorization.k8s.io/v1", "kind": "Role",
-            "metadata": { "name": "app", "namespace": "default" }, "rules": []
+            "metadata": { "name": "app", "namespace": "default", "resourceVersion": "7" }, "rules": []
         });
         let (client, writes) = server_with(None, true, role.clone());
-        let req = yaml_change(MutationKind::PatchYaml, &role);
+        let mut req = yaml_change(MutationKind::PatchYaml, &role);
         let preview = preview_mutation(&client, &req, true, true).await.unwrap();
         assert_eq!(preview.mutation_kind, MutationKind::CreateYaml);
         assert!(preview.summary.starts_with("Create"), "{}", preview.summary);
         assert!(preview.can_execute);
-        assert_eq!(writes.lock().unwrap()[0].0, "POST");
+        req.mutation_kind = preview.mutation_kind;
+        execute_mutation(&client, &req, true).await.unwrap();
+        let writes = writes.lock().unwrap();
+        assert!(writes[0].1.contains("dryRun=All") && !writes[1].1.contains("dryRun"));
+        for (method, query, _, body) in writes.iter() {
+            assert_eq!(method, "POST");
+            assert!(query.contains("fieldValidation=Strict"), "{query}");
+            // The cluster refuses a new object that has a version
+            let metadata = json!({ "name": "app", "namespace": "default" });
+            assert_eq!(body["metadata"], metadata);
+        }
     }
 
     #[tokio::test]
@@ -2410,7 +2489,14 @@ mod tests {
 
     #[tokio::test]
     async fn a_hidden_value_never_replaces_the_real_one() {
-        for hidden in ["[REDACTED_ENV_VALUE]", "http://[IP_2]:80", "<MASKED>"] {
+        // Without quotes, YAML makes a list of a placeholder
+        let unquoted = json!(["HOST_1"]);
+        for hidden in [
+            json!("[REDACTED_ENV_VALUE]"),
+            json!("http://[IP_2]:80"),
+            json!("<MASKED>"),
+            unquoted,
+        ] {
             let partial = json!({
                 "apiVersion": "apps/v1", "kind": "Deployment", "metadata": { "name": "app" },
                 "spec": { "template": { "spec": { "containers": [
@@ -2430,25 +2516,54 @@ mod tests {
 
     #[tokio::test]
     async fn an_edited_yaml_shows_what_the_cluster_really_removes() {
-        // Without `replicas` and the proxy. The cluster only lets go of the proxy.
+        // Without `replicas` and the first container. The cluster only lets go of the container.
         let mut edited = live_deployment();
         edited["spec"].as_object_mut().unwrap().remove("replicas");
         let containers = &mut edited["spec"]["template"]["spec"]["containers"];
-        containers.as_array_mut().unwrap().truncate(1);
+        containers.as_array_mut().unwrap().remove(0);
         let mut result = edited.clone();
         result["spec"]["replicas"] = json!(2);
         let (client, _) = server_with(Some(live_deployment()), true, result);
         let req = yaml_change(MutationKind::ApplyYaml, &edited);
         let preview = preview_mutation(&client, &req, true, true).await.unwrap();
-        let [line] = preview.diff_lines.as_slice() else {
-            panic!("{:?}", shown(&preview))
-        };
-        assert_eq!(line.path, "spec.template.spec.containers[1]");
+        let mut paths = preview.diff_lines.iter().map(|line| &line.path);
+        assert!(paths.all(|path| path.starts_with("spec.template.spec.containers[")));
         let note = preview.impact_lines.last().unwrap();
         assert!(
             note.contains("keeps fields") && note.ends_with(": spec.replicas."),
             "{note}"
         );
+
+        // The other way round, it is the container that stays
+        let mut result = live_deployment();
+        result["spec"].as_object_mut().unwrap().remove("replicas");
+        let (client, _) = server_with(Some(live_deployment()), true, result);
+        let preview = preview_mutation(&client, &req, true, true).await.unwrap();
+        let note = preview.impact_lines.last().unwrap();
+        assert!(
+            note.ends_with(": spec.template.spec.containers[api]."),
+            "{note}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_removal_that_the_cluster_ignores_can_still_go_to_git() {
+        let mut edited = live_deployment();
+        edited["spec"].as_object_mut().unwrap().remove("replicas");
+        let (client, _) = server_with(Some(live_deployment()), true, live_deployment());
+        let req = yaml_change(MutationKind::ApplyYaml, &edited);
+        let preview = preview_mutation(&client, &req, true, true).await.unwrap();
+        assert!(!preview.can_execute && preview.diff_lines.is_empty());
+        let reason = preview.blocked_reason.unwrap();
+        assert!(reason.contains("leave the object as it is"), "{reason}");
+        let patch = preview.git_patch.unwrap().json_patch;
+        assert!(patch.contains("/spec/replicas"), "{patch}");
+
+        // Nothing to do at all
+        let same = yaml_change(MutationKind::ApplyYaml, &live_deployment());
+        let preview = preview_mutation(&client, &same, true, true).await.unwrap();
+        assert!(preview.blocked_reason.unwrap().contains("already matches"));
+        assert!(preview.git_patch.is_none());
     }
 
     #[test]

@@ -238,6 +238,7 @@ export function YamlViewer({
   const toggleEdit = () => {
     if (!editing) {
       setDraft(yaml);
+      setDraftAttribution(null);
       setEditing(true);
     } else {
       setEditing(false);

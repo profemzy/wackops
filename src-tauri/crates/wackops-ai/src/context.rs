@@ -509,7 +509,7 @@ fn build_system_prompt(task_kind: AiTaskKind, nonce: &str) -> String {
          {task_focus}\n\n\
          RESPONSE FORMAT:\n\
          Markdown with these headings, in this order, and only those that have content: ### Verdict, ### Cause, ### Fix, ### Verify, ### Also worth fixing. Answer a simple question in a few sentences or bullets without headings.\n\
-         Commands go in ```bash blocks and only read (kubectl get, describe, logs, top, events). Changes go in ```yaml blocks with apiVersion, kind, metadata.name and metadata.namespace. Describe a rollback, restart or scaling in words. A Pod that a workload owns is changed through that workload.\n\
+         Commands go in ```bash blocks and only read (kubectl get, describe, logs, top, events). Changes go in ```yaml blocks with apiVersion, kind, metadata.name and metadata.namespace, plus only the fields to change. List entries keep their name, and null removes a field. Never write a placeholder such as [REDACTED]. Describe a rollback, restart or scaling in words. A Pod that a workload owns is changed through that workload.\n\
          If the caller requests JSON schema / json_object output, return a JSON object with fields: summary (string, the verdict), rootCauseHypotheses (string[], empty if there is no problem), recommendedChecks (string[]), markdown (string, the whole answer in the format above), and optional drafts (array of {{kind: 'scale'|'restart'|'applyYamlPatch'|'createYaml'|'diagnosticExec', title, rationale, desiredReplicas?, yamlContent?, command?}})."
     )
 }

@@ -1333,7 +1333,7 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
     const previewYaml = () => fireEvent.click(screen.getByRole('button', { name: 'Preview YAML apply' }));
     previewYaml();
     expect(preview.mock.lastCall![0]).toMatchObject({ mutationKind: 'patchYaml', yamlContent: 'name: first-patched' });
-    fireEvent.click(screen.getByRole('button', { name: 'Cancel edit' }));
+    fireEvent.click(screen.getByRole('button', { name: 'View' }));
     fireEvent.click(screen.getByRole('button', { name: 'Edit YAML' }));
     fireEvent.change(screen.getByLabelText('YAML manifest editor'), { target: { value: 'name: mine' } });
     previewYaml();
