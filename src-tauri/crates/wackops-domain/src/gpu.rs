@@ -29,6 +29,8 @@ pub struct PodGpuFacts {
     pub requests: GpuCounts,
     /// The Pod ended, so it no longer holds its GPUs.
     pub finished: bool,
+    /// What the Pod itself reports. Its containers can still look ready after their node died.
+    pub ready: bool,
     pub runtime_class: Option<String>,
     /// Name of the AI server that the Pod runs, such as vLLM.
     pub server: Option<String>,

@@ -51,6 +51,7 @@ pub fn pod_facts(data: &Value) -> GpuFacts {
     GpuFacts::Pod(PodGpuFacts {
         requests: pod_requests(data),
         finished: matches!(text("/status/phase"), Some("Succeeded" | "Failed")),
+        ready: condition(data, "Ready").and_then(|c| c.get("status")?.as_str()) == Some("True"),
         runtime_class: text("/spec/runtimeClassName").map(String::from),
         server: server.map(String::from),
         start: start_steps(data, server.is_some()),

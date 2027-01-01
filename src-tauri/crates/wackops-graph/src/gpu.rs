@@ -91,7 +91,9 @@ fn gpu_total(counts: &GpuCounts) -> i64 {
 }
 
 fn is_ready(pod: &ResourceSummary) -> bool {
-    pod.status_label == "Running" && pod.health == HealthStatus::Healthy
+    pod.status_label == "Running"
+        && pod.health == HealthStatus::Healthy
+        && active_pod(pod).is_some_and(|facts| facts.ready)
 }
 
 fn node_slots(node: &ResourceSummary, pods: PodsRead<'_>) -> Vec<GpuSlots> {
@@ -396,13 +398,21 @@ fn service_row(service: &ResourceSummary, pods: Option<&[ResourceSummary]>) -> G
     }
 }
 
-/// A container failed, or runs again after it ended and is not ready yet.
+/// A container failed, or runs again after it ended and is not ready yet, or the Pod was ready before.
 fn is_failing(pod: &ResourceSummary) -> bool {
     pod.health == HealthStatus::Danger
         || pod
             .containers
             .iter()
             .any(|c| !c.ready && c.last_termination.is_some())
+        || active_pod(pod).is_some_and(|facts| facts.start.iter().any(went_wrong))
+}
+
+fn went_wrong(step: &StartStep) -> bool {
+    matches!(
+        step.state,
+        StartStepState::Failed | StartStepState::LostReady
+    )
 }
 
 fn is_starting(facts: &PodGpuFacts) -> bool {
@@ -446,14 +456,8 @@ fn summarize_pods(pods: &[(&ResourceSummary, &PodGpuFacts)]) -> WorkloadPods {
     }
 }
 
-/// How far a start is from done. A failed step matters most.
+/// How far a start is from done. A step that went wrong matters most.
 fn trouble(start: &[StartStep]) -> (bool, usize) {
-    let is = |state| move |step: &&StartStep| step.state == state;
-    (
-        start.iter().any(|s| is(StartStepState::Failed)(&s)),
-        start
-            .iter()
-            .filter(|s| !is(StartStepState::Done)(s))
-            .count(),
-    )
+    let open = start.iter().filter(|s| s.state != StartStepState::Done);
+    (start.iter().any(went_wrong), open.count())
 }

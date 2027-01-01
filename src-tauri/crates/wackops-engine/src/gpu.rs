@@ -729,6 +729,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pods_on_a_dead_node_do_not_count_as_ready() {
+        // The node no longer reports, so the containers keep their last state
+        let mut lost = predictor("chat", "gpu-1");
+        lost["status"]["conditions"][0]["status"] = json!("False");
+        let overview = Cluster {
+            nodes: vec![node("gpu-1", json!({ "nvidia.com/gpu": "1" }), json!({}))],
+            pods: vec![lost],
+            ..Default::default()
+        }
+        .overview()
+        .await;
+        assert!(!overview.nodes[0].pods[0].ready);
+        assert_eq!(overview.workloads[0].pods.as_ref().unwrap().ready, 0);
+    }
+
+    #[tokio::test]
     async fn shares_and_partitions_do_not_count_as_free_gpus() {
         let overview = Cluster {
             nodes: vec![
@@ -898,6 +914,17 @@ mod tests {
         let mut broke = loading("broke", json!({}));
         broke["status"]["conditions"][0]["lastTransitionTime"] =
             json!((chrono::Utc::now() - chrono::Duration::seconds(10)).to_rfc3339());
+        // Next to the one that broke, one replica loads and one still copies its files
+        let sibling = |mut pod: Value, name: &str| {
+            pod["metadata"]["name"] = json!(name);
+            pod["metadata"]["uid"] = json!(name);
+            pod
+        };
+        let broke_loading = sibling(loading("broke", json!({})), "broke-predictor-1");
+        let mut broke_copying = sibling(loading("broke", json!({})), "broke-predictor-2");
+        let started = broke_copying["status"]["containerStatuses"][0]["state"].clone();
+        broke_copying["status"]["initContainerStatuses"] = json!([{ "name": "stage-model-artifact", "ready": false, "restartCount": 0, "state": started }]);
+        broke_copying["status"]["containerStatuses"] = json!([]);
         let mut ready_sibling = predictor("scaling", "gpu-1");
         ready_sibling["metadata"]["name"] = json!("scaling-predictor-1");
         ready_sibling["metadata"]["uid"] = json!("pod-scaling-1");
@@ -914,6 +941,8 @@ mod tests {
                 loading("mixed", json!({})),
                 failed_sibling,
                 broke,
+                broke_loading,
+                broke_copying,
                 loading("scaling", json!({})),
                 ready_sibling,
             ],
