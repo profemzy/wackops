@@ -1340,6 +1340,56 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
     expect(sendSpy).toHaveBeenCalledTimes(2);
   });
 
+  it('keeps the conversation on a retry, and asks the shown question after a cancelled one', async () => {
+    const sent: PrepareAiPromptRequest[] = [];
+    setApiClientForTesting(
+      buildMinimalMockApi({
+        prepareAiPrompt: async (req: PrepareAiPromptRequest) => {
+          sent.push(req);
+          return { ...req, manifestId: 'm', egressPolicy: 'allow' } as unknown as PreparedPromptManifest;
+        },
+        sendAiPrompt: async (_id: string, onEvent: (event: AiStreamEnvelope) => void) => {
+          const result = { summary: '', citations: [], drafts: [], followUps: [], rawMarkdown: 'Down.' };
+          const payload = { type: 'completed', result, usage: null, durationMs: 1, end: 'finished' };
+          onEvent({ streamId: 's', contextId: 'ctx-a', generation: 5, payload } as unknown as AiStreamEnvelope);
+          return 's';
+        },
+      }),
+    );
+    const { result } = renderHook(() => useAiSession('ctx-a', 5));
+    const ask = (userPrompt: string) => async () => ({
+      request: { contextId: 'ctx-a', generation: 5, taskKind: 'askQuestion' as const, userPrompt, attachments: [] },
+      question: userPrompt,
+      gaps: [],
+    });
+    const session = () => result.current;
+    await act(async () => void (await session().prepare(ask('First?'))));
+
+    let fails = true;
+    const unsteady = async () => {
+      if (fails) throw new Error('offline');
+      return ask('Second?')();
+    };
+    await act(async () => void (await session().prepare(unsteady, { mode: 'followUp' })));
+    expect(session().state.errorDetail).not.toBeNull();
+    fails = false;
+    await act(() => session().regenerate());
+    const turns = [{ question: 'First?', answer: 'Down.' }];
+    expect(sent[1]).toMatchObject({ userPrompt: 'Second?', attachments: [{ kind: 'conversation', turns }] });
+
+    // Two clicks before the view changes
+    const never = () => new Promise<never>(() => {});
+    await act(async () => {
+      void session().prepare(never, { mode: 'followUp' });
+      void session().prepare(never, { mode: 'followUp' });
+    });
+    await act(() => session().cancelQuestion());
+    expect(session().state).toMatchObject({ question: 'Second?', preparing: false });
+    await act(async () => void session().regenerate());
+    expect(sent).toHaveLength(3);
+    expect(sent[2]).toEqual(sent[1]);
+  });
+
   it('says before sending which names and addresses the AI server will see', () => {
     const manifest = {
       egressPolicy: 'ask',

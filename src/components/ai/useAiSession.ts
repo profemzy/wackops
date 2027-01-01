@@ -121,7 +121,7 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
   const runSeqRef = useRef(0);
   const stateRef = useRef(state);
   /** The last answer and its request, which come back if the next question is cancelled. */
-  const answeredRef = useRef<{ state: AiSessionState; request: PrepareAiPromptRequest | null } | null>(null);
+  const answeredRef = useRef<{ state: AiSessionState; request: PrepareAiPromptRequest } | null>(null);
   /** The user's choice to hide names and addresses holds for the whole conversation. */
   const scrubRef = useRef<boolean | null | undefined>(undefined);
   stateRef.current = state;
@@ -270,7 +270,8 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
     ) => {
       const seq = ++runSeqRef.current;
       const before = stateRef.current;
-      if (answerOf(before)) {
+      // Without a request, another question has already replaced the one of this answer
+      if (answerOf(before) && lastRequestRef.current) {
         answeredRef.current = { state: { ...before, streaming: false }, request: lastRequestRef.current };
       }
       const kept = mode === 'new' ? [] : conversationOf(before);
@@ -420,7 +421,7 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
     if (!answered) return clear();
     runSeqRef.current += 1;
     lastRequestRef.current = answered.request;
-    scrubRef.current ||= answered.request?.scrubNetworkAndPii;
+    scrubRef.current ||= answered.request.scrubNetworkAndPii;
     setState({ ...answered.state, preparing: false });
     await stopStream();
   }, [clear, stopStream]);
