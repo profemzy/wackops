@@ -4960,11 +4960,12 @@ mod tests {
         assert!(!saved.has_api_key && saved.key_last4.is_none());
     }
 
-    /// A key store that can refuse to delete.
+    /// A key store that can refuse to delete, or let something else happen just before a key is read.
     #[derive(Default)]
     struct StubbornStore {
         inner: InMemorySecretStore,
         refuses: std::sync::atomic::AtomicBool,
+        before_load: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
     impl SecretStore for StubbornStore {
@@ -4979,6 +4980,9 @@ mod tests {
             &self,
             id: &str,
         ) -> Result<Option<isakoso_ai::credentials::ApiKeySecret>, isakoso_ai::AiError> {
+            if let Some(happens) = self.before_load.lock().unwrap().take() {
+                happens();
+            }
             self.inner.load_secret(id)
         }
         fn delete_secret(&self, id: &str) -> Result<(), isakoso_ai::AiError> {
@@ -5020,6 +5024,47 @@ mod tests {
         store.store_secret("p", &old.unwrap()).unwrap();
         engine.save_ai_profile(ai_profile(url)).await.unwrap();
         assert!(!has_key());
+    }
+
+    #[tokio::test]
+    async fn new_ai_key_is_not_sent_to_the_old_server_if_the_profile_moves_meanwhile() {
+        let tmp = std::env::temp_dir().join(format!("isakoso-test-{}", Uuid::new_v4()));
+        let store = Arc::new(StubbornStore::default());
+        let secrets: Arc<dyn SecretStore> = store.clone();
+        let engine =
+            IsakosoEngine::new_with_secret_store("test", AppPaths::from_root(&tmp), secrets);
+        engine.enable_demo_mode().await;
+        let ctx = ContextId::new(DEMO_CTX_PRIMARY);
+        let (generation, _, _) = engine.select_context(ctx.clone()).await;
+        let old_server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let old_url = format!("http://{}/v1", old_server.local_addr().unwrap());
+
+        for request in ["test", "models", "prompt"] {
+            let old = engine.save_ai_profile(ai_profile(&old_url)).await.unwrap();
+            let manifest = prepare_prompt(&engine, &ctx, generation).await;
+            let (storage, keys) = (Arc::clone(&engine.storage), store.clone());
+            *store.before_load.lock().unwrap() = Some(Box::new(move || {
+                let moved = isakoso_domain::AiProviderProfile {
+                    base_url: "http://127.0.0.1:8000/v1".into(),
+                    updated_at: Utc::now(),
+                    ..old
+                };
+                storage.upsert_ai_profile(&moved).unwrap();
+                let key = isakoso_ai::credentials::ApiKeySecret::new("sk-new-server".into());
+                keys.store_secret("p", &key.unwrap()).unwrap();
+            }));
+            let error = match request {
+                "test" => engine.test_ai_connection("p").await.err(),
+                "models" => engine.list_ai_models("p").await.err(),
+                _ => engine
+                    .send_ai_prompt(&manifest.manifest_id, |_| {})
+                    .await
+                    .err(),
+            };
+            assert_eq!(error.expect(request).code, "AI_PROFILE_CHANGED");
+        }
+        let contact = tokio::time::timeout(Duration::from_millis(200), old_server.accept()).await;
+        assert!(contact.is_err(), "the old server was contacted");
     }
 
     #[tokio::test]

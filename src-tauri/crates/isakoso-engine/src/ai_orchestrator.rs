@@ -302,20 +302,42 @@ impl IsakosoEngine {
         }
     }
 
+    /// The profile and key are stored apart. If the profile changes while they are read, the key may
+    /// belong to another server than the address.
+    async fn ai_profile_with_key(
+        &self,
+        profile_id: &str,
+    ) -> Result<(AiProviderProfile, Option<ApiKeySecret>), ErrorDetail> {
+        let read = || {
+            self.storage
+                .get_ai_profile(profile_id)
+                .map_err(|e| ErrorDetail::new("STORAGE_ERROR", e.to_string(), None, false, None))?
+                .ok_or_else(|| {
+                    ErrorDetail::new("NOT_FOUND", "AI profile not found.", Some(404), false, None)
+                })
+        };
+        let profile = read()?;
+        let secret = load_secret_async(Arc::clone(&self.ai_secrets), profile.id.clone())
+            .await
+            .map_err(|e| e.to_error_detail())?;
+        let now = read()?;
+        if now.base_url != profile.base_url || now.updated_at != profile.updated_at {
+            return Err(ErrorDetail::new(
+                "AI_PROFILE_CHANGED",
+                "The AI profile was changed at the same moment, so nothing was sent.",
+                Some(409),
+                true,
+                Some("Try again.".into()),
+            ));
+        }
+        Ok((profile, secret))
+    }
+
     pub async fn test_ai_connection(
         &self,
         profile_id: &str,
     ) -> Result<AiConnectionTestResult, ErrorDetail> {
-        let profile = self
-            .storage
-            .get_ai_profile(profile_id)
-            .map_err(|e| ErrorDetail::new("STORAGE_ERROR", e.to_string(), None, false, None))?
-            .ok_or_else(|| {
-                ErrorDetail::new("NOT_FOUND", "AI profile not found.", Some(404), false, None)
-            })?;
-        let secret = load_secret_async(Arc::clone(&self.ai_secrets), profile.id.clone())
-            .await
-            .map_err(|e| e.to_error_detail())?;
+        let (profile, secret) = self.ai_profile_with_key(profile_id).await?;
         let guard = self.build_network_guard().await;
         Ok(self
             .ai_provider
@@ -324,16 +346,7 @@ impl IsakosoEngine {
     }
 
     pub async fn list_ai_models(&self, profile_id: &str) -> Result<AiModelsResult, ErrorDetail> {
-        let profile = self
-            .storage
-            .get_ai_profile(profile_id)
-            .map_err(|e| ErrorDetail::new("STORAGE_ERROR", e.to_string(), None, false, None))?
-            .ok_or_else(|| {
-                ErrorDetail::new("NOT_FOUND", "AI profile not found.", Some(404), false, None)
-            })?;
-        let secret = load_secret_async(Arc::clone(&self.ai_secrets), profile.id.clone())
-            .await
-            .map_err(|e| e.to_error_detail())?;
+        let (profile, secret) = self.ai_profile_with_key(profile_id).await?;
         let guard = self.build_network_guard().await;
         Ok(self.ai_provider.list_models(&profile, secret, &guard).await)
     }
@@ -1004,13 +1017,7 @@ impl IsakosoEngine {
             ));
         }
 
-        let profile = self
-            .storage
-            .get_ai_profile(&manifest.profile_id)
-            .map_err(|e| ErrorDetail::new("STORAGE_ERROR", e.to_string(), None, false, None))?
-            .ok_or_else(|| {
-                ErrorDetail::new("NOT_FOUND", "Configured AI profile no longer exists.", Some(404), false, None)
-            })?;
+        let (profile, secret) = self.ai_profile_with_key(&manifest.profile_id).await?;
         if profile.base_url != staged.base_url {
             return Err(ErrorDetail::new(
                 "AI_ENDPOINT_CHANGED",
@@ -1020,9 +1027,6 @@ impl IsakosoEngine {
                 Some("Prepare the prompt again and check where it goes.".into()),
             ));
         }
-        let secret = load_secret_async(Arc::clone(&self.ai_secrets), profile.id.clone())
-            .await
-            .map_err(|e| e.to_error_detail())?;
         let net_guard = self.build_network_guard().await;
 
         let stream_id = Uuid::new_v4().to_string();
