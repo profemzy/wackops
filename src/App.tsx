@@ -1624,6 +1624,7 @@ export function App() {
                 density={preferences.density}
                 aiAvailability={aiAvailability}
                 externalDenial={externalRbacDenial}
+                onExternalDenialHandled={() => setExternalRbacDenial(null)}
                 onSelectResource={handleOpenResource}
                 onVisibleResourcesChange={setSiblingRefs}
                 onPreviewMutation={(req) => void handlePreviewMutation(req)}
