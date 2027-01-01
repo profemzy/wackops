@@ -273,7 +273,7 @@ export function RbacView({
               </div>
             )}
 
-            {aiReady && <AiConversation turns={aiSession.state.turns} onStartOver={() => void aiSession.clear()} />}
+            {aiReady && <AiConversation turns={aiSession.shown.turns} onStartOver={() => void aiSession.clear()} />}
 
             {aiReady &&
               aiSession.state.manifest &&
@@ -299,7 +299,8 @@ export function RbacView({
                 aiSession.state.errorDetail) && (
                 <AiAnalysisCard
                   title="RBAC Least-Privilege Diagnosis"
-                  question={aiSession.state.turns.length > 0 ? aiSession.state.question : null}
+                  question={aiSession.state.turns.length > 0 ? aiSession.shown.question : null}
+                  names={aiSession.shown.names}
                   modelLabel={aiSession.state.manifest?.model}
                   endpointHost={aiSession.state.manifest?.endpointHost}
                   streaming={aiSession.state.streaming}

@@ -1077,7 +1077,8 @@ export function AiSettingsSection({
               </label>
             </div>
             <p id="ai-masking-note" style={{ margin: 0, fontSize: '0.77rem', color: 'var(--wackops-ink-muted)' }}>
-              {STILL_VISIBLE} are not masked. If a context is set to Ask, you can turn masking on or off for each
+              The AI server gets placeholders, and WackOps shows you the real values. {STILL_VISIBLE} are not
+              masked. If a context is set to Ask, you can turn masking on or off for each
               request before you send it. If it is set to Allow, requests are sent right away with this setting.
             </p>
             <div className="toolbar-row">

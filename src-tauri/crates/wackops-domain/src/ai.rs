@@ -6,6 +6,14 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+/// A name or address that the AI only sees as a placeholder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HiddenName {
+    pub placeholder: String,
+    pub value: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RedactionStats {
@@ -160,7 +168,7 @@ pub struct AiSettings {
     pub default_max_events: u32,
     #[serde(default = "default_context_policy")]
     pub default_context_policy: AiContextEgressPolicy,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub scrub_network_and_pii: bool,
     #[serde(default)]
     pub extra_redacted_prefixes: Vec<String>,
@@ -179,7 +187,7 @@ impl Default for AiSettings {
             default_log_tail_lines: default_log_tail_lines(),
             default_max_events: default_max_events(),
             default_context_policy: default_context_policy(),
-            scrub_network_and_pii: false,
+            scrub_network_and_pii: true,
             extra_redacted_prefixes: Vec::new(),
         }
     }
@@ -475,6 +483,8 @@ pub struct PreparedPromptManifest {
     pub egress_policy: AiContextEgressPolicy,
     pub is_production_context: bool,
     pub scrub_network_and_pii: bool,
+    /// For the user's own screen. They are not part of what is sent.
+    pub hidden_names: Vec<HiddenName>,
     pub user_prompt_redacted: String,
     pub attachments: Vec<PreparedAttachmentPreview>,
     pub total_bytes: usize,

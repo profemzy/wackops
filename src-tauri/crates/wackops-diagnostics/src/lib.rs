@@ -8,7 +8,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use thiserror::Error;
-use wackops_domain::{DiagnosticsReport, RedactionStats};
+use wackops_domain::{DiagnosticsReport, HiddenName, RedactionStats};
 use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
 
@@ -50,6 +50,20 @@ pub struct Pseudonymizer {
 impl Pseudonymizer {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// What the placeholders stand for.
+    pub fn hidden_names(&self) -> Vec<HiddenName> {
+        let mut names: Vec<_> = [&self.ips, &self.hosts, &self.emails]
+            .into_iter()
+            .flatten()
+            .map(|(value, placeholder)| HiddenName {
+                placeholder: placeholder.clone(),
+                value: value.clone(),
+            })
+            .collect();
+        names.sort_by(|a, b| a.placeholder.cmp(&b.placeholder));
+        names
     }
 
     fn map_ip(&mut self, ip: &str) -> String {

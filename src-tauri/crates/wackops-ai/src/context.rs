@@ -508,6 +508,7 @@ pub fn build_staged_prompt(
         egress_policy,
         is_production_context,
         scrub_network_and_pii,
+        hidden_names: pseudo.hidden_names(),
         user_prompt_redacted,
         attachments: previews,
         total_bytes,
@@ -589,7 +590,7 @@ fn build_system_prompt(task_kind: AiTaskKind, nonce: &str) -> String {
          RESPONSE FORMAT:\n\
          Markdown with these headings, in this order, and only those that have content: {headings}. Answer a simple question in a few sentences or bullets without headings.\n\
          If something is still open, end with the heading ### Ask next and up to 3 short questions as bullets, which the operator can send to you as they are. Ask only what the same kinds of evidence can answer.\n\
-         Commands go in ```bash blocks and only read (kubectl get, describe, logs, top, events). Changes go in ```yaml blocks with apiVersion, kind, metadata.name and metadata.namespace, plus only the fields to change. List entries keep their name, and null removes a field. Never write a placeholder such as [REDACTED]. Describe a rollback, restart or scaling in words. A Pod that a workload owns is changed through that workload.\n\
+         Commands go in ```bash blocks and only read (kubectl get, describe, logs, top, events). Changes go in ```yaml blocks with apiVersion, kind, metadata.name and metadata.namespace, plus only the fields to change. List entries keep their name, and null removes a field. Never write [REDACTED]. Use placeholders such as [IP_1] or [HOST_1] as they are, because the app fills in the real values. Describe a rollback, restart or scaling in words. A Pod that a workload owns is changed through that workload.\n\
          If the caller requests JSON schema / json_object output, return a JSON object with fields: summary (string, the verdict), rootCauseHypotheses (string[], empty if there is no problem), recommendedChecks (string[]), followUpQuestions (string[], the questions of ### Ask next), markdown (string, the whole answer in the format above), and optional drafts (array of {{kind: 'scale'|'restart'|'applyYamlPatch'|'createYaml'|'diagnosticExec', title, rationale, desiredReplicas?, yamlContent?, command?}})."
     )
 }

@@ -1175,13 +1175,15 @@ mod tests {
     fn ai_settings_profiles_and_context_policies_round_trip() {
         let store = AppStorage::open_in_memory().unwrap();
         let mut settings = store.load_ai_settings().unwrap();
-        assert!(!settings.enabled);
+        assert!(!settings.enabled && settings.scrub_network_and_pii);
+        let partial: AiSettings = serde_json::from_str("{}").unwrap();
+        assert!(partial.scrub_network_and_pii);
         settings.enabled = true;
-        settings.scrub_network_and_pii = true;
+        settings.scrub_network_and_pii = false;
         store.save_ai_settings(&settings).unwrap();
         let loaded_s = store.load_ai_settings().unwrap();
         assert!(loaded_s.enabled);
-        assert!(loaded_s.scrub_network_and_pii);
+        assert!(!loaded_s.scrub_network_and_pii);
 
         let now = Utc::now();
         let p1 = AiProviderProfile {

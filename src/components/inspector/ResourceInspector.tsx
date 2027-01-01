@@ -1557,7 +1557,7 @@ export function ResourceInspector({
                   </div>
                 )}
 
-                <AiConversation turns={aiSession.state.turns} onStartOver={startOver} />
+                <AiConversation turns={aiSession.shown.turns} onStartOver={startOver} />
 
                 {aiSession.state.manifest &&
                   !aiSession.state.manifestConsumed &&
@@ -1581,7 +1581,8 @@ export function ResourceInspector({
                   aiSession.state.errorDetail) && (
                   <AiAnalysisCard
                     title={`${effectiveKind}/${target.name}`}
-                    question={aiSession.state.question}
+                    question={aiSession.shown.question}
+                    names={aiSession.shown.names}
                     modelLabel={aiSession.state.manifest?.model}
                     endpointHost={aiSession.state.manifest?.endpointHost}
                     streaming={aiSession.state.streaming}

@@ -6175,13 +6175,29 @@ mod tests {
                 generation,
                 task_kind: wackops_domain::AiTaskKind::AskQuestion,
                 profile_id: None,
-                user_prompt: "Is it healthy?".into(),
+                user_prompt: "Is it healthy? It calls 10.0.0.7 and db.shop.svc.".into(),
                 attachments: vec![attachment(target.clone())],
                 disabled_attachment_ids: Vec::new(),
-                scrub_network_and_pii: Some(true),
+                scrub_network_and_pii: None,
             })
             .await
             .unwrap();
+
+        // The real names are only for the screen
+        let hidden = |placeholder: &str, value: &str| {
+            let is = |n: &&wackops_domain::HiddenName| n.placeholder == placeholder;
+            manifest.hidden_names.iter().find(is).unwrap().value == value
+        };
+        assert!(hidden("[IP_1]", "10.0.0.7") && hidden("[HOST_1]", "db.shop.svc"));
+        {
+            let staged = engine.staged_manifests.read().await;
+            let bundle = &staged[&manifest.manifest_id].bundle;
+            let sent = format!("{}{}", bundle.system_prompt, bundle.user_message);
+            assert!(sent.contains("It calls [IP_1] and [HOST_1]."));
+            for name in &manifest.hidden_names {
+                assert!(!sent.contains(&name.value), "{}", name.placeholder);
+            }
+        }
 
         let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
         let emit = move |event: wackops_domain::AiStreamEnvelope| {

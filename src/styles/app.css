@@ -3536,6 +3536,12 @@ dialog::backdrop {
   outline-offset: -2px;
 }
 
+.ai-names-note {
+  margin: 0;
+  font-size: 0.74rem;
+  color: var(--wackops-ink-muted);
+}
+
 .ai-card-header {
   display: flex;
   align-items: center;

@@ -755,6 +755,57 @@ describe('ready-made questions in the details panel', () => {
       ask('Prepare');
     };
 
+    it('shows real names, but sends the placeholders back', async () => {
+      const draft = { kind: 'createYaml', title: 'Fix it', yamlContent: 'host: [HOST_1]', target: {} };
+      const answer = completed('[IP_1] refuses [HOST_1].', ['Is [IP_1] up?']);
+      Object.assign((answer as { result: object }).result, { drafts: [draft] });
+      const addresses = ['10.0.0.7', '10.0.0.8', '10.0.0.9'];
+      const asked: PrepareAiPromptRequest[] = [];
+      await start({
+        ...chat(answer, completed('[IP_1] runs, unlike [IP_1 of answer 1] and [IP_7].'), completed('Nothing hidden.')),
+        prepareAiPrompt: async (req) => {
+          asked.push(req);
+          const hiddenNames = [
+            { placeholder: '[IP_1]', value: addresses[asked.length - 1]! },
+            ...(asked.length === 1
+              ? [
+                  { placeholder: '[HOST_1]', value: 'db.shop.svc' },
+                  { placeholder: '[IP_7]', value: '10.0.0.77' },
+                ]
+              : []),
+          ];
+          return { ...manifestOf(req, 'allow'), hiddenNames };
+        },
+      });
+      const note = /The AI only saw placeholders/;
+      const writeText = vi.fn();
+      vi.stubGlobal('navigator', Object.assign(Object.create(navigator), { clipboard: { writeText } }));
+      fireEvent.click(await screen.findByRole('button', { name: /Why does it crash/ }));
+      await screen.findByText('10.0.0.7 refuses db.shop.svc.');
+      expect(screen.getByText(note)).toBeInTheDocument();
+      expect(screen.getByText('host: db.shop.svc')).toBeInTheDocument();
+      ask('Copy');
+      expect(writeText).toHaveBeenCalledWith('10.0.0.7 refuses db.shop.svc.');
+      vi.unstubAllGlobals();
+
+      ask('Is 10.0.0.7 up?');
+      // Each answer has its own numbers, so [IP_7] of the first one is not guessed here
+      await screen.findByText('10.0.0.8 runs, unlike 10.0.0.7 and [IP_7].');
+      expect(screen.getByText('Is 10.0.0.7 up?')).toHaveClass('ai-question');
+      expect(within(earlier()!).getByText('10.0.0.7 refuses db.shop.svc.')).toBeInTheDocument();
+      expect(asked[1]!.userPrompt).toBe('Is [IP_1] up?');
+      const first = { question: asked[0]!.userPrompt, answer: '[IP_1] refuses [HOST_1].' };
+      expect(turnsOf(asked[1])).toEqual([first]);
+
+      type('And now?');
+      await screen.findByText('Nothing hidden.');
+      expect(screen.queryByText(note)).not.toBeInTheDocument();
+      expect(within(earlier()!).getByText('Is 10.0.0.7 up?')).toBeInTheDocument();
+      expect(within(earlier()!).getByText('10.0.0.8 runs, unlike 10.0.0.7 and [IP_7].')).toBeInTheDocument();
+      expect(turnsOf(asked[2])![1]!.question).toBe('Is [IP_1] up?');
+      expect(JSON.stringify(asked)).not.toContain('10.0.0.');
+    });
+
     it('asks a suggested question with the earlier answer and fresh logs, and then a typed one', async () => {
       const { asked, fetchPodLogs } = await start(
         chat(completed('No database.', ['Is the Service up?']), completed('It is not.'), completed('Start it.'), completed('Started.')),

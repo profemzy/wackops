@@ -1398,6 +1398,7 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
       isProductionContext: false,
       scrubNetworkAndPii: false,
       userPromptRedacted: 'Explain',
+      hiddenNames: [],
       attachments: [],
       totalBytes: 100,
       estimatedTokens: 32,

@@ -399,7 +399,7 @@ export function IncidentLensView({
         </div>
       )}
 
-      {aiReady && <AiConversation turns={aiSession.state.turns} onStartOver={() => void aiSession.clear()} />}
+      {aiReady && <AiConversation turns={aiSession.shown.turns} onStartOver={() => void aiSession.clear()} />}
 
       {aiReady &&
         aiSession.state.manifest &&
@@ -425,7 +425,8 @@ export function IncidentLensView({
           aiSession.state.errorDetail) && (
           <AiAnalysisCard
             title={`Check-up (${scopeLabel(scope)})`}
-            question={aiSession.state.turns.length > 0 ? aiSession.state.question : null}
+            question={aiSession.state.turns.length > 0 ? aiSession.shown.question : null}
+            names={aiSession.shown.names}
             modelLabel={aiSession.state.manifest?.model}
             endpointHost={aiSession.state.manifest?.endpointHost}
             streaming={aiSession.state.streaming}
