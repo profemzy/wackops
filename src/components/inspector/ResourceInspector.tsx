@@ -729,18 +729,7 @@ export function ResourceInspector({
 
           {/* Row 2: Full-width resource name + Copy */}
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
-            <h2
-              className="mono"
-              style={{
-                margin: 0,
-                fontSize: '0.98rem',
-                overflow: 'hidden',
-                textOverflow: 'ellipsis',
-                whiteSpace: 'nowrap',
-                minWidth: 0,
-              }}
-              title={target.name}
-            >
+            <h2 className="mono inspector-title" title={target.name}>
               {target.name}
             </h2>
             <button
