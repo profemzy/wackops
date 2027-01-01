@@ -298,7 +298,9 @@ pub fn build_staged_prompt(
         warnings.push("Profile uses plaintext HTTP on a private/LAN endpoint.".into());
     }
 
-    for mut att in raw_attachments {
+    let sanitized: Vec<_> = raw_attachments
+        .into_iter()
+        .map(|att| {
         let mut att_stats = RedactionStats::default();
         let sanitized_text = if let Some(ref json_val) = att.raw_json {
             let outcome = redact_json_value_with_stats(json_val, &opts, &mut pseudo);
@@ -311,27 +313,39 @@ pub fn build_staged_prompt(
             att_stats.merge(&outcome.stats);
             outcome.sanitized
         };
+            let included = !disabled_ids.contains(&att.id);
+            (att, sanitized_text, att_stats, included)
+        })
+        .collect();
+    // What the attachments after one need. Long logs must not push out the YAML.
+    let mut still_to_come: usize = sanitized
+        .iter()
+        .filter(|(.., included)| *included)
+        .map(|(_, text, ..)| text.len())
+        .sum();
+    let mut omitted = Vec::new();
 
-        let user_disabled = disabled_ids.contains(&att.id);
-        let mut included = !user_disabled;
+    for (mut att, mut final_body, att_stats, mut included) in sanitized {
         let mut truncated = false;
-        let mut final_body = sanitized_text.clone();
 
         if included {
-            if remaining_bytes < 256 {
+            still_to_come -= final_body.len();
+            let limit = remaining_bytes - still_to_come.min(remaining_bytes / 2);
+            if limit < 256 {
                 included = false;
+                omitted.push(att.kind.clone());
                 warnings.push(format!(
                     "Omitted '{}' ({}) due to context token budget.",
                     att.label, att.kind
                 ));
-            } else if final_body.len() > remaining_bytes && att.kind == "logs" {
-                let (shortened, first_seq) = keep_newest_log_lines(&final_body, remaining_bytes);
+            } else if final_body.len() > limit && att.kind == "logs" {
+                let (shortened, first_seq) = keep_newest_log_lines(&final_body, limit);
                 final_body = shortened;
                 att.log_seqs.retain(|seq| *seq >= first_seq);
                 truncated = true;
-            } else if final_body.len() > remaining_bytes {
+            } else if final_body.len() > limit {
                 // Trim cleanly on UTF-8 char boundary
-                let mut cut = remaining_bytes.saturating_sub(64);
+                let mut cut = limit.saturating_sub(64);
                 while cut > 0 && !final_body.is_char_boundary(cut) {
                     cut -= 1;
                 }
@@ -391,9 +405,17 @@ pub fn build_staged_prompt(
     }
 
     let user_message = format!(
-        "Task: {}\nOperator request: {}\n\nAttached redacted cluster evidence:\n\n{}",
+        "Task: {}\nOperator request: {}{}\n\nAttached redacted cluster evidence:\n\n{}",
         task_kind.label(),
         user_prompt_redacted,
+        if omitted.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "\nNot attached because of the size limit: {}.",
+                omitted.join(", ")
+            )
+        },
         if packed_sections.is_empty() {
             "(No cluster attachments selected; answer using general Kubernetes guidance and explicitly note missing live evidence.)".to_string()
         } else {
@@ -487,7 +509,7 @@ fn build_system_prompt(task_kind: AiTaskKind, nonce: &str) -> String {
          {task_focus}\n\n\
          RESPONSE FORMAT:\n\
          Markdown with these headings, in this order, and only those that have content: ### Verdict, ### Cause, ### Fix, ### Verify, ### Also worth fixing. Answer a simple question in a few sentences or bullets without headings.\n\
-         Commands go in ```bash blocks and only read (kubectl get, describe, logs, top, events). Changes go in ```yaml blocks with apiVersion, kind, metadata.name, metadata.namespace and only the changed fields, plus the name of each changed container; the operator can preview them in the app. Restart and scale are in the Actions tab.\n\
+         Commands go in ```bash blocks and only read (kubectl get, describe, logs, top, events). Changes go in ```yaml blocks with apiVersion, kind, metadata.name and metadata.namespace. Describe a rollback, restart or scaling in words. A Pod that a workload owns is changed through that workload.\n\
          If the caller requests JSON schema / json_object output, return a JSON object with fields: summary (string, the verdict), rootCauseHypotheses (string[], empty if there is no problem), recommendedChecks (string[]), markdown (string, the whole answer in the format above), and optional drafts (array of {{kind: 'scale'|'restart'|'applyYamlPatch'|'createYaml'|'diagnosticExec', title, rationale, desiredReplicas?, yamlContent?, command?}})."
     )
 }
@@ -1055,6 +1077,48 @@ mod tests {
     }
 
     #[test]
+    fn long_logs_leave_room_for_the_yaml_and_the_connections() {
+        let other = |kind: &str, priority: u8, bytes: usize| ContextAttachmentInput {
+            id: kind.into(),
+            label: kind.into(),
+            kind: kind.into(),
+            priority,
+            raw_text: "k: v\n".repeat(bytes / 5),
+            raw_json: None,
+            log_seqs: Vec::new(),
+            event_reasons: Vec::new(),
+            resource_refs: Vec::new(),
+        };
+        let evidence = || {
+            vec![
+                log_attachment(200, 260),
+                other("yaml", 3, 9000),
+                other("topology", 4, 2000),
+            ]
+        };
+        let bundle = staged(8192, evidence());
+        let by_kind = |kind: &str| {
+            let found = bundle.manifest.attachments.iter().find(|a| a.kind == kind);
+            found.unwrap()
+        };
+        assert!(by_kind("logs").truncated && by_kind("logs").bytes > 8000);
+        assert!(by_kind("yaml").bytes > 7000, "{}", by_kind("yaml").bytes);
+        assert!(!by_kind("topology").truncated);
+        assert!(!bundle.user_message.contains("Not attached"));
+        assert!(bundle.manifest.estimated_tokens <= 8192 + 8192 / 20);
+
+        // The AI is told what it does not get
+        let mut many = evidence();
+        many.extend((0..40).map(|_| other("helmDiff", 5, 9000)));
+        let crowded = staged(1024, many);
+        assert!(
+            crowded
+                .user_message
+                .contains("Not attached because of the size limit: ")
+        );
+    }
+
+    #[test]
     fn instructions_and_evidence_fit_the_context_budget() {
         for tokens in [1024, 4096, 8192] {
             let bundle = staged_logs_within(tokens, 400, 200);
@@ -1091,12 +1155,10 @@ mod tests {
     }
 
     fn staged_logs_within(max_context_tokens: u32, lines: u64, width: usize) -> StagedPromptBundle {
-        let profile = serde_json::from_value(serde_json::json!({
-            "id": "p", "name": "Local", "preset": "ollama", "baseUrl": "http://127.0.0.1:11434/v1",
-            "endpointClass": "loopback", "model": "m", "authMode": { "mode": "none" },
-            "createdAt": "2026-01-01T00:00:00Z", "updatedAt": "2026-01-01T00:00:00Z"
-        }))
-        .unwrap();
+        staged(max_context_tokens, vec![log_attachment(lines, width)])
+    }
+
+    fn log_attachment(lines: u64, width: usize) -> ContextAttachmentInput {
         let text = "x".repeat(width);
         let pairs: Vec<(u64, &str)> = (1..=lines)
             .map(|seq| {
@@ -1111,7 +1173,7 @@ mod tests {
             })
             .collect();
         let (body, log_seqs) = format_deduplicated_logs(&pairs, 400);
-        let logs = ContextAttachmentInput {
+        ContextAttachmentInput {
             id: "logs-0".into(),
             label: "Pod api-0 logs".into(),
             kind: "logs".into(),
@@ -1121,7 +1183,19 @@ mod tests {
             log_seqs,
             event_reasons: Vec::new(),
             resource_refs: Vec::new(),
-        };
+        }
+    }
+
+    fn staged(
+        max_context_tokens: u32,
+        attachments: Vec<ContextAttachmentInput>,
+    ) -> StagedPromptBundle {
+        let profile = serde_json::from_value(serde_json::json!({
+            "id": "p", "name": "Local", "preset": "ollama", "baseUrl": "http://127.0.0.1:11434/v1",
+            "endpointClass": "loopback", "model": "m", "authMode": { "mode": "none" },
+            "createdAt": "2026-01-01T00:00:00Z", "updatedAt": "2026-01-01T00:00:00Z"
+        }))
+        .unwrap();
         build_staged_prompt(
             wackops_domain::ContextId::new("ctx"),
             "ctx".into(),
@@ -1137,7 +1211,7 @@ mod tests {
             },
             false,
             "Explain",
-            vec![logs],
+            attachments,
             &HashSet::new(),
             None,
         )

@@ -147,7 +147,7 @@ export function ResourceInspector({
   const aiSession = useAiSession(target?.contextId ?? null, effectiveAiGen);
   const [aiPromptInput, setAiPromptInput] = useState('');
   const [aiTemplate, setAiTemplate] = useState<AiPlaybook | null>(null);
-  const [citedLogs, setCitedLogs] = useState<LogSource | null>(null);
+  const [citedLogs, setCitedLogs] = useState<(LogSource & { jump: number }) | null>(null);
   const [splitEvidence, setSplitEvidence] = useState(false);
   const [splitEvidenceTab, setSplitEvidenceTab] = useState<'logs' | 'yaml' | 'events'>('yaml');
   const [citationReturn, setCitationReturn] = useState<{ label: string } | null>(null);
@@ -331,7 +331,7 @@ export function ResourceInspector({
   const effectiveKind =
     resolvedRef.kind && resolvedRef.kind !== 'Unknown' ? resolvedRef.kind : target.kind;
   const targetInstanceKey = `${target.contextId}:${target.uid}`;
-  const logViewerKey = [targetInstanceKey, citedLogs?.container, citedLogs?.previous].join(':');
+  const logViewerKey = `${targetInstanceKey}:${citedLogs?.jump ?? 0}`;
   const isPod = effectiveKind === 'Pod';
   const isScalable = ['Deployment', 'StatefulSet', 'ReplicaSet'].includes(effectiveKind);
   const isRestartable = ['Deployment', 'StatefulSet', 'DaemonSet'].includes(effectiveKind);
@@ -416,7 +416,7 @@ export function ResourceInspector({
     if (cite.kind === 'log' && cite.logSeq != null && isPod) {
       setHighlightLogSeq(cite.logSeq);
       const logs = aiSession.lastRequest()?.attachments.find((a) => a.kind === 'podLogs');
-      setCitedLogs(logs?.container ? { container: logs.container, previous: logs.previous ?? false } : null);
+      setCitedLogs(logs?.container ? { container: logs.container, previous: logs.previous ?? false, jump: ++localDraftSeqRef.current } : null);
       if (maximized && splitEvidence) {
         setSplitEvidenceTab('logs');
       } else {
@@ -1498,17 +1498,42 @@ export function ResourceInspector({
                       }
                     }}
                   />
-                  <button
-                    type="button"
-                    className="btn btn-ai"
-                    style={{ alignSelf: 'flex-end' }}
-                    disabled={!aiPromptInput.trim() || aiBusy}
-                    onClick={askTyped}
-                  >
-                    <BrainCircuit size={13} aria-hidden="true" />
-                    {aiSession.state.preparing ? 'Preparing...' : 'Prepare'}
-                  </button>
+                  {aiSession.state.preparing ? (
+                    <button
+                      type="button"
+                      className="btn"
+                      style={{ alignSelf: 'flex-end' }}
+                      onClick={() => void aiSession.clear()}
+                    >
+                      Cancel
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn btn-ai"
+                      style={{ alignSelf: 'flex-end' }}
+                      disabled={!aiPromptInput.trim() || aiBusy}
+                      onClick={askTyped}
+                    >
+                      <BrainCircuit size={13} aria-hidden="true" />
+                      Prepare
+                    </button>
+                  )}
                 </div>
+
+                <div role="status" className="ai-preparing">
+                  {aiSession.state.preparing && 'Reading what the answer needs...'}
+                </div>
+
+                {aiSession.state.gaps.length > 0 && (
+                  <div className="state-banner warning" role="status">
+                    <ul className="ai-gaps" aria-label="Missing from this question">
+                      {aiSession.state.gaps.map((gap) => (
+                        <li key={gap}>{gap}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
 
                 {aiSession.state.manifest &&
                   !aiSession.state.manifestConsumed &&
@@ -1516,7 +1541,7 @@ export function ResourceInspector({
                   !aiSession.state.result && (
                   <AiContextManifest
                     manifest={aiSession.state.manifest}
-                    sending={aiSession.state.streaming}
+                    preparing={aiSession.state.preparing}
                     onToggleAttachment={(id, enabled) => void aiSession.toggleAttachment(id, enabled)}
                     onToggleScrubPii={(enabled) => void aiSession.toggleScrubPii(enabled)}
                     onSend={() =>

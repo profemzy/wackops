@@ -3388,6 +3388,23 @@ dialog::backdrop {
   color: var(--wackops-ai-icon);
 }
 
+.ai-preparing {
+  font-size: 0.8rem;
+  color: var(--wackops-ink-muted);
+}
+
+/* Empty it takes no room, but stays in the page so that screen readers announce it */
+.ai-preparing:empty {
+  position: absolute;
+}
+
+.ai-gaps {
+  min-width: 0;
+  margin: 0;
+  padding-left: 18px;
+  overflow-wrap: anywhere;
+}
+
 .ai-playbooks {
   display: flex;
   flex-wrap: wrap;

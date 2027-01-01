@@ -12,43 +12,96 @@ export interface AiPlaybook {
   /** What in the state of the resource calls for this question. */
   reason?: string;
   taskKind: AiTaskKind;
+  /** Never contains free text from the cluster, because the AI follows it. */
   prompt: string;
-  logs?: LogSource;
+  /** Include the connected resources. */
   neighbors?: boolean;
+  /** The logs of a Pod would not help. */
+  withoutLogs?: boolean;
 }
 
 const WORKLOADS = ['Deployment', 'StatefulSet', 'DaemonSet', 'ReplicaSet'];
 const IMAGE_REASONS = ['ImagePullBackOff', 'ErrImagePull', 'InvalidImageName'];
 const START_REASONS = ['CreateContainerConfigError', 'CreateContainerError', 'RunContainerError', 'StartError'];
+const LOST = 'ContainerStatusUnknown';
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-function hasRun(c: ContainerSummary): boolean {
-  return c.state === 'Running' || c.state === 'Terminated' || Boolean(c.lastTermination);
-}
-
-/** The logs that say most about a container: those of the run that failed, if there is one. */
-function logsOf(c: ContainerSummary | undefined, previous = false): LogSource | undefined {
-  return c && hasRun(c) ? { container: c.name, previous: previous && Boolean(c.lastTermination) } : undefined;
-}
-
 /** An old crash of a container that works again is no reason to ask about it. */
-function crashedLately(c: ContainerSummary): boolean {
+function restartedLately(c: ContainerSummary): boolean {
   const end = Date.parse(c.lastTermination?.finishedAt ?? '');
-  return c.restarts > 0 && Date.now() - end < DAY_MS;
+  return c.state === 'Running' && c.restarts > 0 && Date.now() - end < DAY_MS;
+}
+
+function crashedContainer({ summary: { containers, statusLabel } }: ResourceDetail): ContainerSummary | undefined {
+  // Containers of a Pod that stops or has finished may end with an error, which is no crash
+  if (statusLabel === 'Terminating' || statusLabel === 'Succeeded') return undefined;
+  const failed = containers.filter((c) => c.state === 'Terminated' && c.reason !== 'Completed' && c.reason !== LOST);
+  return (
+    containers.find((c) => c.reason === 'CrashLoopBackOff') ??
+    failed.find((c) => !c.isInit) ??
+    failed[0] ??
+    containers.find(restartedLately)
+  );
+}
+
+/** The logs that say most about the current state of a Pod: those of the run that failed, if there is one. */
+export function podLogs(detail: ResourceDetail): LogSource | undefined {
+  const { containers } = detail.summary;
+  const crashed = crashedContainer(detail);
+  if (crashed) {
+    // A container that has ended and not started again still is the run that failed
+    return { container: crashed.name, previous: crashed.state !== 'Terminated' && Boolean(crashed.lastTermination) };
+  }
+  const running = containers.filter((c) => c.state === 'Running');
+  const source =
+    running.find((c) => !c.isInit && !c.ready) ??
+    running.find((c) => c.isInit && !c.ready) ??
+    running.find((c) => !c.isInit) ??
+    containers.find((c) => !c.isInit && c.state === 'Terminated' && c.reason !== LOST);
+  return source && { container: source.name, previous: false };
 }
 
 function podPlaybook(detail: ResourceDetail): AiPlaybook | null {
   const { containers, statusLabel } = detail.summary;
-  const waitsFor = (reasons: string[]) => containers.find((c) => c.reason && reasons.includes(c.reason));
+  const taskKind = 'diagnoseIncident';
+  const condition = (type: string, status: string) =>
+    detail.conditions.find((c) => c.conditionType === type && c.status === status);
 
+  const disrupted = condition('DisruptionTarget', 'True');
+  const lost = containers.find((c) => c.reason === LOST);
+  if (disrupted || lost) {
+    return {
+      id: 'evicted',
+      label: 'Why was it stopped?',
+      reason: disrupted?.message ?? disrupted?.reason ?? `${lost?.name}: ${LOST}`,
+      taskKind,
+      prompt:
+        'Kubernetes stopped this Pod, or lost contact with it. Find out whether an eviction for lack of memory or disk, a preemption, a drained node or a lost node is the cause, and how to prevent it.',
+      neighbors: true,
+      withoutLogs: true,
+    };
+  }
+
+  if (statusLabel === 'Terminating') {
+    return {
+      id: 'terminating',
+      label: 'Why is it still there?',
+      reason: 'Status: Terminating',
+      taskKind,
+      prompt:
+        'This Pod is being stopped but still exists. Say whether that is normal for its grace period, or what holds it, such as a finalizer, a volume, a slow shutdown or a node that does not answer. Give the safe way forward.',
+    };
+  }
+
+  const waitsFor = (reasons: string[]) => containers.find((c) => c.reason && reasons.includes(c.reason));
   const image = waitsFor(IMAGE_REASONS);
   if (image) {
     return {
       id: 'image',
       label: 'Why can the image not be pulled?',
       reason: `${image.name}: ${image.reason}`,
-      taskKind: 'diagnoseIncident',
-      prompt: `Container '${image.name}' cannot pull its image '${image.image}' (${image.reason}). Find out whether the name or tag, the registry login or the network is the cause, and give the fix.`,
+      taskKind,
+      prompt: `Container '${image.name}' cannot pull its image. Find out whether the name or tag, the registry login or the network is the cause, and give the fix.`,
     };
   }
 
@@ -58,42 +111,57 @@ function podPlaybook(detail: ResourceDetail): AiPlaybook | null {
       id: 'start',
       label: 'Why does the container not start?',
       reason: `${start.name}: ${start.reason}`,
-      taskKind: 'diagnoseIncident',
-      prompt: `Container '${start.name}' does not start (${start.reason}). Find the missing or wrong setting, such as a ConfigMap, Secret, key, command or mount, and give the fix.`,
+      taskKind,
+      prompt: `Container '${start.name}' does not start. Find the missing or wrong setting, such as a ConfigMap, Secret, key, command or mount, and give the fix.`,
       neighbors: true,
     };
   }
 
-  const crashed =
-    containers.find((c) => c.reason === 'CrashLoopBackOff') ??
-    containers.find((c) => c.state === 'Terminated' && c.reason !== 'Completed') ??
-    containers.find((c) => c.lastTermination && !c.isInit && (crashedLately(c) || (c.restarts > 0 && !c.ready)));
+  const crashed = crashedContainer(detail);
   if (crashed) {
-    const last = crashed.lastTermination;
-    const end = last ?? { reason: crashed.reason, exitCode: null };
-    const how = [end.reason, end.exitCode != null ? `exit code ${end.exitCode}` : null].filter(Boolean).join(', ');
+    const end =
+      crashed.state === 'Terminated' || !crashed.lastTermination
+        ? { reason: crashed.reason, exitCode: null }
+        : crashed.lastTermination;
+    const how = [end.reason, end.exitCode !== null ? `exit code ${end.exitCode}` : null].filter(Boolean).join(', ');
     const times = crashed.restarts === 1 ? '1 restart' : `${crashed.restarts} restarts`;
-    const outOfMemory = end.reason === 'OOMKilled';
+    const reason = `${crashed.name}: ${times}${how ? `, last run ended with ${how}` : ''}`;
+    if (end.reason === 'OOMKilled') {
+      return {
+        id: 'memory',
+        label: 'Why does it run out of memory?',
+        reason,
+        taskKind,
+        prompt: `Container '${crashed.name}' was killed because it ran out of memory (${times}). Use its memory limit and its logs to tell a limit that is too low from a leak or a wrong setting, and give the fix.`,
+      };
+    }
     return {
-      id: outOfMemory ? 'memory' : 'crash',
-      label: outOfMemory ? 'Why does it run out of memory?' : 'Why did it crash?',
-      reason: `${crashed.name}: ${times}${how ? `, last run ended with ${how}` : ''}`,
-      taskKind: 'diagnoseIncident',
-      prompt: outOfMemory
-        ? `Container '${crashed.name}' was killed because it ran out of memory (${times}). Use its limit${crashed.memoryLimit ? ` of ${crashed.memoryLimit}` : ''} and its logs to tell a limit that is too low from a leak or a wrong setting, and give the fix.`
-        : `Container '${crashed.name}' ended unexpectedly (${times}${how ? `, last run: ${how}` : ''}). Find the cause in the logs of the run that failed, and give the fix.`,
-      logs: logsOf(crashed, true),
+      id: 'crash',
+      label: crashed.state === 'Running' ? 'Why did it restart?' : 'Why does it crash?',
+      reason,
+      taskKind,
+      prompt: `Container '${crashed.name}' ended unexpectedly (${times}). Find the cause from how its last run ended and from the logs, and give the fix.`,
     };
   }
 
-  const unscheduled = detail.conditions.find((c) => c.conditionType === 'PodScheduled' && c.status === 'False');
+  const unscheduled = condition('PodScheduled', 'False');
+  if (unscheduled?.reason === 'SchedulingGated') {
+    return {
+      id: 'gated',
+      label: 'What holds it back?',
+      reason: 'Scheduling gates are set',
+      taskKind,
+      prompt: 'Scheduling gates keep this Pod from being scheduled. Name them, say what normally removes them and whether waiting is normal.',
+    };
+  }
   if (unscheduled) {
     return {
       id: 'schedule',
       label: 'Why is it not scheduled?',
-      reason: unscheduled.message ?? unscheduled.reason ?? undefined,
-      taskKind: 'diagnoseIncident',
-      prompt: `No node accepts this Pod. Explain which requirement rules out the nodes, such as CPU, memory, GPU, taints, affinity or volumes, and give the smallest change that lets it start.`,
+      reason: unscheduled.message ?? unscheduled.reason ?? 'No node accepts it',
+      taskKind,
+      prompt:
+        'No node accepts this Pod. Explain which requirement rules out the nodes, such as CPU, memory, GPU, taints, affinity or volumes, and give the smallest change that lets it start.',
     };
   }
 
@@ -103,9 +171,8 @@ function podPlaybook(detail: ResourceDetail): AiPlaybook | null {
       id: 'ready',
       label: 'Why is it not ready?',
       reason: `${notReady.name} runs but is not ready`,
-      taskKind: 'diagnoseIncident',
+      taskKind,
       prompt: `Container '${notReady.name}' runs but is not ready. Find out from its probes, events and logs whether the app, the probe or a dependency is the cause, and give the fix.`,
-      logs: logsOf(notReady),
       neighbors: true,
     };
   }
@@ -115,37 +182,52 @@ function podPlaybook(detail: ResourceDetail): AiPlaybook | null {
       id: 'pending',
       label: 'What is it waiting for?',
       reason: 'Status: Pending',
-      taskKind: 'diagnoseIncident',
+      taskKind,
       prompt: 'This Pod is still pending. Find out what it is waiting for, such as an init container, a volume or an image, and whether that is normal.',
+    };
+  }
+
+  const finished = containers.find((c) => !c.isInit && c.state === 'Terminated');
+  if (finished && statusLabel === 'Running') {
+    return {
+      id: 'finished',
+      label: 'Is this a problem?',
+      reason: `${finished.name} has finished while others still run`,
+      taskKind,
+      prompt: `Container '${finished.name}' has finished while the Pod still runs. Say whether that is intended, and give the fix if it is not.`,
     };
   }
   return null;
 }
 
 function suggestedPlaybook(detail: ResourceDetail): AiPlaybook | null {
-  const { resourceRef, health, statusLabel, replicasReady, replicasDesired } = detail.summary;
+  const { resourceRef, health, statusLabel, replicasReady, replicasDesired, replicasUpdated } = detail.summary;
   const { kind } = resourceRef;
   const pod = kind === 'Pod' ? podPlaybook(detail) : null;
   if (pod) return pod;
   if (health !== 'danger' && health !== 'warning') return null;
 
   if (WORKLOADS.includes(kind)) {
-    const counted = replicasReady !== null && replicasDesired !== null;
+    const counts = [
+      replicasReady !== null && replicasDesired !== null ? `${replicasReady} of ${replicasDesired} ready` : null,
+      replicasUpdated !== null && replicasUpdated !== replicasDesired ? `${replicasUpdated} updated` : null,
+    ].filter(Boolean);
     return {
       id: 'rollout',
-      label: 'Why are replicas missing?',
-      reason: counted ? `${replicasReady} of ${replicasDesired} ready` : `Status: ${statusLabel}`,
+      label: health === 'danger' ? 'Why is the rollout stuck?' : 'Why is the rollout not done?',
+      reason: [`Status: ${statusLabel}`, ...counts].join(', '),
       taskKind: 'diagnoseIncident',
-      prompt: `This ${kind} does not have all its replicas ready. Use its conditions and the state of its Pods to find out what holds it up, say whether users notice, and give the fix. Say whether rolling back is the safer choice.`,
+      prompt: `This ${kind} does not run as it should, or its rollout is not done. Use its conditions, its counts and the state of its Pods to say whether it only needs more time or what holds it up. Say whether users notice, give the fix, and say whether rolling back is the safer choice.`,
       neighbors: true,
     };
   }
   return {
     id: 'unhealthy',
-    label: 'What is wrong here?',
+    label: health === 'danger' ? 'What is wrong here?' : 'Is this a problem?',
     reason: `Status: ${statusLabel}`,
     taskKind: 'diagnoseIncident',
-    prompt: `This ${kind} has the status '${statusLabel}'. Find the cause, say what it affects, and give the fix.`,
+    prompt:
+      'Say whether the status of this resource is intended or normal, for example suspended, cordoned or waiting for its first use, or a fault. If it is a fault, give its cause, what it affects and the fix.',
     neighbors: resourceRef.namespace !== null,
   };
 }
@@ -163,6 +245,7 @@ const SECURITY: AiPlaybook = {
   label: 'Security review',
   taskKind: 'askQuestion',
   prompt: 'Review the security of this resource: permissions, security context, exposure, and how it uses Secrets. List only real gaps that its YAML shows, most serious first, each with the fix.',
+  withoutLogs: true,
 };
 
 const TRAFFIC: AiPlaybook = {
@@ -200,6 +283,7 @@ const EXPLAIN: AiPlaybook = {
   label: 'Explain the YAML',
   taskKind: 'explainResource',
   prompt: 'Explain in plain words what this resource does and which of its settings matter in operation.',
+  withoutLogs: true,
 };
 
 /** Questions that fit every resource of this kind. */
@@ -218,8 +302,9 @@ function templatesFor(kind: string): AiPlaybook[] {
     case 'Service':
     case 'Ingress':
       return [TRAFFIC, DEPENDENTS, SECURITY, EXPLAIN, HANDOVER];
+    // The YAML of a Secret is never sent, and the dependency map does not include Secrets
     case 'Secret':
-      return [DEPENDENTS];
+      return [];
     case 'ConfigMap':
     case 'PersistentVolumeClaim':
       return [DEPENDENTS, EXPLAIN, HANDOVER];
@@ -246,9 +331,14 @@ export function playbooksFor(kind: string, detail: ResourceDetail | null): Playb
 }
 
 /** What an answer about this resource needs in its current state, whatever the question is. */
-export function evidenceFor(detail: ResourceDetail): Pick<AiPlaybook, 'logs' | 'neighbors'> {
+export function evidenceFor(
+  detail: ResourceDetail,
+  question: Pick<AiPlaybook, 'neighbors' | 'withoutLogs'> = {},
+): { logs: LogSource | undefined; neighbors: boolean } {
   const suggested = suggestedPlaybook(detail);
-  if (suggested) return { logs: suggested.logs, neighbors: suggested.neighbors };
-  if (detail.summary.resourceRef.kind !== 'Pod') return {};
-  return { logs: logsOf(detail.summary.containers.find((c) => !c.isInit)) };
+  const isPod = detail.summary.resourceRef.kind === 'Pod';
+  return {
+    logs: isPod && !question.withoutLogs && !suggested?.withoutLogs ? podLogs(detail) : undefined,
+    neighbors: question.neighbors ?? suggested?.neighbors ?? false,
+  };
 }

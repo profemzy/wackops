@@ -8,6 +8,7 @@ interface AiPlaybooksProps {
 }
 
 export function AiPlaybooks({ choice: { suggested, templates }, disabled, onAsk }: AiPlaybooksProps) {
+  if (!suggested && templates.length === 0) return null;
   return (
     <div className="ai-playbooks" role="group" aria-label="Ready-made questions">
       {suggested && (

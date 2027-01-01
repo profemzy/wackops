@@ -18,7 +18,8 @@ export const STILL_VISIBLE =
 
 interface AiContextManifestProps {
   manifest: PreparedPromptManifest;
-  sending: boolean;
+  /** A change is being worked in, so this manifest is no longer the one to send. */
+  preparing: boolean;
   onToggleAttachment: (attachmentId: string, enabled: boolean) => void;
   onToggleScrubPii: (enabled: boolean) => void;
   onSend: () => void;
@@ -27,7 +28,7 @@ interface AiContextManifestProps {
 
 export function AiContextManifest({
   manifest,
-  sending,
+  preparing,
   onToggleAttachment,
   onToggleScrubPii,
   onSend,
@@ -111,7 +112,6 @@ export function AiContextManifest({
                 type="checkbox"
                 checked={manifest.scrubNetworkAndPii}
                 aria-describedby={maskingNoteId}
-                disabled={sending}
                 onChange={(e) => onToggleScrubPii(e.target.checked)}
               />
               Pseudonymize {PSEUDONYMIZED}
@@ -143,7 +143,6 @@ export function AiContextManifest({
                   <input
                     type="checkbox"
                     checked={att.included}
-                    disabled={sending}
                     onChange={(e) => onToggleAttachment(att.id, e.target.checked)}
                   />
                   <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
@@ -185,18 +184,18 @@ export function AiContextManifest({
 
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 8 }}>
         {onCancel && (
-          <button type="button" className="btn btn-quiet" disabled={sending} onClick={onCancel}>
+          <button type="button" className="btn btn-quiet" onClick={onCancel}>
             Dismiss
           </button>
         )}
         <button
           type="button"
           className="btn btn-ai"
-          disabled={sending}
+          disabled={preparing}
           onClick={onSend}
         >
           <Send size={13} aria-hidden="true" />
-          {sending ? 'Sending...' : `Send to ${manifest.endpointHost}`}
+          {preparing ? 'Preparing...' : `Send to ${manifest.endpointHost}`}
         </button>
       </div>
     </section>

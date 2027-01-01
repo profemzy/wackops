@@ -1728,6 +1728,30 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn the_dependency_graph_names_the_kinds_that_could_not_be_read() {
+        let connected = gpu_cluster(Vec::new()).connect().await;
+        let graph = connected
+            .engine
+            .get_dependency_graph(
+                &connected.context,
+                connected.generation,
+                &NamespaceScope::AllNamespaces,
+            )
+            .await;
+        assert_eq!(graph.state, RequestState::Live);
+        let unread: Vec<String> = graph
+            .data
+            .unwrap()
+            .unread
+            .into_iter()
+            .map(|u| u.resource)
+            .collect();
+        assert!(unread.contains(&"services".to_string()), "{unread:?}");
+        assert!(!unread.contains(&"nodes".to_string()), "{unread:?}");
+        assert!(!unread.contains(&"pods".to_string()), "{unread:?}");
+    }
+
     fn gpus(count: &str) -> Value {
         json!({ "nvidia.com/gpu": count })
     }
