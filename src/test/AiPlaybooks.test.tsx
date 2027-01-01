@@ -942,7 +942,7 @@ describe('ready-made questions in the details panel', () => {
   it('checks the cluster with the logs of the most urgent crash only', async () => {
     const pod = (name: string, over: Partial<ResourceSummary> = crashing.summary) =>
       detailOf('Pod', { ...over, resourceRef: { ...crashing.summary.resourceRef, name, uid: name } });
-    const details = [pod('waits', { containers: [container({ state: 'Waiting', ready: false })] }), pod('api'), pod('db')];
+    const details = [pod('waits', { containers: [container({ ready: false })] }), pod('api'), pod('db')];
     const finding = ({ summary }: ResourceDetail, category = 'incident') =>
       ({ id: summary.resourceRef.name, category, title: 't', target: summary.resourceRef }) as IncidentFinding;
     const fetchPodLogs = vi.fn(async (): Promise<unknown[]> => [{ seq: 1, timestamp: null, text: 'panic' }]);
