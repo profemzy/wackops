@@ -221,6 +221,17 @@ function buildMinimalMockApi(overrides: Partial<WackOpsApi> = {}): WackOpsApi {
       error: null,
       durationMs: 1,
     }),
+    getGpuLive: async (contextId, generation) => ({
+      contextId,
+      generation,
+      scope: { kind: 'allNamespaces' },
+      state: 'live',
+      data: { enabled: false, nodes: [] },
+      lastSuccessAt: null,
+      error: null,
+      durationMs: 1,
+    }),
+    setGpuLive: async () => {},
     getGpuOverview: async (id, g, scope) => ({
       contextId: id,
       generation: g,

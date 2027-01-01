@@ -351,6 +351,28 @@ impl AppStorage {
         Ok(())
     }
 
+    /// Whether the user turned on live GPU data for a cluster.
+    pub fn gpu_live_enabled(&self, context_id: &str) -> Result<bool, StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let mut stmt = conn.prepare("SELECT 1 FROM preferences WHERE key = ?1")?;
+        Ok(stmt.exists([format!("gpu_live:{context_id}")])?)
+    }
+
+    pub fn set_gpu_live_enabled(&self, context_id: &str, on: bool) -> Result<(), StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let key = format!("gpu_live:{context_id}");
+        if on {
+            conn.execute(
+                "INSERT OR REPLACE INTO preferences (key, value_json, updated_at)
+                 VALUES (?1, 'true', ?2)",
+                params![key, Utc::now().to_rfc3339()],
+            )?;
+        } else {
+            conn.execute("DELETE FROM preferences WHERE key = ?1", [key])?;
+        }
+        Ok(())
+    }
+
     pub fn load_ai_settings(&self) -> Result<AiSettings, StorageError> {
         let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
         let mut stmt =
@@ -793,11 +815,17 @@ mod tests {
         assert!(imported);
         assert_eq!(store.load_preferences().unwrap().zoom_percent, 140);
         store.save_preferences(&with_zoom(90)).unwrap();
+        store.set_gpu_live_enabled("prod", true).unwrap();
+        store.set_gpu_live_enabled("prod", true).unwrap();
         drop(store);
 
         let (store, imported) =
             AppStorage::open_or_import(&new_dir, &old_dir, &|_| Ok(true)).unwrap();
         assert!(!imported, "newer data must not be replaced");
+        assert!(store.gpu_live_enabled("prod").unwrap());
+        assert!(!store.gpu_live_enabled("other").unwrap());
+        store.set_gpu_live_enabled("prod", false).unwrap();
+        assert!(!store.gpu_live_enabled("prod").unwrap());
         assert_eq!(store.load_preferences().unwrap().zoom_percent, 90);
         drop(store);
 

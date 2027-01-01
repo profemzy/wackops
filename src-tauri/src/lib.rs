@@ -13,7 +13,7 @@ use wackops_domain::{
     AiContextEgressPolicy, AiContextPolicyEntry, AiModelsResult, AiProviderProfile,
     AiProviderProfileInput, AiSettings, AiStreamEnvelope, ApiResourceDescriptor, ContextId,
     ContextInfo, DependencyGraph, DiagnosticsReport, ErrorDetail, EventSummary, Generation,
-    GpuOverview, HelmListResult, HelmReleaseSummary, HelmRevisionDiff, HomeOverview,
+    GpuLive, GpuOverview, HelmListResult, HelmReleaseSummary, HelmRevisionDiff, HomeOverview,
     IncidentReport, LogBatch, LogLine, MutationRequest, NamespaceScope, PortForwardInfo,
     PrepareAiPromptRequest, PreparedPromptManifest, ProjectDefinition, RbacCheckRequest,
     RbacCheckResult, ResourceDetail, ResourceRef, ResourceSummary, ScopedResponse,
@@ -260,6 +260,24 @@ async fn get_gpu_overview(
         .engine
         .get_gpu_overview(&context_id, generation, &scope)
         .await)
+}
+
+#[tauri::command]
+async fn get_gpu_live(
+    state: State<'_, AppState>,
+    context_id: ContextId,
+    generation: Generation,
+) -> Result<ScopedResponse<GpuLive>, String> {
+    Ok(state.engine.get_gpu_live(&context_id, generation).await)
+}
+
+#[tauri::command]
+async fn set_gpu_live(
+    state: State<'_, AppState>,
+    context_id: ContextId,
+    enabled: bool,
+) -> Result<(), String> {
+    state.engine.set_gpu_live(&context_id, enabled)
 }
 
 #[tauri::command]
@@ -685,6 +703,8 @@ pub fn run() {
             get_dependency_graph,
             get_incidents,
             get_gpu_overview,
+            get_gpu_live,
+            set_gpu_live,
             check_rbac,
             set_write_mode,
             get_write_mode,

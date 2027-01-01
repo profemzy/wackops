@@ -2,10 +2,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use wackops_domain::{
-    AI_SERVICE_KINDS, GpuCounts, GpuFacts, GpuNode, GpuOverview, GpuPlatformPod, GpuPod,
-    GpuSharing, GpuSlots, GpuTotals, GpuUnit, GpuWorkload, HealthStatus,
-    LONGEST_PLAUSIBLE_LOAD_SECONDS, PodGpuFacts, ResourceSummary, StartStep, StartStepState,
-    WorkloadPods,
+    AI_SERVICE_KINDS, ContextId, FindingCategory, FindingEvidence, FindingSeverity, GpuCounts,
+    GpuFacts, GpuLive, GpuNode, GpuOverview, GpuPlatformPod, GpuPod, GpuSharing, GpuSlots,
+    GpuTotals, GpuUnit, GpuWorkload, HealthStatus, IncidentFinding, LONGEST_PLAUSIBLE_LOAD_SECONDS,
+    PodGpuFacts, ResourceRef, ResourceSummary, StartStep, StartStepState, WorkloadPods,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -468,4 +468,49 @@ fn summarize_pods(pods: &[(&ResourceSummary, &PodGpuFacts)]) -> WorkloadPods {
 fn trouble(start: &[StartStep]) -> (bool, usize) {
     let open = start.iter().filter(|s| s.state != StartStepState::Done);
     (start.iter().any(went_wrong), open.count())
+}
+
+/// The last error code is no incident, because the driver keeps it after the problem is over, and
+/// many codes come from a bug in the program that used the GPU.
+pub fn gpu_repair_findings(context_id: &ContextId, live: &GpuLive) -> Vec<IncidentFinding> {
+    let broken = live.nodes.iter().flat_map(|node| {
+        let gpus = node.gpus.iter().filter(|gpu| gpu.repair_failed);
+        gpus.map(|gpu| (&node.node, gpu))
+    });
+    broken
+        .map(|(node, gpu)| {
+            let summary = format!(
+                "{} could not replace a broken part of its memory with a spare one.",
+                gpu.name
+            );
+            IncidentFinding {
+                id: format!("gpu-repair:{node}:{}", gpu.id),
+                category: FindingCategory::Incident,
+                severity: FindingSeverity::Critical,
+                title: format!("GPU memory repair failed: Node {node}"),
+                summary: summary.clone(),
+                target: ResourceRef {
+                    context_id: context_id.clone(),
+                    api_version: "v1".into(),
+                    kind: "Node".into(),
+                    plural: "nodes".into(),
+                    namespace: None,
+                    name: node.clone(),
+                    uid: String::new(),
+                    resource_version: None,
+                },
+                evidence: vec![FindingEvidence {
+                    source: "NVIDIA DCGM exporter".into(),
+                    field: "DCGM_FI_DEV_ROW_REMAP_FAILED".into(),
+                    message: summary,
+                    observed_at: None,
+                }],
+                guidance: "Move the work to another GPU, then run NVIDIA's field diagnostic. It decides whether the GPU has to be replaced.".into(),
+                is_heuristic_advice: false,
+                first_seen: None,
+                last_seen: None,
+                occurrence_count: 1,
+            }
+        })
+        .collect()
 }

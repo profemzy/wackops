@@ -144,8 +144,8 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use wackops_domain::{
-        GpuNode, GpuSharing, GpuTotals, GpuUnit, GpuWorkload, HealthStatus, StartStep,
-        StartStepKind, StartStepState,
+        FindingCategory, GpuLive, GpuNode, GpuSharing, GpuTotals, GpuUnit, GpuWorkload,
+        HealthStatus, StartStep, StartStepKind, StartStepState,
     };
 
     /// An API server with these objects. Any other path is not found, except that `denied` ones
@@ -158,6 +158,8 @@ mod tests {
         ray_clusters: Option<Vec<Value>>,
         nim_services: Option<Vec<Value>>,
         denied: Vec<&'static str>,
+        /// What the exporter in each of these Pods answers.
+        metrics: HashMap<&'static str, String>,
     }
 
     struct Connected {
@@ -165,6 +167,7 @@ mod tests {
         context: ContextId,
         generation: Generation,
         failed_requests: Arc<Mutex<Vec<String>>>,
+        requests: Arc<Mutex<Vec<String>>>,
     }
 
     impl Cluster {
@@ -228,20 +231,62 @@ mod tests {
                     answers.insert(format!("/apis/{group}/{version}/{plural}"), list(items));
                 }
             }
+            for (pod, text) in self.metrics {
+                answers.insert(
+                    format!("/api/v1/namespaces/gpu-operator/pods/{pod}:9400/proxy/metrics"),
+                    Value::String(text),
+                );
+            }
+            let access = json!({ "kind": "SelfSubjectAccessReview", "apiVersion": "authorization.k8s.io/v1", "metadata": {}, "spec": {}, "status": { "allowed": !self.denied.contains(&"pods/proxy") } });
+            answers.insert(
+                "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews".into(),
+                access,
+            );
+            // Kubernetes selects by label, here by the two that exporters have
+            for (query, key) in [
+                ("app%3Dnvidia-dcgm-exporter", "app"),
+                ("dcgm-exporter%2C", "app.kubernetes.io/name"),
+            ] {
+                let pods = self.pods.iter();
+                let found: Vec<Value> = pods
+                    .filter(|p| {
+                        let label = p["metadata"]["labels"][key].as_str();
+                        label.is_some_and(|name| name.ends_with("dcgm-exporter"))
+                    })
+                    .cloned()
+                    .collect();
+                answers.insert(query.into(), list(&found));
+            }
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("http://{}", listener.local_addr().unwrap());
             let failed_requests = Arc::new(Mutex::new(Vec::new()));
+            let requests = Arc::new(Mutex::new(Vec::new()));
             let (failed, denied) = (Arc::clone(&failed_requests), self.denied);
+            let all_requests = Arc::clone(&requests);
             tokio::spawn(async move {
                 while let Ok((mut socket, _)) = listener.accept().await {
                     let mut raw = Vec::new();
-                    while !raw.ends_with(b"\r\n\r\n") {
+                    while !raw.windows(4).any(|end| end == b"\r\n\r\n") {
                         if socket.read_buf(&mut raw).await.unwrap_or(0) == 0 {
                             break;
                         }
                     }
                     let request = String::from_utf8_lossy(&raw).to_string();
-                    let path = request.split([' ', '?']).nth(1).unwrap_or("").to_string();
+                    // The body can come along with the headers
+                    let (head, body) = request.split_once("\r\n\r\n").unwrap_or_default();
+                    let length = head.to_ascii_lowercase().lines().find_map(|line| {
+                        line.strip_prefix("content-length: ")?.parse::<usize>().ok()
+                    });
+                    let mut rest = vec![0; length.unwrap_or(0).saturating_sub(body.len())];
+                    let _ = socket.read_exact(&mut rest).await;
+                    let mut path = request.split([' ', '?']).nth(1).unwrap_or("").to_string();
+                    let target = request.split(' ').nth(1).unwrap_or("");
+                    for query in ["app%3Dnvidia-dcgm-exporter", "dcgm-exporter%2C"] {
+                        if path == "/api/v1/pods" && target.contains(query) {
+                            path = query.to_string();
+                        }
+                    }
+                    all_requests.lock().unwrap().push(path.clone());
                     let refusal = |code: u16, reason: &str| json!({ "kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Failure", "code": code, "reason": reason, "message": reason });
                     let (status, body) = if denied.contains(&path.as_str()) {
                         ("403 Forbidden", refusal(403, "Forbidden"))
@@ -253,7 +298,10 @@ mod tests {
                     if status != "200 OK" {
                         failed.lock().unwrap().push(path);
                     }
-                    let body = body.to_string();
+                    let body = match body {
+                        Value::String(text) => text,
+                        other => other.to_string(),
+                    };
                     let response = format!(
                         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
@@ -272,6 +320,7 @@ mod tests {
                 context,
                 generation,
                 failed_requests,
+                requests,
             }
         }
 
@@ -1042,5 +1091,130 @@ mod tests {
             ("Stopped", HealthStatus::Info)
         );
         assert_eq!(paused.pods.as_ref().unwrap().total, 0);
+    }
+
+    fn exporter_pod(name: &str, node: &str, labels: Value) -> Value {
+        let mut pod = pod("gpu-operator", name, node, json!({}));
+        pod["metadata"]["labels"] = labels;
+        pod["spec"]["containers"][0]["image"] = json!("nvcr.io/nvidia/k8s/dcgm-exporter:4.7.0");
+        pod
+    }
+
+    fn metrics(gpu: &str, temperature: i64, repair_failed: i64) -> String {
+        format!(
+            "DCGM_FI_DEV_GPU_TEMP_CELSIUS{{gpu=\"{gpu}\",UUID=\"GPU-{gpu}\"}} {temperature}\n\
+             DCGM_FI_DEV_ROW_REMAP_FAILED{{gpu=\"{gpu}\",UUID=\"GPU-{gpu}\"}} {repair_failed}\n"
+        )
+    }
+
+    fn cluster_with_exporters() -> Cluster {
+        let operator = json!({ "app": "nvidia-dcgm-exporter" });
+        let chart = json!({ "app.kubernetes.io/name": "dcgm-exporter" });
+        let mut on_dead_node = exporter_pod("lost", "gpu-4", operator.clone());
+        on_dead_node["status"]["conditions"][0]["status"] = json!("False");
+        Cluster {
+            nodes: vec![node("gpu-1", json!({ "nvidia.com/gpu": "1" }), json!({}))],
+            pods: vec![
+                exporter_pod("first", "gpu-1", operator.clone()),
+                exporter_pod("second", "gpu-2", chart),
+                exporter_pod("silent", "gpu-3", operator),
+                on_dead_node,
+            ],
+            metrics: HashMap::from([
+                ("first", metrics("0", 61, 0)),
+                ("second", metrics("3", 44, 1)),
+            ]),
+            ..Default::default()
+        }
+    }
+
+    impl Connected {
+        async fn live(&self) -> ScopedResponse<GpuLive> {
+            self.requests.lock().unwrap().clear();
+            self.engine
+                .get_gpu_live(&self.context, self.generation)
+                .await
+        }
+    }
+
+    #[tokio::test]
+    async fn reads_every_exporter_once_the_user_turns_it_on() {
+        let cluster = cluster_with_exporters().connect().await;
+        let off = cluster.live().await.data.unwrap();
+        assert!(!off.enabled && off.nodes.is_empty());
+        assert_eq!(*cluster.requests.lock().unwrap(), Vec::<String>::new());
+
+        cluster.engine.set_gpu_live(&cluster.context, true).unwrap();
+        let live = cluster.live().await;
+        assert_eq!(live.state, RequestState::Live, "{:?}", live.error);
+        let live = live.data.unwrap();
+        let found: Vec<_> = live
+            .nodes
+            .iter()
+            .map(|n| {
+                let temperature = n.gpus.first().and_then(|g| g.temperature_celsius);
+                let error = n.error.as_ref().map(|e| e.code.as_str());
+                (n.node.as_str(), temperature, error)
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("gpu-1", Some(61), None),
+                ("gpu-2", Some(44), None),
+                ("gpu-3", None, Some("NOT_FOUND")),
+                ("gpu-4", None, Some("GPU_EXPORTER_NOT_READY")),
+            ]
+        );
+        let asked = cluster.requests.lock().unwrap().join("\n");
+        assert!(!asked.contains("lost:9400"), "{asked}");
+
+        let scope = NamespaceScope::AllNamespaces;
+        let report = cluster
+            .engine
+            .get_incidents(&cluster.context, cluster.generation, &scope)
+            .await;
+        let active: Vec<String> = report
+            .data
+            .unwrap()
+            .findings
+            .into_iter()
+            .filter(|f| f.category == FindingCategory::Incident)
+            .map(|f| f.title)
+            .collect();
+        assert_eq!(active, ["GPU memory repair failed: Node gpu-2"]);
+        let home = cluster
+            .engine
+            .build_home_overview(&cluster.context, cluster.generation, &scope)
+            .await;
+        assert_eq!(home.incident_count, Some(1));
+
+        cluster
+            .engine
+            .set_gpu_live(&cluster.context, false)
+            .unwrap();
+        assert!(!cluster.live().await.data.unwrap().enabled);
+    }
+
+    #[tokio::test]
+    async fn says_why_live_data_cannot_be_read() {
+        let mut cluster = cluster_with_exporters();
+        cluster.denied = vec!["pods/proxy"];
+        let cluster = cluster.connect().await;
+        cluster.engine.set_gpu_live(&cluster.context, true).unwrap();
+        let live = cluster.live().await.data.unwrap();
+        let error = live.nodes[0].error.as_ref().unwrap();
+        assert_eq!(error.code, "FORBIDDEN");
+        assert!(error.message.contains("pods/proxy"), "{}", error.message);
+        let asked = cluster.requests.lock().unwrap().join("\n");
+        assert!(!asked.contains(":9400"), "{asked}");
+
+        let mut cluster = cluster_with_exporters();
+        cluster.denied = vec!["app%3Dnvidia-dcgm-exporter"];
+        let cluster = cluster.connect().await;
+        cluster.engine.set_gpu_live(&cluster.context, true).unwrap();
+        let live = cluster.live().await;
+        assert_eq!(live.state, RequestState::Unauthorized);
+        assert!(live.data.unwrap().enabled);
     }
 }

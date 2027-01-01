@@ -1,5 +1,5 @@
 mod gpu;
-pub use gpu::{PodsRead, build_gpu_overview, gpu_totals};
+pub use gpu::{PodsRead, build_gpu_overview, gpu_repair_findings, gpu_totals};
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;

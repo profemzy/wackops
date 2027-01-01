@@ -322,6 +322,17 @@ function buildMockApi(options?: { offline?: boolean }): WackOpsApi {
       error: null,
       durationMs: 2,
     }),
+    getGpuLive: async (contextId, generation) => ({
+      contextId,
+      generation,
+      scope: { kind: 'allNamespaces' },
+      state: 'live',
+      data: { enabled: false, nodes: [] },
+      lastSuccessAt: null,
+      error: null,
+      durationMs: 1,
+    }),
+    setGpuLive: async () => {},
     getGpuOverview: async (id, g, scope) => ({
       contextId: id,
       generation: g,

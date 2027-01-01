@@ -1755,11 +1755,16 @@ textarea {
   flex-shrink: 0;
 }
 
-.gpu-node-note.warning {
+.gpu-node-note.warning,
+.gpu-node-note.danger {
   display: flex;
   align-items: center;
   gap: 6px;
   color: var(--wackops-warning-text);
+}
+
+.gpu-node-note.danger {
+  color: var(--wackops-danger-text);
 }
 
 .gpu-platform {
@@ -1830,6 +1835,69 @@ textarea {
 
 .gpu-cell-sub.danger {
   color: var(--wackops-danger-text);
+}
+
+.gpu-section-head .btn {
+  margin-left: auto;
+}
+
+.gpu-live-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.gpu-live {
+  display: grid;
+  gap: 4px;
+  font-size: 0.77rem;
+}
+
+.gpu-live-name {
+  font-weight: 600;
+}
+
+.gpu-live dl {
+  display: grid;
+  grid-template-columns: 2.4fr 1fr 1.3fr 1fr;
+  gap: 4px 16px;
+  margin: 0;
+}
+
+.gpu-live dl > div {
+  display: flex;
+  flex-wrap: wrap;
+  align-content: flex-start;
+  gap: 2px 5px;
+  min-width: 0;
+}
+
+.gpu-live dt {
+  color: var(--wackops-ink-muted);
+}
+
+.gpu-live dd {
+  margin: 0;
+  font-weight: 600;
+}
+
+.gpu-live .gpu-live-bar {
+  flex-basis: 100%;
+  height: 6px;
+  margin-top: 2px;
+  overflow: hidden;
+  border-radius: 3px;
+  background: var(--wackops-bg-sunken);
+  box-shadow: inset 0 0 0 1px var(--wackops-border-subtle);
+}
+
+.gpu-live-bar > span {
+  display: block;
+  height: 100%;
+  background: var(--wackops-info-icon);
 }
 
 .gpu-start-bar {
