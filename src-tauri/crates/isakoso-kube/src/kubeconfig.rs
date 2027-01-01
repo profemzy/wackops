@@ -239,6 +239,8 @@ const REQUEST_IDLE_TIMEOUT: Duration = Duration::from_secs(1);
 pub enum ClientUse {
     /// Requests that should answer promptly.
     Requests,
+    /// Approved changes. Sent once, because kube's retries could run a change again.
+    Writes,
     /// Log follow, exec and port-forward, which can be silent for any length of time.
     Streams,
 }
@@ -266,6 +268,7 @@ pub async fn build_client_for_context(
     config.read_timeout = Some(REQUEST_IDLE_TIMEOUT);
     // Without this, time a pooled connection sat idle counts against the next request.
     config.reset_reader_on_write = true;
+    config.default_retry = client_use != ClientUse::Writes;
     config.write_timeout = Some(Duration::from_secs(15));
 
     Client::try_from(config).map_err(KubeError::from_kube)
@@ -357,6 +360,28 @@ mod tests {
         );
         assert!(request.is_err());
         assert_eq!(stream.unwrap().as_deref(), Some("second"));
+    }
+
+    #[tokio::test]
+    async fn request_without_an_answer_is_reported_as_a_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _unanswered = listener.accept().await;
+            std::future::pending::<()>().await;
+        });
+        let kubeconfig = Kubeconfig::from_yaml(&format!(
+            "{{apiVersion: v1, kind: Config, current-context: t, \
+             clusters: [{{name: t, cluster: {{server: 'http://{addr}'}}}}], \
+             contexts: [{{name: t, context: {{cluster: t, user: t}}}}], \
+             users: [{{name: t, user: {{}}}}]}}"
+        ))
+        .unwrap();
+        let client = build_client_for_context(&kubeconfig, "t", ClientUse::Requests)
+            .await
+            .unwrap();
+        let error = KubeError::from_kube(client.apiserver_version().await.unwrap_err());
+        assert!(matches!(error, KubeError::Timeout(_)), "{error:?}");
     }
 
     #[test]

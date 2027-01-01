@@ -708,7 +708,7 @@ export function HomeView({
                       </div>
                     </div>
                     <HealthBadge
-                      health={act.outcome === 'succeeded' ? 'healthy' : act.outcome === 'blocked' ? 'warning' : 'danger'}
+                      health={act.outcome === 'succeeded' ? 'healthy' : ['blocked', 'unknown'].includes(act.outcome) ? 'warning' : 'danger'}
                       label={formatOutcomeLabel(act.outcome)}
                     />
                   </div>

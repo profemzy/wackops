@@ -606,7 +606,7 @@ describe('Ìṣàkóso UI truthfulness and safety invariants', () => {
         message: succeeded ? 'Pod deleted' : 'Gateway timeout',
         error: succeeded
           ? null
-          : { code: 'K8S_HTTP_504', message: 'Gateway timeout', httpStatus: 504, retryable: true, nextStep: null, correlationId: 'c1' },
+          : { code: 'OUTCOME_UNKNOWN', message: 'Gateway timeout', httpStatus: 504, retryable: true, nextStep: null, correlationId: 'c1' },
         updatedResourceVersion: null,
       };
     };

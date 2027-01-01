@@ -51,6 +51,7 @@ struct ContextRuntime {
     /// Every client of this context is built from this, so they all reach the same cluster.
     kubeconfig: Arc<Kubeconfig>,
     client: Option<Client>,
+    write_client: Option<Client>,
     stream_client: Option<Client>,
     descriptors: Vec<ApiResourceDescriptor>,
     descriptors_discovered: bool,
@@ -63,12 +64,13 @@ struct ContextRuntime {
 
 impl ContextRuntime {
     fn is_connected(&self) -> bool {
-        self.client.is_some() || self.stream_client.is_some()
+        self.client.is_some() || self.write_client.is_some() || self.stream_client.is_some()
     }
 
     fn client_slot(&mut self, client_use: ClientUse) -> &mut Option<Client> {
         match client_use {
             ClientUse::Requests => &mut self.client,
+            ClientUse::Writes => &mut self.write_client,
             ClientUse::Streams => &mut self.stream_client,
         }
     }
@@ -218,6 +220,7 @@ impl IsakosoEngine {
                         info: ctx,
                         kubeconfig: kubeconfig.clone(),
                         client: None,
+                        write_client: None,
                         stream_client: None,
                         descriptors: standard_descriptors(),
                         descriptors_discovered: false,
@@ -268,6 +271,7 @@ impl IsakosoEngine {
                 info: demo.context.clone(),
                 kubeconfig: Arc::default(),
                 client: None,
+                write_client: None,
                 stream_client: None,
                 descriptors: demo.descriptors.clone(),
                 descriptors_discovered: true,
@@ -2702,7 +2706,7 @@ impl IsakosoEngine {
         }
 
         // Live Kubernetes API execution
-        let client = match self.get_or_build_client(&req.context_id).await {
+        let client = match self.client_for(&req.context_id, ClientUse::Writes).await {
             Ok(c) => c,
             Err(e) => {
                 let err = e.to_error_detail();
@@ -2737,12 +2741,18 @@ impl IsakosoEngine {
                 res
             }
             Err(e) => {
-                let err = e.to_error_detail();
+                let mut err = e.to_error_detail();
+                let outcome = if e.outcome_unknown() {
+                    err.code = "OUTCOME_UNKNOWN".into();
+                    "unknown"
+                } else {
+                    "failed"
+                };
                 self.record_activity(
                     &req,
                     &activity_id,
                     &correlation_id,
-                    "failed",
+                    outcome,
                     Some(&err.message),
                 );
                 ActionExecutionResult {
@@ -3606,6 +3616,7 @@ fn format_mutation_summary(req: &MutationRequest) -> String {
 mod tests {
     use super::*;
     use isakoso_kube::kubeconfig::load_kubeconfig_from_file;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// What loading a kubeconfig file gives when its only context, "prod", points at `server`.
     fn prod_kubeconfig(server: &str) -> Result<LoadedKubeconfigs, KubeError> {
@@ -3644,11 +3655,13 @@ mod tests {
         ] {
             engine.apply_kubeconfigs(prod_kubeconfig(&second_url)).await;
             assert_eq!(&engine.list_contexts().await[0].server, url);
-            let client = engine.get_or_build_stream_client(&prod).await.unwrap();
-            let request = tokio::spawn(async move { client.apiserver_version().await });
-            let reached = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await;
-            assert!(reached.is_ok(), "expected a connection to {url}");
-            request.abort();
+            for client_use in [ClientUse::Writes, ClientUse::Streams] {
+                let client = engine.client_for(&prod, client_use).await.unwrap();
+                let request = tokio::spawn(async move { client.apiserver_version().await });
+                let reached = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await;
+                assert!(reached.is_ok(), "expected a connection to {url}");
+                request.abort();
+            }
         }
     }
 
@@ -3876,10 +3889,28 @@ mod tests {
         assert_eq!(activity[0].correlation_id, exec.correlation_id);
     }
 
-    /// A Deployment at version 7 with UID live-uid. Its API rejects writes that do not name them.
-    async fn serve_versioned_deployment(listener: TcpListener) {
+    /// A Deployment at version 7 with UID live-uid. Its API rejects writes that do not name them,
+    /// or answers every write with 503 if `overloaded`. Returns its address and a write counter.
+    async fn serve_deployment(overloaded: bool) -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let writes = Arc::new(AtomicUsize::new(0));
+        tokio::spawn(answer_deployment_requests(
+            listener,
+            overloaded,
+            writes.clone(),
+        ));
+        (url, writes)
+    }
+
+    async fn answer_deployment_requests(
+        listener: TcpListener,
+        overloaded: bool,
+        writes: Arc<AtomicUsize>,
+    ) {
         use tokio::io::AsyncWriteExt;
         while let Ok((mut socket, _)) = listener.accept().await {
+            let writes = writes.clone();
             tokio::spawn(async move {
                 let mut raw = Vec::new();
                 let request = loop {
@@ -3891,18 +3922,28 @@ mod tests {
                         break text;
                     }
                 };
-                let names_live_object = match request.split(' ').next() {
-                    Some("PATCH") => request.contains(r#""resourceVersion":"7""#),
-                    Some("DELETE") => request.contains(r#""uid":"live-uid""#),
-                    _ => true,
+                let (is_write, names_live_object) = match request.split(' ').next() {
+                    _ if request.contains("dryRun") => (false, true),
+                    Some("PATCH") => (true, request.contains(r#""resourceVersion":"7""#)),
+                    Some("DELETE") => (true, request.contains(r#""uid":"live-uid""#)),
+                    _ => (false, true),
                 };
+                if is_write {
+                    writes.fetch_add(1, Ordering::SeqCst);
+                }
                 let (status, body) = if request.contains("selfsubjectaccessreviews") {
                     let access = serde_json::json!({
                         "apiVersion": "authorization.k8s.io/v1", "kind": "SelfSubjectAccessReview",
                         "metadata": {}, "spec": {}, "status": { "allowed": true }
                     });
                     ("201 Created", access)
-                } else if !names_live_object && !request.contains("dryRun") {
+                } else if is_write && overloaded {
+                    let busy = serde_json::json!({
+                        "apiVersion": "v1", "kind": "Status", "metadata": {}, "status": "Failure",
+                        "reason": "ServiceUnavailable", "message": "etcd leader changed", "code": 503
+                    });
+                    ("503 Service Unavailable", busy)
+                } else if !names_live_object {
                     let conflict = serde_json::json!({
                         "apiVersion": "v1", "kind": "Status", "metadata": {}, "status": "Failure",
                         "reason": "Conflict", "message": "the object has been modified", "code": 409
@@ -3925,21 +3966,15 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn change_runs_once_against_the_object_its_preview_read() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(serve_versioned_deployment(listener));
+    /// An engine whose active context is the API server at `url`, and a request to scale its
+    /// Deployment. The request comes from a list that is older than the live object.
+    async fn engine_and_scale_request(url: &str) -> (IsakosoEngine, MutationRequest) {
         let engine = IsakosoEngine::new_for_test();
-        engine.enable_demo_mode().await;
-        let ctx = ContextId::new(DEMO_CTX_PRIMARY);
-        engine.demo_clusters.write().await.remove(&ctx);
-        let client = Client::try_from(kube::Config::new(url.parse().unwrap())).unwrap();
-        engine.contexts.write().await.get_mut(&ctx).unwrap().client = Some(client);
+        let ctx = ContextId::new("prod");
+        engine.apply_kubeconfigs(prod_kubeconfig(url)).await;
         engine.set_write_mode(ctx.clone(), true, None).await;
 
-        // The list that the operator opened this from is older than the live object.
-        let mut req = MutationRequest {
+        let req = MutationRequest {
             context_id: ctx.clone(),
             target: ResourceRef {
                 context_id: ctx.clone(),
@@ -3948,7 +3983,7 @@ mod tests {
                 plural: "deployments".into(),
                 namespace: Some("payments".into()),
                 name: "checkout-api".into(),
-                uid: "u1".into(),
+                uid: "live-uid".into(),
                 resource_version: Some("3".into()),
             },
             mutation_kind: MutationKind::Scale,
@@ -3959,6 +3994,13 @@ mod tests {
             preview_id: None,
             ai_attribution: None,
         };
+        (engine, req)
+    }
+
+    #[tokio::test]
+    async fn change_runs_once_against_the_object_its_preview_read() {
+        let (url, _) = serve_deployment(false).await;
+        let (engine, mut req) = engine_and_scale_request(&url).await;
         let preview = engine.preview_action(req.clone()).await.unwrap();
         assert!(preview.can_execute, "{:?}", preview.blocked_reason);
         req.preview_id = Some(preview.preview_id);
@@ -3980,6 +4022,34 @@ mod tests {
             .execute_action(req, Some("checkout-api".into()))
             .await;
         assert!(deleted.succeeded, "{}", deleted.message);
+    }
+
+    #[tokio::test]
+    async fn delete_preview_refuses_an_object_recreated_under_the_same_name() {
+        let (url, _) = serve_deployment(false).await;
+        let (engine, mut req) = engine_and_scale_request(&url).await;
+        req.mutation_kind = MutationKind::Delete;
+        req.target.uid = "deleted-earlier".into();
+
+        let preview = engine.preview_action(req).await.unwrap();
+        assert!(!preview.can_execute);
+        assert!(preview.blocked_reason.unwrap().contains("recreated"));
+    }
+
+    #[tokio::test]
+    async fn write_the_server_may_have_run_is_sent_once_and_reported_as_unknown() {
+        let (url, writes) = serve_deployment(true).await;
+        let (engine, mut req) = engine_and_scale_request(&url).await;
+        let preview = engine.preview_action(req.clone()).await.unwrap();
+        req.preview_id = Some(preview.preview_id);
+
+        let context = req.context_id.clone();
+        let run = engine.execute_action(req, None);
+        let result = tokio::time::timeout(Duration::from_secs(10), run).await;
+        assert_eq!(writes.load(Ordering::SeqCst), 1);
+        assert_eq!(result.unwrap().error.unwrap().code, "OUTCOME_UNKNOWN");
+        let activity = engine.list_activity(Some(context.as_str()), 1);
+        assert_eq!(activity[0].outcome, "unknown");
     }
 
     #[tokio::test]

@@ -941,9 +941,8 @@ export function App() {
         setGeneration((g) => g + 1);
       } else {
         const message = res.error?.message ?? res.message;
-        const noAnswer = ['CLUSTER_OFFLINE', 'REQUEST_TIMEOUT', 'K8S_HTTP_504'].includes(res.error?.code ?? '');
         setMutationError(
-          noAnswer
+          res.error?.code === 'OUTCOME_UNKNOWN'
             ? { title: 'Outcome unknown', message: `The change may have run. Check the resource before trying again. (${message})` }
             : { title: 'Execution failed', message },
         );
