@@ -1,6 +1,6 @@
 use crate::{
-    ContextId, ErrorDetail, Generation, HelmRevisionDiff, IncidentFinding, LogLine, NamespaceScope,
-    RequestState, ResourceRef, TypedEdge,
+    ContextId, ErrorDetail, Generation, HelmRevisionDiff, HomeOverview, IncidentFinding, LogLine,
+    NamespaceScope, RequestState, ResourceRef, TypedEdge,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -408,9 +408,10 @@ pub enum AiAttachmentSpec {
         to_revision: i32,
         diff: HelmRevisionDiff,
     },
-    /// Counts of nodes, Pods, workloads and GPUs, which the engine reads.
+    /// Counts of nodes, Pods, workloads and GPUs.
     ClusterOverview {
         scope: NamespaceScope,
+        overview: Box<HomeOverview>,
     },
     /// Earlier questions and answers that the request follows up on, oldest first.
     Conversation {

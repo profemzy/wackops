@@ -10,6 +10,7 @@ import type {
   ContainerSummary,
   DependencyGraph,
   ErrorDetail,
+  HomeOverview,
   IncidentFinding,
   IncidentReport,
   LogLine,
@@ -980,10 +981,15 @@ describe('ready-made questions in the details panel', () => {
     const finding = ({ summary }: ResourceDetail, category = 'incident') =>
       ({ id: summary.resourceRef.name, category, title: 't', target: summary.resourceRef }) as IncidentFinding;
     const fetchPodLogs = vi.fn(async (): Promise<unknown[]> => [{ seq: 1, timestamp: null, text: 'panic' }]);
+    let overview: HomeOverview | null = { contextId: 'ctx-1' } as HomeOverview;
     setApiClientForTesting({
       getResourceDetail: async ({ name }: ResourceRef) => ({
         data: details.find((d) => d.summary.resourceRef.name === name),
       }),
+      getHomeOverview: async () => {
+        if (!overview) throw new Error('no counts');
+        return overview;
+      },
       fetchPodLogs,
     } as unknown as WackOpsApi);
     const scope = { kind: 'allNamespaces' } as const;
@@ -992,7 +998,7 @@ describe('ready-made questions in the details panel', () => {
         contextId: 'ctx-1',
         generation: 1,
         scope,
-        report: { findings, unread },
+        readReport: async () => ({ findings, unread }),
         question: 'What is wrong?',
         taskKind: 'checkCluster',
       });
@@ -1000,12 +1006,16 @@ describe('ready-made questions in the details panel', () => {
     const found = [...details.map((d) => finding(d)), finding(pod('old'), 'past')];
     const { request, gaps } = await check([...found, finding(pod('advice'), 'hygiene')]);
     expect(request.attachments).toEqual([
-      { kind: 'clusterOverview', scope },
+      { kind: 'clusterOverview', scope, overview },
       { kind: 'incidents', findings: found },
       expect.objectContaining({ kind: 'podLogs', podName: 'api', previous: true }),
     ]);
     expect(fetchPodLogs).toHaveBeenCalledTimes(1);
     expect([request.userPrompt, gaps]).toEqual(['What is wrong?', []]);
+
+    // The logs of a crash that is over do not help
+    const over = await check([finding(details[1]!, 'past')]);
+    expect(over.request.attachments.map((a) => a.kind)).toEqual(['clusterOverview', 'incidents']);
 
     // A healthy cluster can be checked too, and what is missing is said
     const error = { code: 'FORBIDDEN', message: 'no', httpStatus: 403 } as ErrorDetail;
@@ -1016,6 +1026,17 @@ describe('ready-made questions in the details panel', () => {
     const empty = await check(found);
     expect(empty.request.userPrompt).toContain("Pod api: The previous logs of container 'api' are empty.");
     expect(empty.gaps).toHaveLength(1);
+
+    // Many findings about one Pod do not hide the next one, and an unread Pod is named
+    const unknown = finding(pod('gone'));
+    const many = await check([...Array.from({ length: 6 }, () => unknown), finding(details[1]!)]);
+    expect(many.request.attachments[2]).toMatchObject({ podName: 'api' });
+    expect(many.gaps).toEqual([expect.stringContaining('Pod gone could not be read')]);
+
+    overview = null;
+    const uncounted = await check(found);
+    expect(uncounted.request.attachments.map((a) => a.kind)).toEqual(['incidents', 'podLogs']);
+    expect(uncounted.gaps).toEqual(['The counts of nodes, Pods and workloads could not be read. no counts']);
   });
 
   it('does not ask for a resource that was left while its logs were read', async () => {

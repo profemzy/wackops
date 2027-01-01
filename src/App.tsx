@@ -244,7 +244,7 @@ export function App() {
   const [aiProfiles, setAiProfiles] = useState<AiProviderProfile[]>([]);
   const [aiContextPolicies, setAiContextPolicies] = useState<AiContextPolicyEntry[]>([]);
   const [inspectorAiTrigger, setInspectorAiTrigger] = useState<InspectorAiTrigger | null>(null);
-  const [clusterCheck, setClusterCheck] = useState<string | null>(null);
+  const [clusterCheckRequested, setClusterCheckRequested] = useState(false);
   const [externalRbacDenial, setExternalRbacDenial] = useState<ExternalRbacDenialTrigger | null>(null);
   const aiTriggerSeqRef = useRef(0);
   const aiStreamCtrlRef = useRef<{ streaming: boolean; stop: () => void }>({
@@ -1037,15 +1037,10 @@ export function App() {
     n.toLowerCase().includes(nsFilter.trim().toLowerCase()),
   );
 
-  // The check-up that was asked for on Home, until Incident Lens starts it. Another cluster, scope or view drops it.
-  const clusterCheckKey = `${activeContextId}\n${scopeLabel(scope)}`;
   const requestClusterCheck = () => {
     handleNavigate('incidents');
-    setClusterCheck(clusterCheckKey);
+    setClusterCheckRequested(true);
   };
-  useEffect(() => {
-    if (route !== 'incidents') setClusterCheck(null);
-  }, [route]);
 
   const triggerExplainIncident = useCallback((finding: IncidentFinding) => {
     setSelectedResource(finding.target);
@@ -1643,8 +1638,8 @@ export function App() {
                 selectedUid={selectedResource?.uid ?? null}
                 aiAvailability={aiAvailability}
                 onSelectResource={setSelectedResource}
-                checkRequested={clusterCheck !== null && clusterCheck === clusterCheckKey}
-                onCheckHandled={() => setClusterCheck(null)}
+                checkRequested={clusterCheckRequested}
+                onCheckHandled={() => setClusterCheckRequested(false)}
                 onExplainIncident={triggerExplainIncident}
                 onPreviewMutation={(req) => void handlePreviewMutation(req)}
                 onOpenAiSettings={() => handleNavigate('settings')}

@@ -30,7 +30,7 @@ interface IncidentLensViewProps {
   scope: NamespaceScope;
   selectedUid?: string | null;
   aiAvailability?: AiAvailability;
-  /** Starts the check-up once the findings are there. */
+  /** Starts the check-up. */
   checkRequested?: boolean;
   onCheckHandled?: () => void;
   onSelectResource: (ref: ResourceRef) => void;
@@ -117,40 +117,56 @@ export function IncidentLensView({
   }, []);
 
   const seqRef = useRef(0);
-  const prevCtxRef = useRef<string | null>(null);
-  const load = async () => {
+  const prevKeyRef = useRef<string | null>(null);
+  const loadingRef = useRef<Promise<IncidentReport | null> | null>(null);
+  const read = async (): Promise<IncidentReport | null> => {
     if (!context) {
       setReport(null);
-      return;
+      return null;
     }
     const targetCtxId = context.id;
+    const key = `${targetCtxId}\n${scope.kind}\n${scopeLabel(scope)}`;
     const seq = ++seqRef.current;
-    if (prevCtxRef.current !== targetCtxId) {
-      prevCtxRef.current = targetCtxId;
-      setReport(null);
-    }
-    setState('loading');
+    const isRefresh = prevKeyRef.current === key && report !== null;
+    prevKeyRef.current = key;
+    // The findings of another cluster or scope must not be shown as those of this one
+    if (!isRefresh) setReport(null);
+    setState(isRefresh ? 'refreshing' : 'loading');
     setError(null);
     try {
       const res = await getApi().getIncidents(targetCtxId, generation, scope);
-      if (seq !== seqRef.current || res.contextId !== targetCtxId) return;
-      setState(res.state);
-      setError(res.error);
-      setReport(res.data);
-      onFreshness?.(targetCtxId, res.state, res.lastSuccessAt, res.error);
+      if (res.contextId !== targetCtxId) return null;
+      if (seq === seqRef.current) {
+        setState(res.state);
+        setError(res.error);
+        setReport(res.data);
+        onFreshness?.(targetCtxId, res.state, res.lastSuccessAt, res.error);
+      }
+      // Findings of an earlier read would reach the AI as if they were true now
+      return res.state === 'live' ? res.data : null;
     } catch (err) {
-      if (seq !== seqRef.current) return;
-      setReport(null);
-      setState('error');
-      setError({
-        code: 'INCIDENTS_ERROR',
-        message: String(err),
-        httpStatus: null,
-        retryable: true,
-        nextStep: 'Retry incident analysis.',
-        correlationId: 'local',
-      });
+      if (seq === seqRef.current) {
+        setReport(null);
+        setState('error');
+        setError({
+          code: 'INCIDENTS_ERROR',
+          message: String(err),
+          httpStatus: null,
+          retryable: true,
+          nextStep: 'Retry incident analysis.',
+          correlationId: 'local',
+        });
+      }
+      return null;
     }
+  };
+  const load = () => {
+    const loading = read();
+    loadingRef.current = loading;
+    void loading.finally(() => {
+      if (loadingRef.current === loading) loadingRef.current = null;
+    });
+    return loading;
   };
 
   useEffect(() => {
@@ -212,14 +228,14 @@ export function IncidentLensView({
 
   const gapNote = unread.length > 0 ? incidentGapNote(unread.map((u) => u.resource)) : null;
   const askAboutCluster = (question: string, followsUp = false) => {
-    if (!context || !report) return;
+    if (!context) return;
     void aiSession.prepare(
       () =>
         buildClusterCheck({
           contextId: context.id,
           generation: effectiveAiGen,
           scope,
-          report,
+          readReport: () => loadingRef.current ?? load(),
           question,
           taskKind: followsUp ? 'askQuestion' : 'checkCluster',
         }),
@@ -231,13 +247,13 @@ export function IncidentLensView({
       `Check up ${scope.kind === 'single' ? `the namespace ${scope.namespace}` : 'the cluster'}: what is wrong, what is most urgent, and how do I fix it?`,
     );
 
-  // Home asks for the check-up, which needs the findings
+  // Home asks for the check-up
   useEffect(() => {
-    if (!checkRequested || state === 'idle' || state === 'loading') return;
+    if (!checkRequested) return;
     onCheckHandled?.();
-    if (aiReady && shown) checkCluster();
+    if (aiReady) checkCluster();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [checkRequested, state, aiReady, shown]);
+  }, [checkRequested]);
 
   const toggleRule = (rule: string) => {
     setCollapsedRules((prev) => ({ ...prev, [rule]: !prev[rule] }));
@@ -427,20 +443,22 @@ export function IncidentLensView({
             onAsk={(question) => askAboutCluster(question, true)}
             onClickCitation={(cite: AiCitation) => {
               const logs = aiSession.lastRequest()?.attachments.find((a) => a.kind === 'podLogs');
-              if (cite.kind === 'log' && logs) {
-                const pod = findings.find(
-                  ({ target }) =>
-                    target.kind === 'Pod' && target.name === logs.podName && target.namespace === logs.namespace,
-                );
-                if (pod) onSelectResource(pod.target);
-              }
-              if (cite.kind === 'resource' && cite.resourceKind && cite.resourceName) {
-                const match = findings.find(
-                  (f) =>
-                    f.target.kind.toLowerCase() === cite.resourceKind?.toLowerCase() &&
-                    f.target.name.toLowerCase() === cite.resourceName?.toLowerCase(),
-                );
-                if (match) onSelectResource(match.target);
+              const [kind, name, namespace] =
+                cite.kind === 'log' && logs
+                  ? ['Pod', logs.podName, logs.namespace]
+                  : [cite.resourceKind, cite.resourceName, cite.resourceNamespace];
+              if (!kind || !name) return;
+              const same = (a: string | null, b: string) => a?.toLowerCase() === b.toLowerCase();
+              const targets = findings
+                .map((f) => f.target)
+                .filter((t) => same(t.kind, kind) && same(t.name, name) && (!namespace || same(t.namespace, namespace)));
+              if (new Set(targets.map((t) => t.uid)).size === 1) {
+                onSelectResource(targets[0]!);
+              } else if (targets.length > 1) {
+                // The answer does not say which one it means, so show them all
+                setNsFilter('all');
+                setCategoryFilter('all');
+                setSearch(name);
               }
             }}
             onPreviewDraftMutation={

@@ -196,49 +196,64 @@ export async function buildResourceQuestion({
   };
 }
 
-/** Takes the logs of the first of the most urgent incidents that is a crash. Line numbers of more Pods would be mixed up. */
+/** Takes the logs of the first of the most urgent Pods that is a crash. Line numbers of more Pods would be mixed up. */
 async function readWorstCrash(findings: IncidentFinding[], generation: Generation): Promise<Evidence> {
-  const pods = findings.filter((f) => f.category === 'incident' && f.target.kind === 'Pod').slice(0, 5);
+  const incidents = findings.filter((f) => f.category === 'incident' && f.target.kind === 'Pod');
+  const pods = [...new Map(incidents.map(({ target }) => [target.uid, target])).values()].slice(0, 5);
   const details = await Promise.all(
-    pods.map(({ target }) =>
+    pods.map((pod) =>
       getApi()
-        .getResourceDetail(target, generation)
-        .then((res) => res.data)
-        .catch(() => null),
+        .getResourceDetail(pod, generation)
+        .then(({ data, error }) => ({ pod, detail: data, error: error?.message }))
+        .catch((err) => ({ pod, detail: null, error: messageOf(err) })),
     ),
   );
-  for (const detail of details) {
+  const gaps: Gap[] = [];
+  for (const { pod, detail, error } of details) {
     const logs = detail && crashLogs(detail);
     if (logs) {
-      const { resourceRef } = detail.summary;
-      const read = await readLogs(resourceRef, logs);
-      return { ...read, gaps: read.gaps.map((g) => ({ ...g, what: `Pod ${resourceRef.name}: ${g.what}` })) };
+      const read = await readLogs(pod, logs);
+      return { ...read, gaps: [...gaps, ...read.gaps.map((g) => ({ ...g, what: `Pod ${pod.name}: ${g.what}` }))] };
     }
+    if (!detail) gaps.push({ what: `Pod ${pod.name} could not be read, so its logs may be missing.`, detail: error });
   }
-  return { gaps: [] };
+  return { gaps };
+}
+
+async function readOverview(contextId: string, generation: Generation, scope: NamespaceScope): Promise<Evidence> {
+  try {
+    const overview = await getApi().getHomeOverview(contextId, generation, scope);
+    return { attachment: { kind: 'clusterOverview', scope, overview }, gaps: [] };
+  } catch (err) {
+    return { gaps: [{ what: 'The counts of nodes, Pods and workloads could not be read.', detail: messageOf(err) }] };
+  }
 }
 
 interface ClusterCheck {
   contextId: string;
   generation: Generation;
   scope: NamespaceScope;
-  report: IncidentReport;
+  /** Reads the findings of `scope`. */
+  readReport: () => Promise<IncidentReport | null>;
   question: string;
   taskKind: 'checkCluster' | 'askQuestion';
 }
 
-/** A question about everything in scope, with the incidents, the counts and the logs of the worst crash. */
-export async function buildClusterCheck({ contextId, generation, scope, report, question, taskKind }: ClusterCheck) {
+/** A question about everything in scope, with the findings, the counts and the logs of the worst crash, all read now. */
+export async function buildClusterCheck({ contextId, generation, scope, readReport, question, taskKind }: ClusterCheck) {
+  const [report, overview] = await Promise.all([readReport(), readOverview(contextId, generation, scope)]);
+  if (!report) throw new Error('The findings could not be read, so nothing was sent to the AI.');
   const findings = report.findings.filter((f) => f.category !== 'hygiene');
-  const { attachment, gaps } = await readWorstCrash(findings, generation);
+  const crash = await readWorstCrash(findings, generation);
+  const gaps = [...overview.gaps, ...crash.gaps];
   const notes = [
     ...(report.unread.length > 0 ? [incidentGapNote(report.unread.map((u) => u.resource))] : []),
     ...gaps.map((g) => g.what),
   ];
   const attachments: AiAttachmentSpec[] = [
-    { kind: 'clusterOverview', scope },
+    ...(overview.attachment ? [overview.attachment] : []),
     { kind: 'incidents', findings },
-    ...(attachment ? [attachment] : []),
+    ...(crash.attachment ? [crash.attachment] : []),
   ];
   return {
     request: { contextId, generation, taskKind, userPrompt: [question, ...notes].join(' '), attachments },

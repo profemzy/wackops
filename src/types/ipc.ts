@@ -1026,7 +1026,7 @@ export type AiAttachmentSpec =
       toRevision: number;
       diff: HelmRevisionDiff;
     }
-  | { kind: 'clusterOverview'; scope: NamespaceScope }
+  | { kind: 'clusterOverview'; scope: NamespaceScope; overview: HomeOverview }
   | { kind: 'conversation'; turns: AiConversationTurn[] };
 
 /** A question of the user with the answer of the AI. */

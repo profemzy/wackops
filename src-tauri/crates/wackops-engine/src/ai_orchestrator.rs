@@ -758,10 +758,7 @@ impl WackOpsEngine {
                         resource_refs: vec![("Pod".into(), pod_name, Some(namespace))],
                     });
                 }
-                AiAttachmentSpec::ClusterOverview { scope } => {
-                    let overview = self
-                        .build_home_overview(&req.context_id, req.generation, &scope)
-                        .await;
+                AiAttachmentSpec::ClusterOverview { scope, overview } => {
                     att_inputs.push(ContextAttachmentInput {
                         id: format!("overview-{idx}"),
                         label: "Cluster overview".into(),
@@ -775,11 +772,11 @@ impl WackOpsEngine {
                     });
                 }
                 AiAttachmentSpec::Incidents { findings } => {
-                    let (raw_text, shown) = findings_text(&findings);
+                    let (raw_text, shown, found) = findings_text(&findings);
                     let is_event = |source: &str| source.eq_ignore_ascii_case("Event");
                     att_inputs.push(ContextAttachmentInput {
                         id: format!("incidents-{idx}"),
-                        label: format!("Incidents ({})", shown.len()),
+                        label: format!("Incidents ({found})"),
                         kind: "incidents".into(),
                         priority: 1,
                         raw_text,
@@ -1402,11 +1399,22 @@ impl WackOpsEngine {
 
 const MAX_EVIDENCE: usize = 4;
 
-/// Active incidents first, then warnings about problems that are over. Hygiene advice is not listed.
-fn findings_text(findings: &[IncidentFinding]) -> (String, Vec<&IncidentFinding>) {
+/// Active incidents first, then warnings about problems that are over, and how many there are of
+/// both. Hygiene advice is not listed.
+fn findings_text(findings: &[IncidentFinding]) -> (String, Vec<&IncidentFinding>, usize) {
     const MAX_ACTIVE: usize = 25;
     const MAX_PAST: usize = 8;
-    let mut lines = Vec::new();
+    /// The evidence of more incidents would take the room of other incidents.
+    const WITH_EVIDENCE: usize = 10;
+    let count = |category| findings.iter().filter(|f| f.category == category).count();
+    let (active, past) = (
+        count(FindingCategory::Incident),
+        count(FindingCategory::Past),
+    );
+    // The total comes first, because a long list is cut at its end
+    let mut lines = vec![format!(
+        "Found: {active} active incidents, {past} recent warnings about problems that are over. The most urgent come first."
+    )];
     let mut shown = Vec::new();
     for (category, heading, max) in [
         (FindingCategory::Incident, "Active now:", MAX_ACTIVE),
@@ -1427,7 +1435,12 @@ fn findings_text(findings: &[IncidentFinding]) -> (String, Vec<&IncidentFinding>
                 "- [{:?}] [{}/{}] in {namespace}: {} (x{}): {}",
                 f.severity, f.target.kind, f.target.name, f.title, f.occurrence_count, f.summary
             ));
-            for e in f.evidence.iter().take(MAX_EVIDENCE) {
+            let evidence = if shown.len() < WITH_EVIDENCE {
+                MAX_EVIDENCE
+            } else {
+                0
+            };
+            for e in f.evidence.iter().take(evidence) {
                 lines.push(format!(
                     "    evidence({}.{}): {}",
                     e.source, e.field, e.message
@@ -1437,10 +1450,7 @@ fn findings_text(findings: &[IncidentFinding]) -> (String, Vec<&IncidentFinding>
         }
         lines.extend(left_out(of_category.len(), max));
     }
-    if lines.is_empty() {
-        lines.push("No incidents were found.".into());
-    }
-    (lines.join("\n"), shown)
+    (lines.join("\n"), shown, active + past)
 }
 
 fn overview_text(overview: &HomeOverview, scope: &NamespaceScope) -> String {
@@ -1478,17 +1488,19 @@ fn overview_text(overview: &HomeOverview, scope: &NamespaceScope) -> String {
             ),
         ),
         read(
-            "Workloads",
+            "Deployments",
             overview.workloads_state,
             format!(
                 "{} of {} degraded",
                 count(overview.workloads_degraded),
-                count(
-                    overview
-                        .primary_workloads_total
-                        .or(overview.workloads_total)
-                )
+                count(overview.workloads_total)
             ),
+        ),
+        format!(
+            "Number of other workloads, without their health: StatefulSets {}, DaemonSets {}, CronJobs {}",
+            count(overview.statefulsets_total),
+            count(overview.daemonsets_total),
+            count(overview.cronjobs_total)
         ),
     ];
     if let Some(gpus) = &overview.gpus {
@@ -1561,15 +1573,21 @@ mod tests {
     fn findings_say_what_is_over_and_what_is_not_listed() {
         let mut findings = vec![finding("past", "old"), finding("hygiene", "advice")];
         findings.extend((0..30).map(|i| finding("incident", &format!("api-{i}"))));
-        let (text, shown) = findings_text(&findings);
-        assert!(text.starts_with("Active now:\n- [Critical] [Pod/api-0] in shop: Crash (x3): It"));
+        let (text, shown, found) = findings_text(&findings);
+        assert!(text.starts_with("Found: 30 active incidents, 1 recent warnings about"));
+        assert!(text.contains("\nActive now:\n- [Critical] [Pod/api-0] in shop: Crash (x3): It"));
+        assert_eq!(text.matches("evidence(").count(), 10);
         assert!(text.contains("evidence(Event.BackOff): m"));
         assert!(text.contains(
             "(5 more, not listed)\nOver, but warned about recently:\n- [Critical] [Pod/old]"
         ));
         assert!(!text.contains("advice"));
-        assert_eq!(shown.len(), 26);
-        assert_eq!(findings_text(&[]).0, "No incidents were found.");
+        assert_eq!((shown.len(), found), (26, 31));
+        assert!(
+            findings_text(&[])
+                .0
+                .starts_with("Found: 0 active incidents, 0 recent")
+        );
     }
 
     #[test]
@@ -1580,7 +1598,7 @@ mod tests {
             "nodesState": "unauthorized", "nodesTotal": 0, "nodesReady": 0,
             "podsState": "live", "podsTotal": 9, "podsRunning": 7, "podsSucceeded": null,
             "podsFailing": 2, "podsPending": 0,
-            "workloadsState": "stale", "workloadsTotal": 4, "workloadsDegraded": 1,
+            "workloadsState": "stale", "workloadsTotal": 4, "workloadsDegraded": 1, "statefulsetsTotal": 6,
             "eventsState": "live", "warningEvents": [], "recentActivity": [],
             "incidentsUnread": ["Nodes"], "incidentCount": 1, "hygieneCount": 5,
             "topHygieneRules": [{ "ruleKey": "r", "title": "No memory limit", "count": 5 }],
@@ -1595,7 +1613,8 @@ mod tests {
             "Scope: shop",
             "Nodes: could not be read",
             "Pods: 9 (running 7, pending 0, failing 2, completed unknown)",
-            "Workloads: 1 of 4 degraded (old, the latest read failed)",
+            "Deployments: 1 of 4 degraded (old, the latest read failed)",
+            "Number of other workloads, without their health: StatefulSets 6, DaemonSets unknown, CronJobs unknown",
             "Incidents may be missing, because these could not be read: Nodes",
             "  - No memory limit (x5)",
         ] {

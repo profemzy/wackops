@@ -1,7 +1,8 @@
 import { describe, expect, it, afterEach, vi } from 'vitest';
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { App } from '@/App';
 import { resetApiClient, setApiClientForTesting, type WackOpsApi } from '@/api/client';
+import { HomeView } from '@/views/HomeView';
 import type {
   ContextInfo,
   HomeOverview,
@@ -676,6 +677,37 @@ describe('WackOps UI truthfulness and safety invariants', () => {
       await screen.findByRole('button', { name: 'Check Cluster' });
       expect(prepareAiPrompt).toHaveBeenCalledTimes(1);
     }
+  });
+
+  it('offers the check-up on Home only with contact to the cluster, and names its scope', async () => {
+    const show = async (api: WackOpsApi, scope: NamespaceScope) => {
+      cleanup();
+      setApiClientForTesting(api);
+      const noop = () => {};
+      const context = (await api.listContexts())[0]!;
+      const onFreshness = vi.fn();
+      render(
+        <HomeView
+          context={context}
+          generation={1}
+          scope={scope}
+          syncing={false}
+          onNavigate={noop}
+          onSync={noop}
+          onEnableDemo={noop}
+          onSelectResource={noop}
+          onCheckCluster={noop}
+          onFreshness={onFreshness}
+        />,
+      );
+      await waitFor(() => expect(onFreshness).toHaveBeenCalled());
+    };
+    await show(buildMockApi(), { kind: 'allNamespaces' });
+    await screen.findByRole('button', { name: 'Check Cluster' });
+    await show(buildMockApi(), { kind: 'single', namespace: 'payments' });
+    await screen.findByRole('button', { name: 'Check Namespace' });
+    await show(buildMockApi({ offline: true }), { kind: 'allNamespaces' });
+    expect(screen.queryByRole('button', { name: /^Check / })).not.toBeInTheDocument();
   });
 
   it('asks about a denied request once, and not again when the RBAC view is opened later', async () => {

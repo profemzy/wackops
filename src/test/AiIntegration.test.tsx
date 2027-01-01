@@ -25,6 +25,7 @@ import type {
   AiStreamEnvelope,
   ContextInfo,
   HelmReleaseSummary,
+  IncidentFinding,
   NamespaceScope,
   PrepareAiPromptRequest,
   PreparedPromptManifest,
@@ -1044,6 +1045,158 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
     rerender(lens({ kind: 'single', namespace: 'billing' }));
     await waitFor(() => expect(screen.queryByText('One.')).not.toBeInTheDocument());
     expect(screen.queryByText('Earlier in this conversation')).not.toBeInTheDocument();
+  });
+
+  it('reads the findings again for each question, and only for the scope of the click', async () => {
+    const base = buildMinimalMockApi({});
+    const pod = (name: string, namespace: string) => ({
+      contextId: 'ctx-a',
+      apiVersion: 'v1',
+      kind: 'Pod',
+      plural: 'pods',
+      namespace,
+      name,
+      uid: `${namespace}/${name}`,
+      resourceVersion: null,
+    });
+    const finding = (name: string, namespace: string) =>
+      ({
+        id: `${namespace}/${name}`,
+        category: 'incident',
+        severity: 'critical',
+        title: `Crash in ${namespace}`,
+        summary: '',
+        evidence: [],
+        guidance: '',
+        target: pod(name, namespace),
+      }) as unknown as IncidentFinding;
+    const { getIncidents } = base;
+    const loads: (() => void)[] = [];
+    base.getIncidents = async (...args) => {
+      await new Promise<void>((resolve) => loads.push(resolve));
+      const scope = args[2];
+      const findings =
+        scope.kind === 'single' ? [finding('only', scope.namespace)] : [finding('db', 'staging'), finding('db', 'prod')];
+      return { ...(await getIncidents(...args)), data: { findings, unread: [] } };
+    };
+    base.getResourceDetail = async () => {
+      throw new Error('pod is gone');
+    };
+    const sent: PrepareAiPromptRequest[] = [];
+    base.prepareAiPrompt = async (req) => {
+      sent.push(req);
+      return { ...req, manifestId: 'm', egressPolicy: 'allow', endpointHost: 'h', attachments: [] } as never;
+    };
+    base.sendAiPrompt = async (_id, onEvent) => {
+      const cite = (targetLabel: string, resourceNamespace: string | null) => ({
+        tag: `[${targetLabel}]`,
+        kind: 'resource',
+        targetLabel,
+        resourceKind: 'Pod',
+        resourceName: 'db',
+        resourceNamespace,
+        verified: true,
+      });
+      const citations = [cite('Which db', null), cite('The prod db', 'prod')];
+      const result = { summary: '', citations, drafts: [], followUps: [], rawMarkdown: 'Down.' };
+      const payload = { type: 'completed', result, usage: null, durationMs: 1, end: 'finished' };
+      onEvent({ streamId: 's', contextId: context.id, generation: 1, payload } as never);
+      return 's';
+    };
+    setApiClientForTesting(base);
+    const context = (await base.listContexts())[0]!;
+    const onSelectResource = vi.fn();
+    const onCheckHandled = vi.fn();
+    const lens = (scope: NamespaceScope, checkRequested = false, aiAvailability: 'ready' | 'disabled' = 'ready') => (
+      <IncidentLensView
+        context={context}
+        generation={1}
+        scope={scope}
+        aiAvailability={aiAvailability}
+        checkRequested={checkRequested}
+        onCheckHandled={onCheckHandled}
+        onSelectResource={onSelectResource}
+      />
+    );
+    const finish = () => act(async () => loads.splice(0).forEach((done) => done()));
+    const all = { kind: 'allNamespaces' } as const;
+    const { rerender } = render(lens(all, true));
+    expect(onCheckHandled).toHaveBeenCalledTimes(1);
+    await act(async () => {});
+    // The view and the check-up share one read
+    expect(loads).toHaveLength(1);
+
+    // Another namespace drops the check-up, and coming back does not start it again
+    rerender(lens({ kind: 'single', namespace: 'payments' }));
+    await finish();
+    await screen.findByText('Crash in payments');
+    expect(screen.getByRole('button', { name: 'Check Namespace' })).toBeInTheDocument();
+    rerender(lens(all));
+    fireEvent.click(screen.getByRole('button', { name: /Re-analyze|Analyzing/ }));
+    expect(screen.queryByText('Crash in payments')).not.toBeInTheDocument();
+    await finish();
+    await screen.findByText('Crash in prod');
+    expect(sent).toEqual([]);
+
+    // The click reads again, while the earlier findings stay in view
+    fireEvent.click(screen.getByRole('button', { name: 'Check Cluster' }));
+    await waitFor(() => expect(loads).toHaveLength(1));
+    expect(screen.getByText('Crash in prod')).toBeInTheDocument();
+    expect(sent).toEqual([]);
+    await finish();
+    await screen.findByText('Down.');
+    expect(sent[0]!.attachments).toContainEqual({
+      kind: 'incidents',
+      findings: [finding('db', 'staging'), finding('db', 'prod')],
+    });
+    expect(screen.getByRole('list', { name: 'Missing from this question' })).toHaveTextContent(
+      'Pod db could not be read, so its logs may be missing. pod is gone',
+    );
+
+    // A name that exists twice is not guessed
+    fireEvent.click(screen.getByRole('button', { name: 'Which db' }));
+    expect(onSelectResource).not.toHaveBeenCalled();
+    expect(screen.getByLabelText(/filter/i, { selector: 'input' })).toHaveValue('db');
+    fireEvent.click(screen.getByRole('button', { name: 'The prod db' }));
+    expect(onSelectResource).toHaveBeenCalledWith(pod('db', 'prod'));
+
+    // A cited log line opens its Pod
+    const cited = { tag: '[Log L1]', kind: 'log', targetLabel: 'Log L1', logSeq: 1, verified: true };
+    const crash = { name: 'db', state: 'Waiting', reason: 'CrashLoopBackOff', restarts: 3 };
+    base.getResourceDetail = async (resourceRef) =>
+      ({
+        data: { summary: { resourceRef, kind: 'Pod', containers: [crash] }, conditions: [] },
+      }) as never;
+    base.fetchPodLogs = async () => [{ seq: 1, timestamp: null, text: 'panic' }] as never;
+    const { sendAiPrompt } = base;
+    base.sendAiPrompt = (id, onEvent) =>
+      sendAiPrompt(id, (event) => {
+        if (event.payload.type === 'completed') event.payload.result.citations = [cited as never];
+        onEvent(event);
+      });
+    fireEvent.click(screen.getByRole('button', { name: 'Check Cluster' }));
+    await waitFor(() => expect(loads).toHaveLength(1));
+    await finish();
+    fireEvent.click(await screen.findByRole('button', { name: 'Log L1' }));
+    expect(onSelectResource).toHaveBeenLastCalledWith(pod('db', 'staging'));
+    expect(sent).toHaveLength(2);
+
+    // Old findings are shown, but not sent
+    const { getIncidents: live } = base;
+    base.getIncidents = async (...args) => ({ ...(await live(...args)), state: 'stale' });
+    fireEvent.click(screen.getByRole('button', { name: 'Check Cluster' }));
+    await waitFor(() => expect(loads).toHaveLength(1));
+    await finish();
+    await screen.findByText(/The findings could not be read, so nothing was sent to the AI/);
+    expect(screen.getByText('Crash in prod')).toBeInTheDocument();
+    expect(sent).toHaveLength(2);
+    base.getIncidents = live;
+
+    cleanup();
+    render(lens(all, true, 'disabled'));
+    await finish();
+    await screen.findByText('Crash in prod');
+    expect(sent).toHaveLength(2);
   });
 
   it('keeps a Helm conversation to the release and the revisions that are shown', async () => {
