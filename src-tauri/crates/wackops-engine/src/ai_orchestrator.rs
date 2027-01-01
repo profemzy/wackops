@@ -501,6 +501,7 @@ impl WackOpsEngine {
         // Gather & sanitize attachments strictly in Rust
         let mut att_inputs: Vec<ContextAttachmentInput> = Vec::new();
         let mut user_prompt = req.user_prompt.clone();
+        let mut known_names = Vec::new();
         let mut default_target: Option<ResourceRef> = None;
 
         for (idx, spec) in req.attachments.into_iter().enumerate() {
@@ -973,6 +974,7 @@ impl WackOpsEngine {
                 }
                 AiAttachmentSpec::Conversation { turns } => {
                     user_prompt = refer_to_answer(&user_prompt, turns.len());
+                    known_names.extend(turns.iter().flat_map(|t| t.hidden_names.clone()));
                     att_inputs.push(ContextAttachmentInput {
                         id: format!("conversation-{idx}"),
                         label: "Earlier questions and answers".into(),
@@ -1001,6 +1003,7 @@ impl WackOpsEngine {
             &settings,
             scrub_pii,
             &user_prompt,
+            &known_names,
             att_inputs,
             &disabled_set,
             default_target,
@@ -1291,6 +1294,7 @@ impl WackOpsEngine {
                         &bundle.citation_index,
                         bundle.default_target.as_ref(),
                         &manifest.context_id,
+                        &manifest.hidden_names,
                     );
                     let incomplete = match outcome.end {
                         AiAnswerEnd::Finished => None,

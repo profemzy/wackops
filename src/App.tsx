@@ -238,7 +238,7 @@ export function App() {
     defaultLogTailLines: 80,
     defaultMaxEvents: 20,
     defaultContextPolicy: 'ask',
-    scrubNetworkAndPii: false,
+    scrubNetworkAndPii: true,
     extraRedactedPrefixes: [],
   });
   const [aiProfiles, setAiProfiles] = useState<AiProviderProfile[]>([]);

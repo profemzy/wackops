@@ -383,6 +383,7 @@ describe('ready-made questions in the details panel', () => {
       egressPolicy,
       endpointHost: 'ai.example',
       endpointClass: 'loopback',
+      hiddenNames: [],
       warnings: [],
       attachments: [],
       redactionStats: {},
@@ -760,6 +761,63 @@ describe('ready-made questions in the details panel', () => {
       ask('Prepare');
     };
 
+    it('shows real names, but sends the placeholders back with what they stand for', async () => {
+      const draft = { kind: 'createYaml', title: 'Fix it', yamlContent: 'host: db.shop.svc', target: {} };
+      const answer = completed('[IP_1] refuses [HOST_1] of [EMAIL_1] in /home/[USER_1], not [IP_7].', ['Is [IP_1] up?']);
+      Object.assign((answer as { result: object }).result, { drafts: [draft] });
+      const first = [
+        { placeholder: '[EMAIL_1]', value: 'ops@example.com' },
+        { placeholder: '[HOST_1]', value: 'db.shop.svc' },
+        { placeholder: '[IP_1]', value: '10.0.0.7' },
+        { placeholder: '[USER_1]', value: 'node' },
+      ];
+      const second = [...first, { placeholder: '[IP_7]', value: '10.0.0.77' }];
+      const asked: PrepareAiPromptRequest[] = [];
+      await start({
+        ...chat(answer, completed('[IP_1] runs, unlike [IP_7].'), completed('Nothing hidden.')),
+        prepareAiPrompt: async (req) => {
+          asked.push(req);
+          if (asked.length === 2) throw new Error('offline');
+          return { ...manifestOf(req, 'allow'), hiddenNames: asked.length === 1 ? first : second };
+        },
+      });
+      const note = /The AI only saw placeholders/;
+      const writeText = vi.fn();
+      vi.stubGlobal('navigator', Object.assign(Object.create(navigator), { clipboard: { writeText } }));
+      fireEvent.click(await screen.findByRole('button', { name: /Why does it crash/ }));
+      const shownFirst = '10.0.0.7 refuses db.shop.svc of ops@example.com in /home/node, not [IP_7].';
+      await screen.findByText(shownFirst);
+      expect(screen.getByText(note)).toBeInTheDocument();
+      expect(screen.getByText('host: db.shop.svc')).toBeInTheDocument();
+      ask('Copy');
+      expect(writeText).toHaveBeenCalledWith(shownFirst);
+      vi.unstubAllGlobals();
+
+      ask('Is 10.0.0.7 up?');
+      // Also while there is no request yet that says what they stand for
+      await screen.findByText(/offline/);
+      expect(screen.getByText('Is 10.0.0.7 up?')).toHaveClass('ai-question');
+      ask('Retry');
+      await screen.findByText('10.0.0.7 runs, unlike 10.0.0.77.');
+      expect(screen.getByText('Is 10.0.0.7 up?')).toHaveClass('ai-question');
+      // The first answer made [IP_7] up, so it does not get the value that came later
+      expect(within(earlier()!).getByText(shownFirst)).toBeInTheDocument();
+      expect(asked[1]!.userPrompt).toBe('Is [IP_1] up?');
+      const raw = (answer as { result: { rawMarkdown: string } }).result.rawMarkdown;
+      expect(turnsOf(asked[1])).toEqual([{ question: asked[0]!.userPrompt, answer: raw, hiddenNames: first }]);
+
+      type('And now?');
+      await screen.findByText('Nothing hidden.');
+      expect(screen.queryByText(note)).not.toBeInTheDocument();
+      expect(within(earlier()!).getByText('Is 10.0.0.7 up?')).toBeInTheDocument();
+      expect(within(earlier()!).getByText(shownFirst)).toBeInTheDocument();
+      expect(turnsOf(asked[3])![1]).toEqual({
+        question: 'Is [IP_1] up?',
+        answer: '[IP_1] runs, unlike [IP_7].',
+        hiddenNames: second,
+      });
+    });
+
     it('asks a suggested question with the earlier answer and fresh logs, and then a typed one', async () => {
       const { asked, fetchPodLogs } = await start(
         chat(completed('No database.', ['Is the Service up?']), completed('It is not.'), completed('Start it.'), completed('Started.')),
@@ -787,13 +845,13 @@ describe('ready-made questions in the details panel', () => {
         'conversation',
       ]);
       expect(fetchPodLogs).toHaveBeenCalledTimes(2);
-      const turns = [{ question: first, answer: 'No database.' }];
+      const turns = [{ question: first, answer: 'No database.', hiddenNames: [] }];
       expect(turnsOf(asked[1])).toEqual(turns);
       expect(within(earlier()!).getByText(first)).toBeInTheDocument();
 
       type('What now?');
       await screen.findByText('Start it.');
-      expect(turnsOf(asked[2])).toEqual([...turns, { question: 'Is the Service up?', answer: 'It is not.' }]);
+      expect(turnsOf(asked[2])).toEqual([...turns, { question: 'Is the Service up?', answer: 'It is not.', hiddenNames: [] }]);
 
       // The same request again, without its own answer
       fireEvent.click(screen.getByRole('button', { name: 'Regenerate' }));

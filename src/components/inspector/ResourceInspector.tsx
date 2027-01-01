@@ -1582,6 +1582,7 @@ export function ResourceInspector({
                   <AiAnalysisCard
                     title={`${effectiveKind}/${target.name}`}
                     question={aiSession.state.question}
+                    names={aiSession.names}
                     modelLabel={aiSession.state.manifest?.model}
                     endpointHost={aiSession.state.manifest?.endpointHost}
                     streaming={aiSession.state.streaming}
