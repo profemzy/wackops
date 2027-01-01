@@ -89,7 +89,7 @@ pub fn service_facts(data: &Value) -> GpuFacts {
     GpuFacts::Service {
         load_failure,
         not_ready_reason: texts.find(|t| !t.is_empty()).map(String::from),
-        scales_to_zero: data.pointer("/spec/predictor/minReplicas") == Some(&Value::from(0)),
+        is_undecided: ready.and_then(|c| c.get("status")?.as_str()) == Some("Unknown"),
     }
 }
 

@@ -1,10 +1,10 @@
 //! Reads what a previewed change can affect.
 
-use crate::WackOpsEngine;
+use crate::{WackOpsEngine, unreadable_error};
 use futures::future::join_all;
 use wackops_domain::{
-    ActionPreview, BlastRadius, ContextId, DiffLineKind, ErrorDetail, Generation, MutationKind,
-    MutationRequest, NamespaceScope, RequestState, ResourceSummary,
+    ActionPreview, ApiResourceDescriptor, BlastRadius, ContextId, DiffLineKind, ErrorDetail,
+    Generation, MutationKind, MutationRequest, NamespaceScope, RequestState, ResourceSummary,
 };
 use wackops_graph::{Change, Template, blast_radius};
 use wackops_kube::client::list_dynamic_resources;
@@ -147,8 +147,7 @@ impl WackOpsEngine {
         Ok(Some(result))
     }
 
-    /// Reads a list only for this answer, so a failure does not change what other views show.
-    /// `None` if it could not be read, and empty if the cluster does not have this kind.
+    /// `None` if the list could not be read, and empty if the cluster does not have this kind.
     async fn list_related(
         &self,
         context_id: &ContextId,
@@ -156,11 +155,6 @@ impl WackOpsEngine {
         plural: &str,
         scope: &NamespaceScope,
     ) -> Option<Vec<ResourceSummary>> {
-        if self.demo_clusters.read().await.contains_key(context_id) {
-            let list = self.list_resources(context_id, Generation(0), plural, None, scope);
-            let list = list.await;
-            return list.data.filter(|_| list.state == RequestState::Live);
-        }
         let (descriptor, discovered) = {
             let contexts = self.contexts.read().await;
             let context = contexts.get(context_id)?;
@@ -168,12 +162,32 @@ impl WackOpsEngine {
             let found = all.find(|d| d.group == group && d.plural == plural);
             (found.cloned(), context.descriptors_discovered)
         };
-        let Some(descriptor) = descriptor else {
-            return discovered.then(Vec::new);
-        };
-        let client = self.get_or_build_client(context_id).await.ok()?;
-        let list = list_dynamic_resources(&client, context_id, &descriptor, scope);
-        list.await.ok()
+        match descriptor {
+            Some(descriptor) => self.read_list(context_id, &descriptor, scope).await.ok(),
+            None => discovered.then(Vec::new),
+        }
+    }
+
+    /// Reads a list only for one answer. A failure does not change what other views show.
+    pub(crate) async fn read_list(
+        &self,
+        context_id: &ContextId,
+        descriptor: &ApiResourceDescriptor,
+        scope: &NamespaceScope,
+    ) -> Result<Vec<ResourceSummary>, ErrorDetail> {
+        if self.demo_clusters.read().await.contains_key(context_id) {
+            let (plural, version) = (&descriptor.plural, Some(descriptor.api_version.as_str()));
+            let list = self.list_resources(context_id, Generation(0), plural, version, scope);
+            let list = list.await;
+            return match list.data.filter(|_| list.state == RequestState::Live) {
+                Some(items) => Ok(items),
+                None => Err(list.error.unwrap_or_else(unreadable_error)),
+            };
+        }
+        let client = self.get_or_build_client(context_id).await;
+        let client = client.map_err(|e| e.to_error_detail())?;
+        let list = list_dynamic_resources(&client, context_id, descriptor, scope);
+        list.await.map_err(|e| e.to_error_detail())
     }
 }
 

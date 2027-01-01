@@ -2977,7 +2977,7 @@ impl WackOpsEngine {
             self.list_resources(context_id, generation, "cronjobs", Some("batch/v1"), scope),
             self.list_resources(context_id, generation, "jobs", Some("batch/v1"), scope),
             self.list_events_scoped(context_id, generation, scope),
-            self.known_ai_services(context_id, generation, scope),
+            self.known_ai_services(context_id, scope),
         );
 
         let (ctx_name, is_demo, k8s_ver, conn_state, last_contact, ctx_err) = self
@@ -3394,7 +3394,7 @@ impl WackOpsEngine {
             ),
             self.list_resources(context_id, generation, "jobs", Some("batch/v1"), scope),
             self.list_events_scoped(context_id, generation, scope),
-            self.known_ai_services(context_id, generation, scope),
+            self.known_ai_services(context_id, scope),
         );
 
         let (findings, unread) =
@@ -3697,7 +3697,8 @@ fn find_incidents(
     .filter(|(_, state)| is_current(*state))
     .map(|(kind, _)| kind)
     .collect();
-    let sees_all_pods = pods.scope == NamespaceScope::AllNamespaces && is_current(pods.state);
+    let is_outdated = !is_current(pods.state) || (nodes.data.is_some() && !is_current(nodes.state));
+    let in_all_namespaces = pods.scope == NamespaceScope::AllNamespaces;
     let findings = pods.data.take().map(|mut all| {
         let pod_count = all.len();
         let node_list = nodes.data.clone();
@@ -3717,12 +3718,18 @@ fn find_incidents(
                 fault.target = node.resource_ref.clone();
             }
         }
-        let pods = match sees_all_pods {
-            true => PodsRead::AllNamespaces(&all[..pod_count]),
-            false => PodsRead::Partial(&all[..pod_count]),
+        let pod_list = &all[..pod_count];
+        let pods = if is_outdated {
+            PodsRead::Outdated(pod_list)
+        } else if in_all_namespaces {
+            PodsRead::AllNamespaces(pod_list)
+        } else {
+            PodsRead::Partial(pod_list)
         };
         let found = add_gpu_incidents(found, node_list.as_deref(), pods, &ai_services);
-        gpu_faults.into_iter().chain(found).collect()
+        let mut findings: Vec<_> = gpu_faults.into_iter().chain(found).collect();
+        findings.sort_by_key(|f| f.severity);
+        findings
     });
     (findings, unread)
 }
@@ -5353,6 +5360,78 @@ mod tests {
             .await;
         assert_eq!(home.pods_state, RequestState::Live);
         assert_eq!(home.events_state, RequestState::Unauthorized);
+    }
+
+    #[test]
+    fn old_data_does_not_say_which_gpus_are_free() {
+        let context_id = ContextId::new("prod");
+        let read = |state, kind: &str, object: serde_json::Value| {
+            let object = serde_json::from_value(object).unwrap();
+            let plural = format!("{}s", kind.to_lowercase());
+            let item = wackops_kube::projection::project_dynamic_object(
+                &context_id,
+                "v1",
+                kind,
+                &plural,
+                &object,
+            );
+            let mut list = ScopedResponse::live(
+                context_id.clone(),
+                Generation(1),
+                NamespaceScope::AllNamespaces,
+                vec![item],
+                1,
+            );
+            list.state = state;
+            list
+        };
+        let node = serde_json::json!({
+            "metadata": { "name": "gpu-1", "uid": "n" },
+            "status": {
+                "capacity": { "nvidia.com/gpu": "1" }, "allocatable": { "nvidia.com/gpu": "1" },
+                "conditions": [{ "type": "Ready", "status": "True" }]
+            }
+        });
+        let pod = serde_json::json!({
+            "metadata": { "name": "chat", "namespace": "ai", "uid": "p" },
+            "spec": { "containers": [{ "name": "main", "resources": { "limits": { "nvidia.com/gpu": "1" } } }] },
+            "status": { "phase": "Pending", "conditions": [{
+                "type": "PodScheduled", "status": "False", "reason": "Unschedulable", "message": "no"
+            }] }
+        });
+        let summary = |pods, nodes| {
+            let (nothing, events) = (
+                || ScopedResponse {
+                    data: Some(Vec::new()),
+                    ..read(RequestState::Live, "Pod", pod.clone())
+                },
+                ScopedResponse::live(
+                    context_id.clone(),
+                    Generation(1),
+                    NamespaceScope::AllNamespaces,
+                    Vec::new(),
+                    1,
+                ),
+            );
+            let (found, _) = find_incidents(
+                &mut read(pods, "Pod", pod.clone()),
+                read(nodes, "Node", node.clone()),
+                nothing(),
+                nothing(),
+                &events,
+                Default::default(),
+                Vec::new(),
+            );
+            let found = found.unwrap().into_iter();
+            let mut blocked = found.filter(|f| f.title.starts_with("No node for GPU Pod"));
+            blocked.next().unwrap().summary
+        };
+        use RequestState::{Live, Stale};
+        assert!(summary(Live, Live).contains("something else keeps it"));
+        for (pods, nodes) in [(Stale, Stale), (Stale, Live), (Live, Stale)] {
+            let summary = summary(pods, nodes);
+            assert!(summary.contains("from an earlier read"), "{summary}");
+        }
     }
 
     /// As after a sync that found only the kinds of Kubernetes itself.

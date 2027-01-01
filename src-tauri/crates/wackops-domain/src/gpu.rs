@@ -23,7 +23,8 @@ pub enum GpuFacts {
         load_failure: Option<String>,
         /// What the service itself says about why it is not ready.
         not_ready_reason: Option<String>,
-        scales_to_zero: bool,
+        /// It works on a change, so it does not say yet whether it is ready.
+        is_undecided: bool,
     },
 }
 

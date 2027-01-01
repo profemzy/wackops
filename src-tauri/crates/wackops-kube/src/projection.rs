@@ -1023,7 +1023,9 @@ pub fn project_dynamic_object(
         _ => {
             // For CRDs and unmapped kinds, derive status truthfully from status fields/conditions;
             // never fabricate "Active" when no status exists.
-            if api_version.starts_with("serving.kserve.io/") {
+            if api_version.starts_with("serving.kserve.io/")
+                || (api_version.starts_with("apps.nvidia.com/") && kind == "NIMService")
+            {
                 gpu = Some(service_facts(data));
             }
             if api_version.starts_with("gateway.networking.k8s.io/") {

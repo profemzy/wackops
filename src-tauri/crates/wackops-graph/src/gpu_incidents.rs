@@ -1,12 +1,15 @@
 //! Finds GPU problems that the general incident rules miss or cannot explain.
 
 use crate::container_state_field;
-use crate::gpu::{PodsRead, belongs_to, build_gpu_overview, is_failing, label, model_label};
+use crate::gpu::{
+    PodsRead, belongs_to, build_gpu_overview, is_coming_up, is_failing, is_ready, label,
+    model_label,
+};
 use std::collections::HashMap;
 use wackops_domain::{
     FindingCategory, FindingEvidence, FindingSeverity, GpuCounts, GpuFacts, GpuNode, GpuOverview,
-    GpuPod, GpuWorkload, HealthStatus, IncidentFinding, PodGpuFacts, ResourceRef, ResourceSummary,
-    StartStep, StartStepKind, StartStepState,
+    GpuPod, GpuSlots, GpuWorkload, HealthStatus, IncidentFinding, PodGpuFacts, ResourceRef,
+    ResourceSummary, StartStep, StartStepKind, StartStepState,
 };
 
 /// A new node first has to install its GPU driver.
@@ -27,6 +30,7 @@ pub fn add_gpu_incidents(
     let all = pods.items().unwrap_or_default();
     let cluster = Cluster {
         nodes_read: nodes.is_some(),
+        is_outdated: matches!(pods, PodsRead::Outdated(_)),
         pods: all
             .iter()
             .map(|p| (p.resource_ref.uid.as_str(), p))
@@ -88,8 +92,27 @@ impl Covered {
     }
 }
 
+/// Why no node takes a Pod, as far as GPUs are the reason.
+struct Cause {
+    text: String,
+    guidance: String,
+    /// There are enough GPUs, but other Pods hold them.
+    gpus_are_taken: bool,
+}
+
+impl Cause {
+    fn new(text: impl Into<String>, guidance: &str) -> Self {
+        Self {
+            text: text.into(),
+            guidance: guidance.into(),
+            gpus_are_taken: false,
+        }
+    }
+}
+
 struct Cluster<'a> {
     nodes_read: bool,
+    is_outdated: bool,
     nodes: &'a [ResourceSummary],
     pods: HashMap<&'a str, &'a ResourceSummary>,
     services: &'a [ResourceSummary],
@@ -111,16 +134,17 @@ impl Cluster<'_> {
         )];
         evidence.extend(self.holders(&waiting.requests));
         let wanted = describe(&waiting.requests);
-        let (cause, guidance) = self.why_blocked(&waiting.requests);
-        let old = self.older_pod_with_gpu(pod);
-        let (severity, cause, guidance) = match old {
-            Some(old) => (
-                FindingSeverity::Warning,
-                format!("{cause} The older Pod {old} of the same Deployment holds GPUs itself."),
-                "A rolling update starts the new Pod before it stops the old one. Set maxSurge to 0, or the strategy to Recreate, so that the old Pod frees its GPU first. If another object creates the Deployment, change it there.",
-            ),
-            None => (FindingSeverity::Critical, cause, guidance),
-        };
+        let Cause {
+            text: mut cause,
+            mut guidance,
+            gpus_are_taken,
+        } = self.why_blocked(&waiting.requests);
+        let mut severity = FindingSeverity::Critical;
+        if let Some(old) = self.older_pod_in_the_way(pod).filter(|_| gpus_are_taken) {
+            severity = FindingSeverity::Warning;
+            cause += &format!(" The older Pod {old} of the same Deployment holds what it needs.");
+            guidance = "A rolling update starts the new Pod before it stops the old one. Set maxSurge to 0, or the strategy to Recreate, so that the old Pod frees its GPU first. The service is then down until the new Pod is ready. If another object creates the Deployment, change it there.".into();
+        }
         Some(finding(
             format!("gpu-blocked:{}", waiting.target.uid),
             severity,
@@ -128,18 +152,19 @@ impl Cluster<'_> {
             format!("It needs {wanted}. {cause}{}", self.service_of(pod)),
             pod,
             evidence,
-            guidance,
+            &guidance,
         ))
     }
 
-    /// Why no node takes the Pod, as far as GPUs are the reason.
-    fn why_blocked(&self, requests: &GpuCounts) -> (String, &'static str) {
-        let add = "Stop a Pod that holds GPUs, or add a GPU node.";
+    fn why_blocked(&self, requests: &GpuCounts) -> Cause {
         let read = "Read the message of the scheduler. Taints, node labels, memory and CPU are common reasons.";
         if !self.nodes_read {
-            return (
-                "WackOps could not read which GPUs the nodes have.".into(),
-                read,
+            return Cause::new("WackOps could not read which GPUs the nodes have.", read);
+        }
+        if self.is_outdated {
+            return Cause::new(
+                "What WackOps knows about the GPUs is from an earlier read, so it is not known if some are free now.",
+                "Restore the connection to the cluster, then analyze again.",
             );
         }
         for (resource, wanted) in requests {
@@ -151,14 +176,14 @@ impl Cluster<'_> {
                 })
             };
             if slots().all(|(_, s)| s.allocatable == 0) {
-                return (
-                    format!("No node offers {resource} at the moment."),
+                return Cause::new(
+                    format!("No node reports a usable {resource}."),
                     "Check the GPU software on the nodes that have GPUs, or add a node with this kind of GPU.",
                 );
             }
             let largest = slots().map(|(_, s)| s.allocatable).max().unwrap_or(0);
             if largest < *wanted {
-                return (
+                return Cause::new(
                     format!(
                         "No node has more than {largest} x {resource}, and a Pod cannot use GPUs of two nodes."
                     ),
@@ -166,28 +191,39 @@ impl Cluster<'_> {
                 );
             }
             if !self.overview.pods_complete {
-                return (
-                    "Pods in other namespaces were not checked, so it is not known if GPUs are free.".into(),
+                return Cause::new(
+                    "Pods in other namespaces were not checked, so it is not known if GPUs are free.",
                     "Read the message of the scheduler. The GPU view shows who holds the GPUs.",
                 );
             }
+            let free = |s: &GpuSlots| (s.allocatable - s.requested.unwrap_or(0)).max(0);
             let open = slots().filter(|(node, _)| node.accepts_pods);
-            let free = open.map(|(_, s)| s.allocatable - s.requested.unwrap_or(0));
-            let free = free.max().unwrap_or(0).max(0);
-            if free < *wanted {
-                return (
-                    match free {
+            let most = open.map(|(_, s)| free(s)).max().unwrap_or(0);
+            if most < *wanted {
+                let mut cordoned = slots().filter(|(node, s)| {
+                    node.status_label.contains("SchedulingDisabled") && free(s) >= *wanted
+                });
+                let guidance = match cordoned.next() {
+                    Some((node, _)) => format!(
+                        "Node {} has enough free, but it is set to take no new Pods. Uncordon it if its maintenance is over.",
+                        node.target.name
+                    ),
+                    None => "Stop a Pod that holds GPUs, or add a GPU node.".into(),
+                };
+                return Cause {
+                    text: match most {
                         0 => format!("No node that accepts Pods has a free {resource}."),
-                        free => format!(
-                            "No node that accepts Pods has more than {free} x {resource} free."
+                        _ => format!(
+                            "No node that accepts Pods has more than {most} x {resource} free."
                         ),
                     },
-                    add,
-                );
+                    guidance,
+                    gpus_are_taken: true,
+                };
             }
         }
-        (
-            "Enough GPUs are free on a node, so something else keeps it from running there.".into(),
+        Cause::new(
+            "Enough GPUs are free on a node, so something else keeps it from running there.",
             read,
         )
     }
@@ -200,7 +236,10 @@ impl Cluster<'_> {
             let slots = slots.filter(|s| s.allocatable > 0 && requests.contains_key(&s.resource));
             slots.filter_map(move |s| Some((node, s, s.requested?)))
         });
-        used.take(SHOWN)
+        let used: Vec<_> = used.collect();
+        let more = used.len().saturating_sub(SHOWN);
+        let shown = used.into_iter().take(SHOWN);
+        let mut found: Vec<_> = shown
             .map(|(node, slot, requested)| {
                 let pods = node.pods.iter();
                 let pods = pods.filter(|p| p.requests.contains_key(&slot.resource));
@@ -222,23 +261,40 @@ impl Cluster<'_> {
                     ),
                 )
             })
-            .collect()
+            .collect();
+        if more > 0 {
+            found.push(evidence(
+                "Nodes",
+                "status.allocatable",
+                format!("{more} more not shown"),
+            ));
+        }
+        found
     }
 
-    /// A Pod from another version of the same Deployment that holds the same kind of GPU.
-    fn older_pod_with_gpu(&self, pod: &ResourceSummary) -> Option<String> {
+    /// An older version of this Pod whose GPUs would be enough for it.
+    fn older_pod_in_the_way(&self, pod: &ResourceSummary) -> Option<String> {
         let (deployment, version) = deployment_of(pod)?;
         let wanted = &pod_facts(pod)?.requests;
-        let holders = self.overview.nodes.iter().flat_map(|n| &n.pods);
-        let mut same = holders.filter(|holder| {
-            let other = self.pods.get(holder.target.uid.as_str());
-            holder.target.namespace == pod.resource_ref.namespace
-                && holder.requests.keys().any(|r| wanted.contains_key(r))
-                && other
-                    .and_then(|other| deployment_of(other))
-                    .is_some_and(|(name, v)| name == deployment && v != version)
+        let open = self.overview.nodes.iter().filter(|n| n.accepts_pods);
+        let mut holders = open.flat_map(|node| node.pods.iter().map(move |held| (node, held)));
+        let found = holders.find(|(node, held)| {
+            let is_older_version = || {
+                let old = self.pods.get(held.target.uid.as_str())?;
+                let (name, other) = deployment_of(old)?;
+                let same = old.resource_ref.namespace == pod.resource_ref.namespace
+                    && name == deployment
+                    && other != version;
+                Some(same && old.created_at? < pod.created_at?)
+            };
+            let is_enough = wanted.iter().all(|(resource, count)| {
+                let slots = node.slots.iter().find(|s| s.resource == *resource);
+                let free = slots.map_or(0, |s| (s.allocatable - s.requested.unwrap_or(0)).max(0));
+                free + held.requests.get(resource).copied().unwrap_or(0) >= *count
+            });
+            is_enough && is_older_version() == Some(true)
         });
-        same.next().map(|holder| holder.target.name.clone())
+        found.map(|(_, held)| held.target.name.clone())
     }
 
     fn failed_model_files(&self, pod: &ResourceSummary) -> Option<(IncidentFinding, String)> {
@@ -327,23 +383,34 @@ impl Cluster<'_> {
         }
         let uid = &row.target.uid;
         let service = self.services.iter().find(|s| s.resource_ref.uid == *uid)?;
-        let (reason, may_stop) = match &service.gpu {
+        let (reason, is_undecided) = match &service.gpu {
             Some(GpuFacts::Service {
                 not_ready_reason,
-                scales_to_zero,
+                is_undecided,
                 ..
-            }) => (not_ready_reason.clone(), *scales_to_zero),
+            }) => (not_ready_reason.clone(), *is_undecided),
             _ => (None, false),
         };
         let pods = row.pods.as_ref();
+        let own = self.pods.values().filter(|p| belongs_to(p, service));
+        let own: Vec<_> = own
+            .filter_map(|pod| Some((*pod, pod_facts(pod)?)))
+            .filter(|(pod, facts)| !facts.finished && !pod.relations.terminating)
+            .collect();
+        let needs_time = |(pod, facts): &(&ResourceSummary, &PodGpuFacts)| {
+            let is_new = pod.node_name.is_none() && facts.unscheduled_reason.is_none();
+            !is_failing(pod) && (facts.held_back || is_new || is_coming_up(pod, facts))
+        };
         let is_new = service
             .age_seconds
             .is_some_and(|age| age < SERVICE_SETUP_SECONDS);
-        let is_idle = may_stop && pods.is_some_and(|p| p.total == 0);
-        let mut own = self.pods.values().filter(|p| belongs_to(p, service));
+        let is_starting = !own.is_empty() && own.iter().all(needs_time);
+        let is_updating = is_undecided && own.iter().any(|p| is_ready(p.0) || needs_time(p));
         if service.relations.terminating
-            || (row.load_failure.is_none() && (is_new || is_idle))
-            || own.any(|p| explained.contains(&p.resource_ref.uid.as_str()))
+            || (row.load_failure.is_none() && (is_new || is_starting || is_updating))
+            || own
+                .iter()
+                .any(|(p, _)| explained.contains(&p.resource_ref.uid.as_str()))
         {
             return None;
         }
@@ -374,7 +441,7 @@ impl Cluster<'_> {
                 "Open the logs of its Pod. A wrong model path or format and too little GPU memory are common reasons.",
             ),
             (None, Some(pods)) if pods.total == 0 => (
-                "It has no Pods.".into(),
+                "WackOps found no Pods of it.".into(),
                 "Look at its conditions and events to see why no Pods were created.",
             ),
             (None, Some(_)) if serves => (
@@ -437,12 +504,11 @@ impl Cluster<'_> {
                     && (is_failing(pod) || had_time)
             })
             .collect();
-        let software = broken.iter().map(|(p, pod)| {
-            let reason = pod.containers.iter().find_map(|c| c.reason.as_deref());
-            let state = reason.unwrap_or(match p.status_label.as_str() {
+        let software = broken.iter().map(|(p, _)| {
+            let state = match p.status_label.as_str() {
                 "Running" => "Not ready",
                 other => other,
-            });
+            };
             evidence(
                 &format!("{} {}", p.role, full_name(&p.target)),
                 "status",
@@ -513,7 +579,7 @@ impl Cluster<'_> {
                     "status.allocatable / status.capacity",
                     unusable.join(", "),
                 )],
-                "The device plugin reports these GPUs as unhealthy. Open its logs, and look for driver errors (XID) in the system log of the node.",
+                "The device plugin takes unhealthy GPUs out of use. Open its logs, and look for driver errors (XID) in the system log of the node. While GPU partitions are changed, this can be normal for some minutes.",
             ));
         }
         for ((part, pod), state) in broken.iter().zip(software) {
