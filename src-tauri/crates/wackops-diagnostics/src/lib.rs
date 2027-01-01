@@ -342,15 +342,22 @@ fn shannon_entropy(s: &str) -> f64 {
 fn is_resource_path(token: &str) -> bool {
     const LONGEST_WORD: usize = 20;
     const LONGEST_KIND: usize = 40;
-    let is_kind =
-        |part: &str| part.len() <= LONGEST_KIND && part.bytes().all(|b| b.is_ascii_alphabetic());
+    let is_kind = |part: &str| {
+        (1..=LONGEST_KIND).contains(&part.len())
+            && part.bytes().all(|b| b.is_ascii_alphabetic())
+            && (part.as_bytes()[0].is_ascii_uppercase()
+                || part.bytes().all(|b| b.is_ascii_lowercase()))
+    };
+    // Paths of webhooks often have a bare UUID, and names do not
     let is_name = |part: &str| {
-        part.split('-').all(|word| {
-            word.len() <= LONGEST_WORD
-                && word
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-        })
+        !part.is_empty()
+            && !UUID_RE.is_match(part)
+            && part.split('-').all(|word| {
+                word.len() <= LONGEST_WORD
+                    && word
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            })
     };
     if !token.contains('-') {
         return false;
@@ -362,11 +369,19 @@ fn is_resource_path(token: &str) -> bool {
     (is_kind(first) || is_name(first)) && rest.split('/').all(is_name)
 }
 
-/// The address of a webhook can be a secret, even if it reads like names.
+/// The address of a webhook can be a secret, even if it reads like names. A text without spaces that
+/// is too long to search counts as one.
 fn is_in_url(text: &str, start: usize) -> bool {
-    let before = &text[..start];
-    let word = before.rfind(|c: char| c.is_whitespace() || "\"'<>`".contains(c));
-    before[word.map_or(0, |at| at + 1)..].contains("://")
+    const LONGEST_URL: usize = 2048;
+    let mut from = start.saturating_sub(LONGEST_URL);
+    while !text.is_char_boundary(from) {
+        from += 1;
+    }
+    let before = &text[from..start];
+    match before.rfind(|c: char| c.is_whitespace() || "\"'<>`".contains(c)) {
+        Some(at) => before[at..].contains("://"),
+        None => from > 0 || before.contains("://"),
+    }
 }
 
 fn is_high_entropy_secret_candidate(token: &str, full_text: &str, start: usize) -> bool {
@@ -1354,11 +1369,25 @@ mod tests {
             "Zk3LmN9pQr8StUv2WxYz5AbCdEf7GhIj_my-app",
             "my-app-x2kqp_q7x2m9k4w1z8c5v3b6n0jz",
             "https://x.io/v1/hooks/0b9f6a3e-7c41-4d28-9e5a-1f8b2c6d7e90",
+            "http://n8n/webhook/my-app/q7x2m-9k4w1-z8c5v-3b6n0/call",
+            "/webhook/q7x2m-9k4w1-z8c5v-3b6n0-j4h7g/call",
+            "x.io/v1/hooks/0b9f6a3e-7c41-4d28-9e5a-1f8b2c6d7e90",
+            "zkqLmNwpQrxStUvyWxYzvAbCdEfuGhIj/my-app",
             "https://ghcr.io,https://x.io/trigger/0b9f6a3e-7c41-4d28-9e5a-1f8b2c6d7e90/call",
         ] {
             let sent = redact_text(&format!("value {secret} end"));
             assert!(!sent.contains(secret), "{secret}");
         }
+        // The URL ends before the name
+        for text in [
+            "see https://x.io for Pod/chat-70b-predictor-5d9f7c-x2kqp",
+            r#"{"url":"https://x.io","pod":"Pod/chat-70b-predictor-5d9f7c-x2kqp"}"#,
+        ] {
+            assert_eq!(redact_text(text), text);
+        }
+        let long = format!("https://x.io/{}.", "\u{e9}".repeat(2000));
+        let hook = "trigger/q7x2m-9k4w1-z8c5v-3b6n0-j4h7g/call";
+        assert!(!redact_text(&format!("{long}{hook}")).contains(hook));
     }
 
     #[test]
