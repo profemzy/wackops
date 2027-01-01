@@ -194,6 +194,8 @@ export interface ResourceDetail {
   configData: Record<string, string> | null;
   metricsNote: string;
   gitopsOwner?: GitOpsOwner | null;
+  /** Whether `GpuDetails` has more about this object. */
+  usesGpu: boolean;
 }
 
 export interface HelmReleaseSummary {
@@ -642,6 +644,21 @@ export interface GpuOverview {
   podsComplete: boolean;
   /** Whether every kind of AI service that the cluster has could be read. */
   servicesComplete: boolean;
+  unread: UnreadSource[];
+}
+
+/** A Pod that uses GPUs or runs an AI server. */
+export interface GpuPodDetails {
+  pod: GpuPod;
+  server: string | null;
+  runtimeClass: string | null;
+  start: StartStep[];
+}
+
+export interface GpuDetails {
+  /** The node itself, or the one that the Pod runs on. For a Pod, who else uses it is not read. */
+  node: GpuNode | null;
+  pod: GpuPodDetails | null;
   unread: UnreadSource[];
 }
 

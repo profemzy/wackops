@@ -107,4 +107,23 @@ describe('useGpuLive', () => {
     await pass(60_000);
     expect(getGpuLive).toHaveBeenCalledTimes(1);
   });
+
+  it('follows a switch that the user turns somewhere else', async () => {
+    let enabled = false;
+    const api = {
+      getGpuLive: vi.fn(async (id: string) => answer(id, 'live', enabled)),
+      setGpuLive: async (_: string, on: boolean) => {
+        enabled = on;
+      },
+    };
+    const first = renderLive(api);
+    const second = renderHook(() => useGpuLive('a', 1, 'gpu-1'));
+    await pass(0);
+    expect([first.result.current.live.status, second.result.current.live.status]).toEqual(['off', 'off']);
+
+    await act(() => second.result.current.turn(true));
+    await pass(0);
+    expect([first.result.current.live.status, second.result.current.live.status]).toEqual(['on', 'on']);
+    expect(api.getGpuLive).toHaveBeenCalledTimes(4);
+  });
 });

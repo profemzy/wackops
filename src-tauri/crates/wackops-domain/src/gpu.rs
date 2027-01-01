@@ -205,6 +205,26 @@ pub struct GpuOverview {
     pub unread: Vec<UnreadSource>,
 }
 
+/// A Pod that uses GPUs or runs an AI server.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GpuPodDetails {
+    pub pod: GpuPod,
+    pub server: Option<String>,
+    pub runtime_class: Option<String>,
+    pub start: Vec<StartStep>,
+}
+
+/// What the details of one Node or Pod show about GPUs.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GpuDetails {
+    /// The node itself, or the one that the Pod runs on. For a Pod, who else uses it is not read.
+    pub node: Option<GpuNode>,
+    pub pod: Option<GpuPodDetails>,
+    pub unread: Vec<UnreadSource>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WaitingGpuPods {

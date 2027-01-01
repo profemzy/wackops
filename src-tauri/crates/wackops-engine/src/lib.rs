@@ -36,7 +36,7 @@ use wackops_domain::{
     UserPreferences, WriteModeState,
 };
 use wackops_graph::{
-    PodsRead, add_gpu_incidents, analyze_incidents, build_dependency_graph, gpu_summary,
+    PodsRead, add_gpu_incidents, analyze_incidents, build_dependency_graph, gpu_summary, uses_gpu,
 };
 use wackops_kube::KubeError;
 use wackops_kube::client::{
@@ -1168,7 +1168,10 @@ impl WackOpsEngine {
                 resolved_target.context_id.clone(),
                 generation,
                 scope,
-                detail,
+                ResourceDetail {
+                    uses_gpu: uses_gpu(&detail.summary),
+                    ..detail
+                },
                 start.elapsed().as_millis() as u64,
             ),
             Err(e) => ScopedResponse::failure(

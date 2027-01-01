@@ -33,6 +33,7 @@ import { RequestStateBanner } from '@/components/RequestStateBanner';
 import { AiContextManifest } from '@/components/ai/AiContextManifest';
 import { AiAnalysisCard, formatShellCommand } from '@/components/ai/AiAnalysisCard';
 import { useAiSession } from '@/components/ai/useAiSession';
+import { GpuDetailsCard } from './GpuDetailsCard';
 import { YamlViewer } from './YamlViewer';
 import { LogViewer } from './LogViewer';
 import { TerminalPane } from './TerminalPane';
@@ -933,6 +934,15 @@ export function ResourceInspector({
                   </div>
                 )}
               </div>
+
+              {detail.usesGpu && (
+                <GpuDetailsCard
+                  key={detail.summary.resourceRef.uid}
+                  detail={detail}
+                  generation={generation}
+                  onSelect={(ref) => onSelectSibling?.(ref)}
+                />
+              )}
 
               {detail.summary.containers.length > 0 && (
                 <section className="card" style={{ padding: 12 }}>

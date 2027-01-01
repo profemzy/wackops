@@ -8,6 +8,7 @@ use wackops_domain::{
     OwnerRefSummary, RbacVerdict, RequestState, ResourceDetail, ResourceRef, ResourceSummary, Use,
     UseKind,
 };
+use wackops_graph::uses_gpu;
 use wackops_kube::client::standard_descriptors;
 use wackops_kube::projection::project_dynamic_object;
 
@@ -854,6 +855,7 @@ impl DemoCluster {
 
         Some(ResourceDetail {
             gitops_owner: summary.gitops_owner(),
+            uses_gpu: uses_gpu(&summary),
             summary,
             yaml,
             conditions,

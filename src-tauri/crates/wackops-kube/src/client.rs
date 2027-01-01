@@ -283,6 +283,36 @@ pub async fn list_dynamic_resources(
     Ok(items)
 }
 
+/// Reads one object without its events.
+pub async fn get_resource_summary(
+    client: &Client,
+    target: &ResourceRef,
+) -> Result<ResourceSummary, KubeError> {
+    let api = target_api(client, target, target.namespace.is_some());
+    let obj = api.get(&target.name).await.map_err(KubeError::from_kube)?;
+    Ok(project_dynamic_object(
+        &target.context_id,
+        &target.api_version,
+        &target.kind,
+        &target.plural,
+        &obj,
+    ))
+}
+
+/// Pods of all namespaces on one node.
+pub async fn list_pods_on_node(
+    client: &Client,
+    context_id: &ContextId,
+    node: &str,
+) -> Result<Vec<ResourceSummary>, KubeError> {
+    let pods = ApiResource::erase::<Pod>(&());
+    let api: Api<DynamicObject> = Api::all_with(client.clone(), &pods);
+    let on_node = ListParams::default().fields(&format!("spec.nodeName={node}"));
+    let list = api.list(&on_node).await.map_err(KubeError::from_kube)?;
+    let project = |pod| project_dynamic_object(context_id, "v1", "Pod", "pods", pod);
+    Ok(list.items.iter().map(project).collect())
+}
+
 pub async fn get_resource_detail(
     client: &Client,
     target: &ResourceRef,

@@ -1237,6 +1237,7 @@ pub fn build_resource_detail(
         secret_keys,
         config_data,
         metrics_note,
+        uses_gpu: false,
     }
 }
 

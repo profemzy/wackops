@@ -19,6 +19,7 @@ import type {
   DiagnosticsReport,
   EventSummary,
   Generation,
+  GpuDetails,
   GpuLive,
   GpuOverview,
   HelmListResult,
@@ -121,7 +122,13 @@ export interface WackOpsApi {
     generation: Generation,
     scope: NamespaceScope,
   ): Promise<ScopedResponse<GpuOverview>>;
-  getGpuLive(contextId: ContextId, generation: Generation): Promise<ScopedResponse<GpuLive>>;
+  getGpuDetails(target: ResourceRef, generation: Generation): Promise<ScopedResponse<GpuDetails>>;
+  /** Live data of all nodes, or only of `node`. */
+  getGpuLive(
+    contextId: ContextId,
+    generation: Generation,
+    node: string | null,
+  ): Promise<ScopedResponse<GpuLive>>;
   setGpuLive(contextId: ContextId, enabled: boolean): Promise<void>;
   checkRbac(request: RbacCheckRequest): Promise<RbacCheckResult>;
   setWriteMode(
@@ -261,8 +268,10 @@ const tauriApi: WackOpsApi = {
     invoke<ScopedResponse<IncidentReport>>('get_incidents', { contextId, generation, scope }),
   getGpuOverview: (contextId, generation, scope) =>
     invoke<ScopedResponse<GpuOverview>>('get_gpu_overview', { contextId, generation, scope }),
-  getGpuLive: (contextId, generation) =>
-    invoke<ScopedResponse<GpuLive>>('get_gpu_live', { contextId, generation }),
+  getGpuDetails: (target, generation) =>
+    invoke<ScopedResponse<GpuDetails>>('get_gpu_details', { target, generation }),
+  getGpuLive: (contextId, generation, node) =>
+    invoke<ScopedResponse<GpuLive>>('get_gpu_live', { contextId, generation, node }),
   setGpuLive: (contextId, enabled) => invoke<void>('set_gpu_live', { contextId, enabled }),
   checkRbac: (request) => invoke<RbacCheckResult>('check_rbac', { request }),
   setWriteMode: (contextId, enabled, reason) =>
