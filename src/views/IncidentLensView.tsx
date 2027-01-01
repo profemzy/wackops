@@ -346,7 +346,6 @@ export function IncidentLensView({
             endpointHost={aiSession.state.manifest?.endpointHost}
             streaming={aiSession.state.streaming}
             streamText={aiSession.state.streamText}
-            streamReasoning={aiSession.state.streamReasoning}
             result={aiSession.state.result}
             errorState={aiSession.state.errorState}
             errorDetail={aiSession.state.errorDetail}

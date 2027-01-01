@@ -950,7 +950,6 @@ export type AiStreamPayload =
   | {
       type: 'delta';
       text: string;
-      reasoning?: string | null;
     }
   | {
       type: 'completed';

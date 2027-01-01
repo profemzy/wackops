@@ -1050,7 +1050,7 @@ impl IsakosoEngine {
             seq += 1;
 
             // Coalesce deltas at 40ms / 256 bytes over an unbounded in-task channel
-            let (tx, mut rx) = mpsc::unbounded_channel::<(Option<String>, Option<String>)>();
+            let (tx, mut rx) = mpsc::unbounded_channel::<String>();
             let emit_coalesce = Arc::clone(&emit);
             let sid_c = sid.clone();
             let mid_c = manifest.manifest_id.clone();
@@ -1060,7 +1060,6 @@ impl IsakosoEngine {
             let forwarder = tokio::spawn(async move {
                 let mut cur_seq = seq;
                 let mut pending_text = String::new();
-                let mut pending_reason = String::new();
                 let mut partial_all = String::new();
                 let mut ticker = tokio::time::interval(COALESCE_INTERVAL);
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1069,39 +1068,32 @@ impl IsakosoEngine {
                     tokio::select! {
                         maybe = rx.recv() => {
                             match maybe {
-                                Some((t, r)) => {
-                                    if let Some(txt) = t {
-                                        partial_all.push_str(&txt);
-                                        pending_text.push_str(&txt);
-                                    }
-                                    if let Some(rsn) = r {
-                                        pending_reason.push_str(&rsn);
-                                    }
-                                    if pending_text.len() + pending_reason.len() >= COALESCE_BYTES {
+                                Some(text) => {
+                                    partial_all.push_str(&text);
+                                    pending_text.push_str(&text);
+                                    if pending_text.len() >= COALESCE_BYTES {
                                         let text = std::mem::take(&mut pending_text);
-                                        let reasoning = (!pending_reason.is_empty()).then(|| std::mem::take(&mut pending_reason));
                                         emit_coalesce(AiStreamEnvelope {
                                             stream_id: sid_c.clone(),
                                             manifest_id: mid_c.clone(),
                                             context_id: cid_c.clone(),
                                             generation: gen_c,
                                             seq: cur_seq,
-                                            payload: AiStreamPayload::Delta { text, reasoning },
+                                            payload: AiStreamPayload::Delta { text },
                                         });
                                         cur_seq += 1;
                                     }
                                 }
                                 None => {
-                                    if !pending_text.is_empty() || !pending_reason.is_empty() {
+                                    if !pending_text.is_empty() {
                                         let text = std::mem::take(&mut pending_text);
-                                        let reasoning = (!pending_reason.is_empty()).then(|| std::mem::take(&mut pending_reason));
                                         emit_coalesce(AiStreamEnvelope {
                                             stream_id: sid_c.clone(),
                                             manifest_id: mid_c.clone(),
                                             context_id: cid_c.clone(),
                                             generation: gen_c,
                                             seq: cur_seq,
-                                            payload: AiStreamPayload::Delta { text, reasoning },
+                                            payload: AiStreamPayload::Delta { text },
                                         });
                                         cur_seq += 1;
                                     }
@@ -1110,16 +1102,15 @@ impl IsakosoEngine {
                             }
                         }
                         _ = ticker.tick() => {
-                            if !pending_text.is_empty() || !pending_reason.is_empty() {
+                            if !pending_text.is_empty() {
                                 let text = std::mem::take(&mut pending_text);
-                                let reasoning = (!pending_reason.is_empty()).then(|| std::mem::take(&mut pending_reason));
                                 emit_coalesce(AiStreamEnvelope {
                                     stream_id: sid_c.clone(),
                                     manifest_id: mid_c.clone(),
                                     context_id: cid_c.clone(),
                                     generation: gen_c,
                                     seq: cur_seq,
-                                    payload: AiStreamPayload::Delta { text, reasoning },
+                                    payload: AiStreamPayload::Delta { text },
                                 });
                                 cur_seq += 1;
                             }
@@ -1137,8 +1128,8 @@ impl IsakosoEngine {
                     &bundle.user_message,
                     cancel.clone(),
                     &net_guard,
-                    |chunk| {
-                        let _ = tx.send((chunk.text, chunk.reasoning));
+                    |text| {
+                        let _ = tx.send(text);
                     },
                 )
                 .await;

@@ -33,15 +33,8 @@ pub struct NetworkGuardContext {
 }
 
 #[derive(Debug, Clone)]
-pub struct StreamDeltaChunk {
-    pub text: Option<String>,
-    pub reasoning: Option<String>,
-}
-
-#[derive(Debug, Clone)]
 pub struct StreamCompletionOutcome {
     pub full_text: String,
-    pub full_reasoning: String,
     pub usage: Option<AiTokenUsage>,
     pub structured_mode_used: String,
     pub end: AiAnswerEnd,
@@ -634,7 +627,7 @@ impl OpenAiCompatProvider {
         mut on_delta: F,
     ) -> Result<StreamCompletionOutcome, AiError>
     where
-        F: FnMut(StreamDeltaChunk),
+        F: FnMut(String),
     {
         let started = Instant::now();
         let (base_url, class, host, pinned) = self
@@ -773,7 +766,6 @@ impl OpenAiCompatProvider {
 
         let mut parser = SseParser::new();
         let mut full_text = String::new();
-        let mut full_reasoning = String::new();
         let mut final_usage: Option<AiTokenUsage> = None;
         let mut end = AiAnswerEnd::Interrupted;
         let mut stated_end = false;
@@ -815,7 +807,6 @@ impl OpenAiCompatProvider {
                     SseParsedEvent::Heartbeat => {}
                     SseParsedEvent::Delta {
                         content,
-                        reasoning,
                         usage,
                         finish_reason,
                     } => {
@@ -829,17 +820,9 @@ impl OpenAiCompatProvider {
                             }
                             stated_end = true;
                         }
-                        if let Some(ref c) = content {
-                            full_text.push_str(c);
-                        }
-                        if let Some(ref r) = reasoning {
-                            full_reasoning.push_str(r);
-                        }
-                        if content.is_some() || reasoning.is_some() {
-                            on_delta(StreamDeltaChunk {
-                                text: content,
-                                reasoning,
-                            });
+                        if let Some(text) = content {
+                            full_text.push_str(&text);
+                            on_delta(text);
                         }
                     }
                     SseParsedEvent::Done => {
@@ -864,7 +847,6 @@ impl OpenAiCompatProvider {
         }
         Ok(StreamCompletionOutcome {
             full_text,
-            full_reasoning,
             usage: final_usage,
             structured_mode_used: used_tier.as_str().to_string(),
             end,
@@ -1295,25 +1277,14 @@ mod tests {
         let mut streamed = String::new();
         let cancel = CancellationToken::new();
         let out = provider
-            .stream_chat_completion(
-                &profile,
-                secret,
-                "system",
-                "user",
-                cancel,
-                &guard,
-                |chunk| {
-                    if let Some(t) = chunk.text {
-                        streamed.push_str(&t);
-                    }
-                },
-            )
+            .stream_chat_completion(&profile, secret, "system", "user", cancel, &guard, |text| {
+                streamed.push_str(&text)
+            })
             .await
             .unwrap();
 
         assert_eq!(out.full_text, "Root cause [Log L10] confirmed.");
         assert_eq!(streamed, "Root cause [Log L10] confirmed.");
-        assert_eq!(out.full_reasoning, "step 1");
         assert_eq!(out.usage.unwrap().total_tokens, Some(28));
         assert_eq!(attempts.load(Ordering::SeqCst), 3);
 

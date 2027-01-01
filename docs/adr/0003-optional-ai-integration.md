@@ -53,7 +53,7 @@ flowchart TD
 
 - `lib.rs`: Public `AiProvider` and `SecretStore` traits, typed `AiError`, endpoint classification (`Loopback`, `PrivateNetwork`, `PublicCloud`), and base URL normalization.
 - `client.rs`: `OpenAiCompatProvider` built on `reqwest 0.13` (`rustls-no-provider` + `ring` + `rustls-platform-verifier`), DNS-pinned SSRF checks, disabled auto-redirects, and custom CA PEM loading.
-- `sse.rs`: Hand-written (~150 LOC) bounded WHATWG SSE parser supporting split UTF-8 frames, `:` heartbeat comments, `choices[0].delta.content` and `reasoning_content`, mid-stream JSON error payloads, Ollama EOF without `[DONE]`, non-SSE JSON fallback, and hard caps (256 KiB per event frame, 16 MiB total streamed body).
+- `sse.rs`: Hand-written (~150 LOC) bounded WHATWG SSE parser supporting split UTF-8 frames, `:` heartbeat comments, `choices[0].delta.content` (`reasoning_content` is skipped), mid-stream JSON error payloads, Ollama EOF without `[DONE]`, non-SSE JSON fallback, and hard caps (256 KiB per event frame, 16 MiB total streamed body).
 - `credentials.rs`: `WindowsCredentialStore` using `windows-sys 0.61` (`Win32_Security_Credentials`: `CredWriteW`, `CredReadW`, `CredDeleteW`, `CredFree`) plus `InMemorySecretStore` for tests.
 - `context.rs`: Deterministic, redacted, token-budgeted context packer, nonce-delimited untrusted telemetry framing, and post-generation citation verifier.
 - `capabilities.rs`: In-memory per-`(profile_id, model)` compatibility cache for `stream_options`, `max_tokens` vs `max_completion_tokens`, and 3-tier structured-output fallback (`json_schema` -> `json_object` -> fenced Markdown sections).
