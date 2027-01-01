@@ -4172,10 +4172,25 @@ mod tests {
         let deleted = engine.simulate_change(&workload, SimulatedChange::Delete);
         let deleted = deleted.await.unwrap().affected;
         assert!(deleted.iter().any(|a| a.effect == "Is deleted too."));
+        let mut gone = workload.clone();
+        gone.name = "gone".into();
+        let error = engine.simulate_change(&gone, SimulatedChange::Delete).await;
+        assert!(error.unwrap_err().message.contains("no longer exists"));
+        for demo in engine.demo_clusters.write().await.values_mut() {
+            for object in demo.resources.iter_mut() {
+                if object.resource_ref == workload {
+                    object.replicas_desired = Some(0);
+                }
+            }
+        }
+        let again = engine.simulate_change(&workload, SimulatedChange::ScaleToZero);
+        let again = again.await.unwrap();
+        assert!(again.facts[0].contains("already") && again.affected.is_empty());
         let mut pod = workload;
         pod.kind = "Pod".into();
         for change in [SimulatedChange::Restart, SimulatedChange::ScaleToZero] {
-            assert!(engine.simulate_change(&pod, change).await.is_err());
+            let error = engine.simulate_change(&pod, change).await.unwrap_err();
+            assert!(error.message.contains("cannot be changed"), "{error:?}");
         }
     }
 

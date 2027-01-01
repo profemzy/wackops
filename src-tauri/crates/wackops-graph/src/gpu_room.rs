@@ -1,5 +1,6 @@
 //! Whether the Pods that a change starts will find free GPUs.
 
+use crate::blast::plural;
 use crate::gpu::{accepts_pods, active_pod};
 use std::collections::HashSet;
 use wackops_domain::{GpuCounts, GpuFacts, ResourceSummary};
@@ -12,8 +13,14 @@ pub struct GpuNeed {
     pub(crate) stopped: HashSet<String>,
     /// Pods that get a new one in their place.
     pub(crate) replaced: HashSet<String>,
-    /// New Pods in addition to those.
-    pub(crate) extra: usize,
+    /// Those of `replaced` that stop first, because an unfinished update has more Pods than wanted.
+    pub(crate) surplus: HashSet<String>,
+    /// All Pods that start, for replaced ones and in addition.
+    pub(crate) started: usize,
+    /// Pods that the scaling adds. An update adds them before it replaces any.
+    pub(crate) added: usize,
+    /// Maybe not all of `started` do.
+    pub(crate) uncertain: bool,
     /// A new Pod must be ready before an old one stops.
     pub(crate) new_first: bool,
     pub(crate) old_runs: bool,
@@ -34,10 +41,12 @@ pub fn gpu_warning(
     let gone = need.stopped.union(&need.replaced).cloned().collect();
     let after = Room::new(nodes, pods, &gone);
     let fits_after = after.pods_that_fit(&need.per_pod);
-    let is_full_now = Room::new(nodes, pods, &need.stopped).pods_that_fit(&need.per_pod) == 0;
-    let update_waits = need.new_first && is_full_now;
+    let gone_first = need.stopped.union(&need.surplus).cloned().collect();
+    let fits_now = Room::new(nodes, pods, &gone_first).pods_that_fit(&need.per_pod);
+    let adds_first = need.added > 0 && !need.replaced.is_empty();
+    let update_waits = need.new_first && (fits_now == 0 || (adds_first && fits_now <= need.added));
 
-    let total = need.replaced.len() + need.extra;
+    let total = need.started;
     if fits_after < total {
         let even_after = match need.replaced.len() {
             _ if !need.old_runs => "",
@@ -49,9 +58,16 @@ pub fn gpu_warning(
             _ => format!("only {fits_after} of {total} find {wanted} free{even_after}"),
         };
         return Some(match (fits_after, total) {
-            _ if update_waits && need.old_runs => format!(
-                "The update will wait, and the old Pods keep running. Of the new Pods, {room}. Stopping the old ones first does not make enough room."
-            ),
+            _ if update_waits && need.old_runs => {
+                let room = match fits_after {
+                    0 => format!("No node that accepts Pods has {wanted} free{even_after}"),
+                    _ => format!("Of the new Pods, {room}"),
+                };
+                format!(
+                    "The update will wait, and the old Pods keep running. {room}. Stopping the old ones first does not make enough room."
+                )
+            }
+            _ if need.uncertain => format!("New Pods may have to wait: {room}."),
             (0, 1) => format!("The new Pod has to wait: {room}."),
             (0, _) => format!("The {total} new Pods have to wait: {room}."),
             _ => format!("Some new Pods have to wait: {room}."),
@@ -79,11 +95,20 @@ pub fn gpu_warning(
     });
     if update_waits {
         let rival = rival.map(|r| format!(" But {r}")).unwrap_or_default();
+        let why = match fits_now {
+            0 => format!(
+                "it starts a new Pod before it stops an old one, and no node that accepts Pods has {wanted} free"
+            ),
+            _ => format!(
+                "it first adds {} with the old template, and then starts a new Pod before it stops an old one. No node that accepts Pods then has {wanted} free",
+                plural(need.added, "Pod")
+            ),
+        };
         return Some(format!(
-            "The update will wait until a GPU is free: it starts a new Pod before it stops an old one, and no node that accepts Pods has {wanted} free. The old Pods keep running. To avoid this, first set maxSurge to 0 and maxUnavailable to 1, or the strategy to Recreate. The old Pod then stops before the new one is ready.{rival}"
+            "The update will wait until a GPU is free: {why}. The old Pods keep running. To avoid this, first set maxSurge to 0 and maxUnavailable to 1, or the strategy to Recreate. The old Pod then stops before the new one is ready.{rival}"
         ));
     }
-    let rival = rival.filter(|_| is_full_now)?;
+    let rival = rival.filter(|_| fits_now == 0)?;
     Some(format!(
         "The new Pod may have to wait: no node has {wanted} free until the old one stops. {rival}"
     ))
