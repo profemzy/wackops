@@ -158,7 +158,7 @@ mod tests {
         ray_clusters: Option<Vec<Value>>,
         nim_services: Option<Vec<Value>>,
         denied: Vec<&'static str>,
-        /// What the exporter in each of these Pods answers.
+        /// What the exporter in each of these Pods answers. It never answers if this is empty.
         metrics: HashMap<&'static str, String>,
     }
 
@@ -264,6 +264,7 @@ mod tests {
             let (failed, denied) = (Arc::clone(&failed_requests), self.denied);
             let all_requests = Arc::clone(&requests);
             tokio::spawn(async move {
+                let mut unanswered = Vec::new();
                 while let Ok((mut socket, _)) = listener.accept().await {
                     let mut raw = Vec::new();
                     while !raw.windows(4).any(|end| end == b"\r\n\r\n") {
@@ -302,6 +303,10 @@ mod tests {
                         Value::String(text) => text,
                         other => other.to_string(),
                     };
+                    if body.is_empty() {
+                        unanswered.push(socket);
+                        continue;
+                    }
                     let response = format!(
                         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
@@ -1219,6 +1224,30 @@ mod tests {
             .set_gpu_live(&cluster.context, false)
             .unwrap();
         assert!(!cluster.live().await.data.unwrap().enabled);
+    }
+
+    #[tokio::test]
+    async fn one_exporter_that_hangs_does_not_hide_a_broken_gpu() {
+        let mut cluster = cluster_with_exporters();
+        cluster.metrics.insert("first", String::new());
+        let cluster = cluster.connect().await;
+        cluster.engine.set_gpu_live(&cluster.context, true).unwrap();
+        let scope = NamespaceScope::AllNamespaces;
+        let (report, home) = tokio::join!(
+            cluster
+                .engine
+                .get_incidents(&cluster.context, cluster.generation, &scope),
+            cluster
+                .engine
+                .build_home_overview(&cluster.context, cluster.generation, &scope),
+        );
+        let findings = report.data.unwrap().findings;
+        let titles: Vec<_> = findings.iter().map(|f| f.title.as_str()).collect();
+        assert!(
+            titles.contains(&"GPU memory repair failed: Node gpu-2"),
+            "{titles:?}"
+        );
+        assert_eq!(home.incident_count, Some(1));
     }
 
     #[tokio::test]

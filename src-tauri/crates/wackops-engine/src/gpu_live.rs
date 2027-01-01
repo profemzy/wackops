@@ -12,11 +12,11 @@ use wackops_kube::KubeError;
 use wackops_kube::client::check_rbac;
 use wackops_kube::gpu_live::{GpuExporter, list_gpu_exporters, read_gpu_exporter};
 
-const READS_AT_ONCE: usize = 8;
+const READS_AT_ONCE: usize = 32;
 /// Shorter than the time between two reads of the GPU view.
 const READ_LIMIT: Duration = Duration::from_secs(12);
 /// Home and Incident Lens do not wait longer than this for GPU data.
-const FAULTS_TIMEOUT: Duration = Duration::from_secs(2);
+const FAULTS_LIMIT: Duration = Duration::from_secs(2);
 
 impl WackOpsEngine {
     pub fn set_gpu_live(&self, context_id: &ContextId, on: bool) -> Result<(), String> {
@@ -32,7 +32,7 @@ impl WackOpsEngine {
     ) -> ScopedResponse<GpuLive> {
         let start = Instant::now();
         let scope = NamespaceScope::AllNamespaces;
-        let live = self.read_gpu_live(context_id).await;
+        let live = self.read_gpu_live(context_id, READ_LIMIT).await;
         let duration_ms = start.elapsed().as_millis() as u64;
         match live {
             Ok(live) => {
@@ -55,17 +55,18 @@ impl WackOpsEngine {
         }
     }
 
-    /// GPUs with broken memory. Empty if live data is off or could not be read, which the GPU view
-    /// explains.
+    /// GPUs with broken memory, on the nodes that answer in time. The GPU view says which do not.
     pub(crate) async fn gpu_faults(&self, context_id: &ContextId) -> Vec<IncidentFinding> {
-        let read = tokio::time::timeout(FAULTS_TIMEOUT, self.read_gpu_live(context_id));
-        match read.await {
-            Ok(Ok(live)) => gpu_repair_findings(context_id, &live),
-            _ => Vec::new(),
-        }
+        let live = self.read_gpu_live(context_id, FAULTS_LIMIT).await;
+        gpu_repair_findings(context_id, &live.unwrap_or_default())
     }
 
-    async fn read_gpu_live(&self, context_id: &ContextId) -> Result<GpuLive, KubeError> {
+    async fn read_gpu_live(
+        &self,
+        context_id: &ContextId,
+        limit: Duration,
+    ) -> Result<GpuLive, KubeError> {
+        let deadline = Instant::now() + limit;
         let enabled = self.storage.gpu_live_enabled(context_id.as_str());
         if !enabled.map_err(|e| KubeError::Internal(e.to_string()))? {
             return Ok(GpuLive::default());
@@ -79,14 +80,13 @@ impl WackOpsEngine {
                 nodes: demo.gpu_readings(),
             });
         }
-        let client = self.get_or_build_client(context_id).await?;
-        let deadline = Instant::now() + READ_LIMIT;
         let prepare = async {
+            let client = self.get_or_build_client(context_id).await?;
             let exporters = list_gpu_exporters(&client).await?;
             let denied = denied_namespaces(&client, context_id, &exporters).await;
-            Ok((exporters, denied))
+            Ok((client, exporters, denied))
         };
-        let (exporters, denied) = timeout_at(deadline.into(), prepare)
+        let (client, exporters, denied) = timeout_at(deadline.into(), prepare)
             .await
             .map_err(|_| KubeError::Timeout("looking for GPU exporters took too long".into()))??;
         let (client, denied) = (&client, &denied);
