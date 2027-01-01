@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useId, useState } from 'react';
 import {
   AlertTriangle,
   ChevronDown,
@@ -11,6 +11,10 @@ import {
 } from 'lucide-react';
 import type { PreparedPromptManifest } from '@/types/ipc';
 import { totalRedactions } from '@/types/ipc';
+
+export const PSEUDONYMIZED = 'private IPv4 addresses, internal hostnames, emails and user names in paths';
+export const STILL_VISIBLE =
+  'Names of resources, namespaces, labels and other fields, public and IPv6 addresses, hostnames without an internal ending such as .svc or .local, and any part of a user name after a space';
 
 interface AiContextManifestProps {
   manifest: PreparedPromptManifest;
@@ -31,6 +35,7 @@ export function AiContextManifest({
 }: AiContextManifestProps) {
   const [expanded, setExpanded] = useState(manifest.egressPolicy === 'ask');
   const [previewId, setPreviewId] = useState<string | null>(null);
+  const maskingNoteId = useId();
 
   const isLocal = manifest.endpointClass === 'loopback' || manifest.endpointClass === 'privateNetwork';
   const redactionCount = totalRedactions(manifest.redactionStats);
@@ -105,12 +110,18 @@ export function AiContextManifest({
               <input
                 type="checkbox"
                 checked={manifest.scrubNetworkAndPii}
+                aria-describedby={maskingNoteId}
                 disabled={sending}
                 onChange={(e) => onToggleScrubPii(e.target.checked)}
               />
-              Pseudonymize internal IPs, hosts &amp; emails
+              Pseudonymize {PSEUDONYMIZED}
             </label>
           </div>
+          <p id={maskingNoteId} style={{ margin: 0, fontSize: '0.74rem', color: 'var(--isakoso-ink-muted)' }}>
+            {manifest.scrubNetworkAndPii
+              ? `${STILL_VISIBLE} stay visible to the AI server.`
+              : 'Apart from secrets, names and addresses are sent as they are.'}
+          </p>
 
           <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
             {manifest.attachments.map((att) => (
