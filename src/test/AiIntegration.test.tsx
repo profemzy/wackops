@@ -217,7 +217,7 @@ function buildMinimalMockApi(overrides: Partial<WackOpsApi> = {}): WackOpsApi {
       generation: g,
       scope,
       state: 'live',
-      data: { contextId: id, scope, nodes: [], edges: [], layoutMs: 1 },
+      data: { contextId: id, scope, nodes: [], edges: [], unread: [], layoutMs: 1 },
       lastSuccessAt: ctx.lastContactAt,
       error: null,
       durationMs: 1,
@@ -1054,7 +1054,7 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
     } as unknown as PreparedPromptManifest;
     const noop = () => {};
     const view = (m: PreparedPromptManifest) => (
-      <AiContextManifest manifest={m} sending={false} onToggleAttachment={noop} onToggleScrubPii={noop} onSend={noop} />
+      <AiContextManifest manifest={m} preparing={false} onToggleAttachment={noop} onToggleScrubPii={noop} onSend={noop} />
     );
     const { rerender, unmount } = render(view(manifest));
     expect(screen.getByText(/names and addresses are sent as they are/)).toBeInTheDocument();
@@ -1441,7 +1441,12 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
       throw new Error('not needed here');
     });
     setApiClientForTesting(
-      buildMinimalMockApi({ prepareAiPrompt: prepareSpy, getResourceDetail: () => new Promise(() => {}) }),
+      buildMinimalMockApi({
+        prepareAiPrompt: prepareSpy,
+        getResourceDetail: async () => {
+          throw new Error('not needed here');
+        },
+      }),
     );
     const noop = () => {};
     render(

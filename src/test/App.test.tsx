@@ -319,7 +319,7 @@ function buildMockApi(options?: { offline?: boolean }): WackOpsApi {
       generation: g,
       scope,
       state: 'live',
-      data: { contextId: id, scope, nodes: [], edges: [], layoutMs: 1 },
+      data: { contextId: id, scope, nodes: [], edges: [], unread: [], layoutMs: 1 },
       lastSuccessAt: ctx.lastContactAt,
       error: null,
       durationMs: 2,

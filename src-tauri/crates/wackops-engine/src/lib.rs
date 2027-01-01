@@ -3336,13 +3336,31 @@ impl WackOpsEngine {
 
         let mut all = Vec::new();
         let mut any_live = false;
+        let mut unread = Vec::new();
         let mut first_failure: Option<(RequestState, ErrorDetail, Option<chrono::DateTime<Utc>>)> =
             None;
 
-        for res in [
-            r_nodes, r_deps, r_sts, r_ds, r_rs, r_jobs, r_cronjobs, r_pods, r_svcs, r_ings,
-            r_cms, r_pvcs, r_sas,
+        for (kind, res) in [
+            ("nodes", r_nodes),
+            ("deployments", r_deps),
+            ("statefulsets", r_sts),
+            ("daemonsets", r_ds),
+            ("replicasets", r_rs),
+            ("jobs", r_jobs),
+            ("cronjobs", r_cronjobs),
+            ("pods", r_pods),
+            ("services", r_svcs),
+            ("ingresses", r_ings),
+            ("configmaps", r_cms),
+            ("persistentvolumeclaims", r_pvcs),
+            ("serviceaccounts", r_sas),
         ] {
+            if !is_current(res.state) {
+                unread.push(UnreadSource {
+                    resource: kind.into(),
+                    error: res.error.clone().unwrap_or_else(unreadable_error),
+                });
+            }
             if res.state == RequestState::Live {
                 any_live = true;
             } else if (res.state.is_failure() || res.state == RequestState::Stale)
@@ -3380,7 +3398,10 @@ impl WackOpsEngine {
             );
         }
 
-        let graph = build_dependency_graph(context_id.clone(), scope.clone(), &all);
+        let graph = DependencyGraph {
+            unread,
+            ..build_dependency_graph(context_id.clone(), scope.clone(), &all)
+        };
         ScopedResponse::live(
             context_id.clone(),
             generation,

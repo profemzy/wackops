@@ -2070,11 +2070,15 @@ textarea {
   min-width: 0;
 }
 
-.gitops-pill {
+.inspector-header .status-pill {
   max-width: 100%;
 }
 
-.gitops-pill > span {
+.inspector-header .status-pill > svg {
+  flex-shrink: 0;
+}
+
+.inspector-header .status-pill > span {
   overflow: hidden;
   text-overflow: ellipsis;
 }
@@ -2567,6 +2571,7 @@ textarea {
 
 .inspector-header-actions {
   display: inline-flex;
+  margin-left: auto;
   align-items: center;
   gap: 2px;
   flex-shrink: 0;
@@ -2773,6 +2778,7 @@ textarea {
 .inspector-header-stacked {
   display: flex;
   flex-direction: column;
+  align-items: stretch;
   gap: 6px;
   padding: 10px 14px;
   border-bottom: 1px solid var(--wackops-border-subtle);
@@ -2780,9 +2786,25 @@ textarea {
 
 .inspector-header-top {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+  gap: 6px 8px;
+}
+
+.inspector-title {
+  display: -webkit-box;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow-wrap: anywhere;
+  font-size: 0.98rem;
+  line-height: 1.35;
+}
+
+.dock-bottom .inspector-title {
+  -webkit-line-clamp: 1;
 }
 
 .inspector-header-name-row {
@@ -3386,6 +3408,64 @@ dialog::backdrop {
 
 .btn-ai svg {
   color: var(--wackops-ai-icon);
+}
+
+.ai-preparing {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.8rem;
+  color: var(--wackops-ink-muted);
+}
+
+/* Empty it takes no room, but stays in the page so that screen readers announce it */
+.ai-preparing:not(:has(button)) {
+  position: absolute;
+}
+
+.ai-gaps {
+  min-width: 0;
+  margin: 0;
+  padding-left: 18px;
+  overflow-wrap: anywhere;
+}
+
+.ai-playbooks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.ai-playbook {
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 0.76rem;
+}
+
+.ai-playbook-suggested {
+  flex: 1 0 100%;
+  justify-content: flex-start;
+  height: auto;
+  padding: 8px 10px;
+  text-align: left;
+  white-space: normal;
+}
+
+.ai-playbook-suggested > svg {
+  flex-shrink: 0;
+}
+
+.ai-playbook-suggested > span {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.ai-playbook-suggested > span > span {
+  font-size: 0.76rem;
+  font-weight: 400;
 }
 
 .ai-card {
