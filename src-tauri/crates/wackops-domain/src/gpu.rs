@@ -205,6 +205,35 @@ pub struct GpuOverview {
     pub unread: Vec<UnreadSource>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WaitingGpuPods {
+    pub pods: usize,
+    pub gpus: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiServiceCount {
+    pub total: usize,
+    pub ready: usize,
+}
+
+/// What Home shows about GPUs and AI services.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GpuSummary {
+    /// `None` if the nodes could not be read.
+    pub totals: Option<GpuTotals>,
+    pub gpu_nodes: usize,
+    /// What Pods get on these nodes, each kind once.
+    pub units: Vec<GpuUnit>,
+    /// GPU Pods in scope that have no node. `None` if the Pods could not be read.
+    pub waiting: Option<WaitingGpuPods>,
+    /// AI services in scope. `None` if not every kind of them could be read.
+    pub services: Option<AiServiceCount>,
+}
+
 /// A part of a GPU with its own memory (MIG). Temperature and power exist only for the whole GPU.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

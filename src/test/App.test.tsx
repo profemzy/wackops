@@ -1681,11 +1681,41 @@ describe('WackOps UI truthfulness and safety invariants', () => {
     const { getHomeOverview } = api;
     api.getHomeOverview = async (...args) => ({
       ...(await getHomeOverview(...args)),
-      gpus: { allocatable: 4, requested: 3, largestFree: 1, freeShares: 0 },
+      gpus: {
+        totals: { allocatable: 4, requested: 3, largestFree: 1, freeShares: 0 },
+        gpuNodes: 1,
+        units: ['gpu'],
+        waiting: { pods: 0, gpus: 0 },
+        services: { total: 0, ready: 0 },
+      },
     });
     setApiClientForTesting(api);
     render(<App />);
     fireEvent.click(await screen.findByRole('button', { name: 'GPU & AI, 3/4' }));
+    expect(await screen.findByRole('heading', { name: 'GPU & AI' })).toBeInTheDocument();
+  });
+
+  it('shows GPUs on Home only if the cluster has some, and opens the GPU view', async () => {
+    const api = buildMockApi();
+    const { getHomeOverview } = api;
+    setApiClientForTesting(api);
+    const { unmount } = render(<App />);
+    expect(await screen.findByText('Cluster Nodes')).toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByText(/Waiting for a GPU/)).not.toBeInTheDocument());
+    unmount();
+
+    api.getHomeOverview = async (...args) => ({
+      ...(await getHomeOverview(...args)),
+      gpus: {
+        totals: { allocatable: 4, requested: 3, largestFree: 1, freeShares: 0 },
+        gpuNodes: 1,
+        units: ['gpu'],
+        waiting: { pods: 1, gpus: 4 },
+        services: { total: 3, ready: 2 },
+      },
+    });
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: /GPUs in use 3 \/ 4/ }));
     expect(await screen.findByRole('heading', { name: 'GPU & AI' })).toBeInTheDocument();
   });
 });

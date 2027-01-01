@@ -5,6 +5,7 @@ import { DataTable, type ColumnDef } from '@/components/DataTable';
 import { RequestStateBanner } from '@/components/RequestStateBanner';
 import { HealthBadge } from '@/components/StatusBadge';
 import { useGpuLive, type GpuLiveState } from '@/components/useGpuLive';
+import { UNIT_NOUN, describeFree, describeWaiting, partNoun, plural } from '@/components/gpuText';
 import type {
   AppRoute,
   ContextInfo,
@@ -17,8 +18,6 @@ import type {
   GpuReading,
   GpuSharing,
   GpuSlots,
-  GpuTotals,
-  GpuUnit,
   GpuWorkload,
   NamespaceScope,
   RequestState,
@@ -58,10 +57,6 @@ const SHARING: Record<GpuSharing, { label: string; detail: string }> = {
   mig: { label: 'MIG', detail: 'Each GPU is split into partitions with their own memory.' },
 };
 
-function plural(count: number, noun: string): string {
-  return `${count} ${noun}${count === 1 ? '' : 's'}`;
-}
-
 /** Why a number is missing. */
 function missingReason(state: RequestState): string {
   if (state === 'loading' || state === 'idle') return 'Loading...';
@@ -81,8 +76,6 @@ function needsAttention(node: GpuNode): boolean {
   );
 }
 
-const UNIT_NOUN: Record<GpuUnit, string> = { gpu: 'GPU', share: 'share', partition: 'partition' };
-
 /** What a Pod holds on this node, such as "2 GPUs". */
 function describeHeld(pod: GpuPod, node: GpuNode): string {
   return Object.entries(pod.requests)
@@ -91,24 +84,6 @@ function describeHeld(pod: GpuPod, node: GpuNode): string {
       return plural(count, UNIT_NOUN[unit]);
     })
     .join(' + ');
-}
-
-/** What to call the parts of split GPUs in this cluster. */
-function partNoun(nodes: GpuNode[]): string | null {
-  const units = new Set(nodes.flatMap((n) => n.slots.map((s) => s.unit)).filter((unit) => unit !== 'gpu'));
-  if (units.size === 0) return null;
-  return units.size === 1 ? UNIT_NOUN[[...units][0]!] : 'part';
-}
-
-function describeFree(totals: GpuTotals, part: string): string {
-  const { allocatable, requested, largestFree, freeShares } = totals;
-  if (largestFree === null || freeShares === null) return 'Not all Pods could be read';
-  if (allocatable === 0) return requested ? 'Held, but no longer offered to new Pods' : 'No node offers a GPU';
-  const parts = [
-    largestFree > 0 ? `Up to ${largestFree} free on one node` : null,
-    freeShares > 0 ? `${plural(freeShares, part)} free` : null,
-  ].filter((part) => part !== null);
-  return parts.join(', ') || 'None free for a new Pod';
 }
 
 function sum(values: number[]): number {
@@ -623,7 +598,7 @@ export function GpuAiView({
   const unread = shown?.unread ?? [];
   const idleHolders = nodes.flatMap((n) => n.pods).filter((p) => !p.ready);
   const idleGpus = sum(idleHolders.map((p) => p.gpus));
-  const part = partNoun(nodes);
+  const part = partNoun(nodes.flatMap((n) => n.slots.map((s) => s.unit)));
   const services = workloads.filter((w) => w.target.kind !== 'Pod');
   const servicesReady = services.filter((w) => w.health === 'healthy').length;
   const nothingFound =
@@ -725,7 +700,7 @@ export function GpuAiView({
                 </div>
                 <div className="kpi-sub">
                   {waiting.length > 0
-                    ? `${plural(waiting.length, 'Pod')} without a node, asking for ${sum(waiting.map((p) => p.gpus))}`
+                    ? describeWaiting(waiting.length, sum(waiting.map((p) => p.gpus)))
                     : shown?.podsComplete
                       ? 'No GPU Pod is waiting'
                       : missingReason(state)}
