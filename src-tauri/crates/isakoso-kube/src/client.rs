@@ -788,10 +788,18 @@ pub async fn preview_mutation(
                 .map_err(KubeError::from_kube)?;
             target.uid = current_obj.metadata.uid.unwrap_or_default();
             target.resource_version = current_obj.metadata.resource_version;
-            api.delete(&req.target.name, &DeleteParams::default().dry_run())
-                .await
-                .map(|_| "Server-side dry-run delete passed.".to_string())
-                .map_err(KubeError::from_kube)
+            let both_known = !req.target.uid.is_empty() && !target.uid.is_empty();
+            if both_known && req.target.uid != target.uid {
+                Err(KubeError::Conflict(format!(
+                    "This {} was deleted and recreated under the same name since you opened it. Close this preview and refresh the resource.",
+                    req.target.kind
+                )))
+            } else {
+                api.delete(&req.target.name, &DeleteParams::default().dry_run())
+                    .await
+                    .map(|_| "Server-side dry-run delete passed.".to_string())
+                    .map_err(KubeError::from_kube)
+            }
         }
         MutationKind::PatchConfigMap => {
             let new_data = req.config_map_data.clone().unwrap_or_default();

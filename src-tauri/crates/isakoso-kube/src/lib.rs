@@ -31,7 +31,33 @@ pub enum KubeError {
     Internal(String),
 }
 
+/// Joins an error with its causes. Client errors often name the real problem only in a cause.
+fn describe_with_causes(err: &(dyn std::error::Error + 'static)) -> String {
+    let mut text = err.to_string();
+    let mut cause = err.source();
+    while let Some(err) = cause {
+        let next = err.to_string();
+        if !text.contains(&next) {
+            text = format!("{text}: {next}");
+        }
+        cause = err.source();
+    }
+    text
+}
+
 impl KubeError {
+    /// Whether a write that failed this way may still have been carried out.
+    pub fn outcome_unknown(&self) -> bool {
+        match self {
+            Self::Offline(_) | Self::Timeout(_) | Self::Internal(_) => true,
+            // A proxy error without a Kubernetes code arrives as status 0.
+            Self::Api { status, .. } => !(400..500).contains(status),
+            Self::Kubeconfig(_) | Self::NotFound(_) | Self::InvalidInput(_) | Self::Conflict(_) => {
+                false
+            }
+        }
+    }
+
     pub fn from_kube(err: kube::Error) -> Self {
         match err {
             kube::Error::Api(status) => {
@@ -50,7 +76,7 @@ impl KubeError {
             }
             kube::Error::HyperError(e) => Self::Offline(redact_text(&e.to_string())),
             kube::Error::Service(e) => {
-                let text = redact_text(&e.to_string());
+                let text = redact_text(&describe_with_causes(e.as_ref()));
                 let lower = text.to_ascii_lowercase();
                 if lower.contains("timeout") || lower.contains("timed out") {
                     Self::Timeout(text)
@@ -206,6 +232,14 @@ impl KubeError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proxy_error_without_a_kubernetes_code_leaves_the_outcome_unknown() {
+        let body = r#"{"message": "upstream timed out"}"#;
+        let status = serde_json::from_str(body).unwrap();
+        let error = KubeError::from_kube(kube::Error::Api(status));
+        assert!(error.outcome_unknown(), "{error:?}");
+    }
 
     #[test]
     fn maps_errors_to_truthful_request_states() {
