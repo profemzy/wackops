@@ -21,6 +21,10 @@ pub enum GpuFacts {
     Pod(PodGpuFacts),
     Service {
         load_failure: Option<String>,
+        /// What the service itself says about why it is not ready.
+        not_ready_reason: Option<String>,
+        /// It works on a change, so it does not say yet whether it is ready.
+        is_undecided: bool,
     },
 }
 
@@ -37,6 +41,8 @@ pub struct PodGpuFacts {
     pub start: Vec<StartStep>,
     /// Why the scheduler has not placed the Pod yet.
     pub unscheduled_reason: Option<String>,
+    /// Something such as a queue keeps the scheduler from placing the Pod on purpose.
+    pub held_back: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

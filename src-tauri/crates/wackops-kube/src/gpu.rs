@@ -55,6 +55,7 @@ pub fn pod_facts(data: &Value) -> GpuFacts {
         runtime_class: text("/spec/runtimeClassName").map(String::from),
         server: server.map(String::from),
         start: start_steps(data, server.is_some()),
+        held_back: scheduled.and_then(|c| c.get("reason")?.as_str()) == Some("SchedulingGated"),
         unscheduled_reason: scheduled
             .filter(|c| c.get("status").and_then(Value::as_str) == Some("False"))
             .and_then(|c| c.get("message").or_else(|| c.get("reason")))
@@ -81,7 +82,15 @@ pub fn service_facts(data: &Value) -> GpuFacts {
             None => reason.to_string(),
         }
     });
-    GpuFacts::Service { load_failure }
+    let ready = condition(data, "Ready");
+    let not_ready = ready.filter(|c| c.get("status").and_then(Value::as_str) != Some("True"));
+    let texts = ["message", "reason"].into_iter();
+    let mut texts = texts.filter_map(|field| not_ready?.get(field)?.as_str());
+    GpuFacts::Service {
+        load_failure,
+        not_ready_reason: texts.find(|t| !t.is_empty()).map(String::from),
+        is_undecided: ready.and_then(|c| c.get("status")?.as_str()) == Some("Unknown"),
+    }
 }
 
 pub fn condition<'a>(data: &'a Value, name: &str) -> Option<&'a Value> {

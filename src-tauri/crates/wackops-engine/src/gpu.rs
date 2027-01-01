@@ -2,18 +2,23 @@ use crate::{WackOpsEngine, is_current, unreadable_error};
 use futures::future::join_all;
 use std::time::Instant;
 use wackops_domain::{
-    AI_SERVICE_KINDS, ContextId, Generation, GpuOverview, NamespaceScope, RequestState,
-    ResourceSummary, ScopedResponse, UnreadSource,
+    AI_SERVICE_KINDS, ApiResourceDescriptor, ContextId, ErrorDetail, Generation, GpuOverview,
+    NamespaceScope, RequestState, ResourceSummary, ScopedResponse, UnreadSource,
 };
 use wackops_graph::{PodsRead, build_gpu_overview};
 
 type Listed = ScopedResponse<Vec<ResourceSummary>>;
 
-fn unread(resource: impl Into<String>, error: Option<wackops_domain::ErrorDetail>) -> UnreadSource {
+fn unread(resource: impl Into<String>, error: Option<ErrorDetail>) -> UnreadSource {
     UnreadSource {
         resource: resource.into(),
         error: error.unwrap_or_else(unreadable_error),
     }
+}
+
+fn is_ai_service(kind: &ApiResourceDescriptor) -> bool {
+    let mut known = AI_SERVICE_KINDS.iter();
+    known.any(|known| known.group == kind.group && known.kind == kind.kind)
 }
 
 impl WackOpsEngine {
@@ -35,7 +40,16 @@ impl WackOpsEngine {
             ),
             // A GPU can be held from any namespace
             self.list_resources(context_id, generation, "pods", Some("v1"), &all),
-            self.list_ai_services(context_id, generation, scope),
+            async {
+                let kinds = self.list_api_resources(context_id, generation).await;
+                match kinds.data {
+                    Some(kinds) => {
+                        self.list_ai_services(&kinds, context_id, generation, scope)
+                            .await
+                    }
+                    None => (Vec::new(), vec![unread("AI services", kinds.error)]),
+                }
+            },
         );
         // Without access to all namespaces, the one in scope still shows its own workloads
         let scoped_pods = match scope {
@@ -92,22 +106,53 @@ impl WackOpsEngine {
         )
     }
 
+    /// Reads the AI services of the kinds that the last sync found.
+    pub(crate) async fn known_ai_services(
+        &self,
+        context_id: &ContextId,
+        scope: &NamespaceScope,
+    ) -> (Vec<ResourceSummary>, Vec<UnreadSource>) {
+        let kinds = {
+            let contexts = self.contexts.read().await;
+            let known = contexts
+                .get(context_id)
+                .filter(|c| c.descriptors_discovered);
+            known.map(|c| c.descriptors.clone())
+        };
+        let Some(kinds) = kinds else {
+            let error = ErrorDetail::new(
+                "KINDS_UNKNOWN",
+                "WackOps does not know yet which kinds of AI services this cluster has. Sync the cluster.",
+                None,
+                true,
+                None,
+            );
+            return (Vec::new(), vec![unread("AI services", Some(error))]);
+        };
+        let lists = join_all(kinds.iter().filter(|d| is_ai_service(d)).map(async |d| {
+            let list = self.read_list(context_id, d, scope).await;
+            (d.kind.clone(), list)
+        }));
+        let mut services = Vec::new();
+        let mut failed = Vec::new();
+        for (kind, list) in lists.await {
+            match list {
+                Ok(list) => services.extend(list),
+                Err(error) => failed.push(unread(kind, Some(error))),
+            }
+        }
+        (services, failed)
+    }
+
     /// Reads only kinds that the cluster has, so clusters without them get no failing request.
     async fn list_ai_services(
         &self,
+        kinds: &[ApiResourceDescriptor],
         context_id: &ContextId,
         generation: Generation,
         scope: &NamespaceScope,
     ) -> (Vec<ResourceSummary>, Vec<UnreadSource>) {
-        let kinds = self.list_api_resources(context_id, generation).await;
-        let Some(kinds) = kinds.data else {
-            return (Vec::new(), vec![unread("AI services", kinds.error)]);
-        };
-        let installed = kinds.iter().filter(|d| {
-            AI_SERVICE_KINDS
-                .iter()
-                .any(|known| known.group == d.group && known.kind == d.kind)
-        });
+        let installed = kinds.iter().filter(|d| is_ai_service(d));
         let lists = join_all(installed.map(async |d| {
             let list = self
                 .list_resources(
@@ -144,8 +189,8 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use wackops_domain::{
-        FindingCategory, GpuLive, GpuNode, GpuSharing, GpuTotals, GpuUnit, GpuWorkload,
-        HealthStatus, StartStep, StartStepKind, StartStepState,
+        FindingCategory, FindingSeverity, GpuLive, GpuNode, GpuSharing, GpuTotals, GpuUnit,
+        GpuWorkload, HealthStatus, IncidentFinding, StartStep, StartStepKind, StartStepState,
     };
 
     /// An API server with these objects. Any other path is not found, except that `denied` ones
@@ -1270,5 +1315,514 @@ mod tests {
         let live = cluster.live().await;
         assert_eq!(live.state, RequestState::Unauthorized);
         assert!(live.data.unwrap().enabled);
+    }
+
+    impl Connected {
+        async fn incidents(&self, scope: &NamespaceScope) -> Vec<IncidentFinding> {
+            let report = self
+                .engine
+                .get_incidents(&self.context, self.generation, scope)
+                .await;
+            let found = report.data.unwrap().findings.into_iter();
+            found
+                .filter(|f| f.category == FindingCategory::Incident)
+                .collect()
+        }
+    }
+
+    impl Cluster {
+        async fn incidents(self) -> Vec<IncidentFinding> {
+            let connected = self.connect().await;
+            connected.incidents(&NamespaceScope::AllNamespaces).await
+        }
+
+        /// The titles of all incidents. Home has to count the same ones.
+        async fn incident_titles(self) -> Vec<String> {
+            let connected = self.connect().await;
+            let all = NamespaceScope::AllNamespaces;
+            let found = connected.incidents(&all).await;
+            let home = connected
+                .engine
+                .build_home_overview(&connected.context, connected.generation, &all)
+                .await;
+            assert_eq!(home.incident_count, Some(found.len()));
+            found.into_iter().map(|f| f.title).collect()
+        }
+    }
+
+    fn gpus(count: &str) -> Value {
+        json!({ "nvidia.com/gpu": count })
+    }
+
+    fn gpu_cluster(pods: Vec<Value>) -> Cluster {
+        Cluster {
+            nodes: vec![node("gpu-1", gpus("1"), rtx_labels())],
+            pods,
+            ..Default::default()
+        }
+    }
+
+    /// A Pod without a node, as the scheduler leaves it.
+    fn waiting(namespace: &str, name: &str, count: &str, reason: &str) -> Value {
+        let mut pod = pod(namespace, name, "", gpus(count));
+        pod["spec"].as_object_mut().unwrap().remove("nodeName");
+        pod["status"] = json!({
+            "phase": "Pending",
+            "conditions": [{ "type": "PodScheduled", "status": "False", "reason": reason,
+                "message": "0/1 nodes are available: 1 Insufficient nvidia.com/gpu." }]
+        });
+        pod
+    }
+
+    fn of_deployment(mut pod: Value, name: &str, version: &str) -> Value {
+        pod["metadata"]["labels"]["pod-template-hash"] = json!(version);
+        pod["metadata"]["ownerReferences"] = json!([{
+            "apiVersion": "apps/v1", "kind": "ReplicaSet", "controller": true,
+            "name": format!("{name}-{version}"), "uid": format!("rs-{version}")
+        }]);
+        pod
+    }
+
+    /// The first container that loads model files did not end well.
+    fn with_failed_files(mut pod: Value, state: Value, last: Value) -> Value {
+        pod["status"]["phase"] = json!("Pending");
+        pod["status"]["conditions"] = json!([{ "type": "Ready", "status": "False" }]);
+        pod["status"]["containerStatuses"] = json!([]);
+        pod["status"]["initContainerStatuses"] = json!([{
+            "name": "stage-model-artifact", "restartCount": 4, "ready": false,
+            "state": state, "lastState": last
+        }]);
+        pod
+    }
+
+    fn not_ready(message: &str) -> Value {
+        json!({ "conditions": [{ "type": "Ready", "status": "False", "message": message }] })
+    }
+
+    #[tokio::test]
+    async fn explains_why_a_pod_gets_no_gpu() {
+        let blocked = |name, count| waiting("ai", name, count, "Unschedulable");
+        let holder = pod("shop", "render", "gpu-1", gpus("1"));
+        let found = gpu_cluster(vec![holder.clone(), blocked("chat-0", "1")])
+            .incidents()
+            .await;
+        let [blocked_pod] = found.as_slice() else {
+            panic!("{found:?}")
+        };
+        assert_eq!(blocked_pod.title, "No node for GPU Pod chat-0");
+        assert_eq!(blocked_pod.severity, FindingSeverity::Critical);
+        assert_eq!(blocked_pod.target.uid, "pod-chat-0");
+        assert_eq!(
+            blocked_pod.summary,
+            "It needs 1 x nvidia.com/gpu. No node that accepts Pods has a free nvidia.com/gpu."
+        );
+        let evidence: Vec<_> = blocked_pod.evidence.iter().map(|e| &*e.message).collect();
+        assert_eq!(
+            evidence,
+            [
+                "0/1 nodes are available: 1 Insufficient nvidia.com/gpu.",
+                "1 of 1 x nvidia.com/gpu in use, by shop/render",
+            ]
+        );
+
+        let summary = async |cluster: Cluster| cluster.incidents().await.remove(0).summary;
+        let too_big = summary(gpu_cluster(vec![blocked("big", "2")])).await;
+        assert!(too_big.contains("No node has more than 1 x"), "{too_big}");
+        let other = summary(gpu_cluster(vec![blocked("tainted", "1")])).await;
+        assert!(other.contains("something else keeps it"), "{other}");
+        let mut amd = blocked("amd", "1");
+        amd["spec"]["containers"][0]["resources"] = json!({ "limits": { "amd.com/gpu": "1" } });
+        let none = summary(gpu_cluster(vec![amd])).await;
+        assert!(
+            none.contains("No node reports a usable amd.com/gpu"),
+            "{none}"
+        );
+
+        // Without the Pods of other namespaces, nobody knows who holds the GPU
+        let scope = NamespaceScope::Single {
+            namespace: "payments".into(),
+        };
+        let mine = waiting("payments", "mine", "1", "Unschedulable");
+        let cluster = gpu_cluster(vec![holder.clone(), mine]).connect().await;
+        let found = cluster.incidents(&scope).await;
+        assert!(found[0].summary.contains("were not checked"), "{found:?}");
+        assert_eq!(found[0].evidence.len(), 1);
+
+        // Free, but on a node that takes no new Pods
+        let mut cordoned = gpu_cluster(vec![blocked("chat-0", "1")]);
+        cordoned.nodes[0]["spec"] = json!({ "unschedulable": true });
+        let found = cordoned.incidents().await;
+        assert!(
+            found[0].guidance.contains("Node gpu-1 has enough free"),
+            "{found:?}"
+        );
+
+        // A queue holds this one back on purpose
+        let queued = waiting("ai", "queued", "1", "SchedulingGated");
+        assert!(
+            gpu_cluster(vec![holder, queued])
+                .incidents()
+                .await
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn sees_a_rolling_update_that_waits_for_its_own_gpu() {
+        let created = |mut pod: Value, time: &str| {
+            pod["metadata"]["creationTimestamp"] = json!(time);
+            pod
+        };
+        let (early, late) = ("2026-12-26T15:00:00Z", "2026-12-27T15:00:00Z");
+        let cluster = |name, count, created_at| {
+            let old = of_deployment(pod("ai", "chat-old", "gpu-1", gpus("1")), "chat", "v1");
+            let new = of_deployment(
+                waiting("ai", "chat-new", count, "Unschedulable"),
+                name,
+                "v2",
+            );
+            gpu_cluster(vec![created(old, early), created(new, created_at)])
+        };
+        let found = cluster("chat", "1", late).incidents().await;
+        assert_eq!(found[0].severity, FindingSeverity::Warning);
+        assert!(found[0].summary.contains("older Pod chat-old"), "{found:?}");
+        assert!(found[0].guidance.contains("maxSurge"));
+
+        // To stop the old Pod would not help, or it is not an older version of the same
+        let mut free_node = cluster("chat", "1", late);
+        free_node.nodes.push(node("gpu-2", gpus("1"), rtx_labels()));
+        let mut no_plugin = cluster("chat", "1", late);
+        no_plugin.nodes[0]["status"]["allocatable"] = gpus("0");
+        let mut stopping = cluster("chat", "1", late);
+        stopping.pods[0]["metadata"]["deletionTimestamp"] = json!(late);
+        let mut cordoned = cluster("chat", "1", late);
+        cordoned.nodes[0]["spec"] = json!({ "unschedulable": true });
+        for other in [
+            free_node,
+            no_plugin,
+            stopping,
+            cordoned,
+            cluster("chat", "2", late),
+            cluster("search", "1", late),
+            cluster("chat", "1", "2026-12-25T15:00:00Z"),
+        ] {
+            let found = other.incidents().await;
+            let found = found.iter().find(|f| f.target.name == "chat-new").unwrap();
+            assert_eq!(found.severity, FindingSeverity::Critical, "{found:?}");
+            assert!(!found.guidance.contains("maxSurge"), "{found:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn finds_nodes_that_offer_too_few_gpus() {
+        let plugin = |name| daemon_pod("plugin-x", "nvidia-device-plugin-daemonset", name);
+        let with = |capacity: Value, allocatable: &str, pods| {
+            let mut node = node("gpu-1", capacity, rtx_labels());
+            node["status"]["allocatable"] = gpus(allocatable);
+            Cluster {
+                nodes: vec![node],
+                pods,
+                ..Default::default()
+            }
+        };
+        let none = ["Node gpu-1 offers no GPUs"];
+        // The plugin runs but found no GPU, or it is gone
+        let titles = with(json!({}), "0", vec![plugin("gpu-1")]).incident_titles();
+        assert_eq!(titles.await, none);
+        let found = with(gpus("0"), "0", vec![pod("a", "b", "gpu-1", json!({}))]);
+        let found = found.incidents().await;
+        assert_eq!(found[0].title, none[0]);
+        assert_eq!(found[0].evidence[1].message, "None found on this node.");
+        let found = with(gpus("4"), "3", vec![plugin("gpu-1")])
+            .incidents()
+            .await;
+        assert_eq!(found[0].title, "Node gpu-1 has GPUs that cannot be used");
+        assert_eq!(found[0].summary, "Only 3 of 4 x nvidia.com/gpu usable.");
+
+        // GPUs may be handed out in another way, the node is new, or it is not ready at all
+        let quiet = async |cluster: Cluster| {
+            let titles = cluster.incident_titles().await;
+            assert!(!titles.iter().any(|t| t.contains("GPU")), "{titles:?}");
+        };
+        quiet(with(json!({}), "0", vec![])).await;
+        let mut new = with(json!({}), "0", vec![plugin("gpu-1")]);
+        new.nodes[0]["metadata"]["creationTimestamp"] = json!(chrono::Utc::now().to_rfc3339());
+        quiet(new).await;
+        let mut lost = with(gpus("0"), "0", vec![plugin("gpu-1")]);
+        lost.nodes[0]["status"]["conditions"][0]["status"] = json!("False");
+        quiet(lost).await;
+        quiet(with(gpus("1"), "1", vec![plugin("gpu-1")])).await;
+    }
+
+    #[tokio::test]
+    async fn finds_gpu_software_that_fails() {
+        let failing = |name: &str, daemon_set| {
+            let mut pod = daemon_pod(name, daemon_set, "gpu-1");
+            pod["status"]["conditions"][0]["status"] = json!("False");
+            pod["status"]["containerStatuses"][0]["ready"] = json!(false);
+            pod
+        };
+        let titles = gpu_cluster(vec![
+            failing("plugin-x", "nvidia-device-plugin-daemonset"),
+            failing("exporter-x", "nvidia-dcgm-exporter"),
+        ])
+        .incident_titles();
+        assert_eq!(titles.await, ["Device plugin on Node gpu-1 is not healthy"]);
+
+        // The state of the Pod counts, and not that of its first container
+        let state = async |init: Value| {
+            let mut driver = failing("driver-x", "nvidia-driver-daemonset");
+            driver["spec"]["initContainers"] = json!([{ "name": "a-first" }]);
+            driver["status"]["initContainerStatuses"] =
+                json!([{ "name": "a-first", "ready": false, "restartCount": 3, "state": init }]);
+            let found = gpu_cluster(vec![driver]).incidents().await;
+            let driver = found
+                .iter()
+                .find(|f| f.title.starts_with("Driver"))
+                .unwrap();
+            driver.evidence[0].message.clone()
+        };
+        let done = json!({ "terminated": { "exitCode": 0, "reason": "Completed" } });
+        assert_eq!(state(done).await, "Not ready");
+        let crashing = json!({ "waiting": { "reason": "CrashLoopBackOff" } });
+        assert!(state(crashing).await.contains("CrashLoopBackOff"));
+
+        let mut starting = failing("plugin-x", "nvidia-device-plugin-daemonset");
+        starting["metadata"]["creationTimestamp"] = json!(chrono::Utc::now().to_rfc3339());
+        assert!(gpu_cluster(vec![starting]).incidents().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn finds_model_files_that_do_not_arrive() {
+        let service = |status| Some(vec![service("chat", status)]);
+        let ended = |code: i64, reason: &str| json!({ "terminated": { "exitCode": code, "reason": reason } });
+        let crashing = json!({ "waiting": { "reason": "CrashLoopBackOff" } });
+        let again = json!({ "running": { "startedAt": chrono::Utc::now().to_rfc3339() } });
+        let pulling = json!({ "waiting": { "reason": "ImagePullBackOff" } });
+        for (state, last, problem, hint) in [
+            (
+                crashing,
+                ended(1, "Error"),
+                "failed with exit code 1,",
+                "logs",
+            ),
+            (
+                again,
+                ended(137, "OOMKilled"),
+                "failed with exit code 137 and runs again,",
+                "memory limit",
+            ),
+            (
+                pulling,
+                json!({}),
+                "cannot start (ImagePullBackOff),",
+                "image",
+            ),
+        ] {
+            let pod = with_failed_files(predictor("chat", "gpu-1"), state, last);
+            let mut cluster = gpu_cluster(vec![pod]);
+            cluster.services = service(not_ready("Deployment does not have minimum availability."));
+            let found = cluster.incidents().await;
+            // The service and the container have no findings of their own for the same problem
+            let [found] = found.as_slice() else {
+                panic!("{found:?}")
+            };
+            assert_eq!(found.title, "Model files are missing: Pod chat-predictor-0");
+            assert!(found.summary.contains(problem), "{}", found.summary);
+            assert!(
+                found
+                    .summary
+                    .ends_with("It belongs to InferenceService chat.")
+            );
+            assert!(found.guidance.contains(hint), "{}", found.guidance);
+        }
+        // Not an AI workload, only a similar name
+        let mut database = with_failed_files(
+            pod("shop", "db", "gpu-1", json!({})),
+            ended(1, "Error"),
+            json!({}),
+        );
+        database["spec"]["initContainers"] = json!([{ "name": "stage-model-artifact" }]);
+        let titles = gpu_cluster(vec![database]).incident_titles().await;
+        assert!(
+            !titles.iter().any(|t| t.contains("Model files")),
+            "{titles:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn finds_ai_services_that_are_not_available() {
+        let with = |service: Value, pods| {
+            let mut cluster = gpu_cluster(pods);
+            cluster.services = Some(vec![service]);
+            cluster
+        };
+        let broken = || service("chat", not_ready("Ingress is not ready."));
+        let found = with(broken(), vec![predictor("chat", "gpu-1")]);
+        let found = found.incidents().await;
+        assert_eq!(found[0].title, "InferenceService chat is not ready");
+        assert_eq!(found[0].severity, FindingSeverity::Warning);
+        assert_eq!(found[0].evidence[0].message, "Ingress is not ready.");
+
+        // Also if it could scale to zero, because it reports ready while it is idle
+        let mut elastic = broken();
+        elastic["spec"] = json!({ "predictor": { "minReplicas": 0 } });
+        let found = with(elastic, vec![]).incidents().await;
+        assert_eq!(found[0].summary, "WackOps found no active Pods of it.");
+        assert_eq!(found[0].severity, FindingSeverity::Critical);
+
+        let mut failed = not_ready("Predictor is not ready.");
+        failed["modelStatus"] = json!({
+            "transitionStatus": "BlockedByFailedLoad",
+            "lastFailureInfo": { "reason": "ModelLoadFailed", "exitCode": 1 }
+        });
+        let found = with(service("chat", failed), vec![]).incidents().await;
+        assert!(
+            found[0].summary.contains("ModelLoadFailed (exit code 1)"),
+            "{found:?}"
+        );
+
+        let mut cluster = gpu_cluster(vec![]);
+        let mut nim = service("nim", not_ready("The image pull secret is missing."));
+        nim["status"]["state"] = json!("NotReady");
+        cluster.nim_services = Some(vec![nim]);
+        let found = cluster.incidents().await;
+        assert_eq!(
+            found[0].evidence[0].message,
+            "The image pull secret is missing."
+        );
+
+        // Just created, or stopped on purpose
+        let mut new = broken();
+        new["metadata"]["creationTimestamp"] = json!(chrono::Utc::now().to_rfc3339());
+        assert!(with(new, vec![]).incidents().await.is_empty());
+        let mut stopped = broken();
+        let stopped_condition = json!({ "type": "Stopped", "status": "True" });
+        let conditions = stopped["status"]["conditions"].as_array_mut().unwrap();
+        conditions.push(stopped_condition);
+        assert!(with(stopped, vec![]).incidents().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn gives_ai_services_time_to_start() {
+        let minutes_ago = |minutes| {
+            let time = chrono::Utc::now() - chrono::Duration::minutes(minutes);
+            json!(time.to_rfc3339())
+        };
+        // A server that WackOps does not know, without a container for the model files
+        let unready = |minutes, state: Value| {
+            let mut pod = predictor("chat", "gpu-1");
+            pod["metadata"]["creationTimestamp"] = minutes_ago(minutes);
+            pod["metadata"]["name"] = json!("chat-new");
+            pod["metadata"]["uid"] = json!("uid-chat-new");
+            pod["spec"]["containers"][0]["image"] = json!("nvcr.io/nim/meta/llama:1.0");
+            pod["spec"]["initContainers"] = json!([]);
+            pod["status"]["initContainerStatuses"] = json!([]);
+            pod["status"]["conditions"] = json!([{ "type": "Ready", "status": "False" }]);
+            pod["status"]["containerStatuses"][0]["ready"] = json!(false);
+            pod["status"]["containerStatuses"][0]["state"] = state;
+            pod
+        };
+        let running = || json!({ "running": { "startedAt": minutes_ago(4) } });
+        let creating = json!({ "waiting": { "reason": "ContainerCreating" } });
+        let crashing = json!({ "waiting": { "reason": "CrashLoopBackOff" } });
+        let titles = async |ready: &str, pods| {
+            let mut status = not_ready("Predictor is not ready.");
+            status["conditions"][0]["status"] = json!(ready);
+            let mut cluster = gpu_cluster(pods);
+            cluster.services = Some(vec![service("chat", status)]);
+            let found = cluster.incidents().await.into_iter().map(|f| f.title);
+            found.filter(|t| t.starts_with("InferenceService")).count()
+        };
+        let mut queued = waiting("ai", "chat-queued", "1", "SchedulingGated");
+        queued["metadata"]["labels"] = json!({ "serving.kserve.io/inferenceservice": "chat" });
+        assert_eq!(titles("False", vec![unready(5, running())]).await, 0);
+        assert_eq!(titles("False", vec![unready(9, creating)]).await, 0);
+        assert_eq!(titles("False", vec![queued]).await, 0);
+        // More Pods, or a new version, start while the old one still answers
+        for ready in ["False", "Unknown"] {
+            let old = predictor("chat", "gpu-1");
+            let pods = vec![old, unready(5, running())];
+            assert_eq!(titles(ready, pods).await, 0, "{ready}");
+        }
+        let unseen = |minutes| {
+            let mut pod = unready(minutes, json!({}));
+            pod["spec"].as_object_mut().unwrap().remove("nodeName");
+            pod["status"] = json!({ "phase": "Pending" });
+            pod
+        };
+        assert_eq!(titles("False", vec![unseen(1)]).await, 0);
+
+        assert_eq!(titles("False", vec![unseen(600)]).await, 1);
+        let old = predictor("chat", "gpu-1");
+        let pods = vec![old, unready(90, running())];
+        assert_eq!(titles("False", pods).await, 1);
+        assert_eq!(titles("False", vec![unready(90, running())]).await, 1);
+        assert_eq!(titles("False", vec![unready(5, crashing.clone())]).await, 1);
+        assert_eq!(titles("Unknown", vec![unready(5, crashing)]).await, 1);
+    }
+
+    #[tokio::test]
+    async fn names_ai_services_that_incidents_could_not_read() {
+        let mut cluster = gpu_cluster(vec![]);
+        cluster.services = Some(vec![]);
+        cluster.denied = vec!["/apis/serving.kserve.io/v1beta1/inferenceservices"];
+        let cluster = cluster.connect().await;
+        let report = cluster
+            .engine
+            .get_incidents(
+                &cluster.context,
+                cluster.generation,
+                &NamespaceScope::AllNamespaces,
+            )
+            .await;
+        let unread = report.data.unwrap().unread;
+        assert!(unread.iter().any(|u| u.resource == "InferenceService"));
+
+        let mut contexts = cluster.engine.contexts.write().await;
+        let context = contexts.get_mut(&cluster.context).unwrap();
+        context.descriptors_discovered = false;
+        drop(contexts);
+        let scope = NamespaceScope::AllNamespaces;
+        let home = cluster
+            .engine
+            .build_home_overview(&cluster.context, cluster.generation, &scope)
+            .await;
+        assert!(home.incidents_unread.contains(&"AI services".to_string()));
+    }
+
+    #[tokio::test]
+    async fn a_denied_list_of_ai_services_changes_nothing_else() {
+        let mut cluster = gpu_cluster(vec![]);
+        cluster.services = Some(vec![]);
+        cluster.denied = vec!["/apis/serving.kserve.io/v1beta1/inferenceservices"];
+        let cluster = cluster.connect().await;
+        let (engine, all) = (&cluster.engine, NamespaceScope::AllNamespaces);
+        let state = async || {
+            let contexts = engine.list_contexts().await;
+            let found = contexts.iter().find(|c| c.id == cluster.context);
+            found.unwrap().connection_state
+        };
+        assert_eq!(state().await, RequestState::Live);
+        let (services, unread) = engine.known_ai_services(&cluster.context, &all).await;
+        assert!(services.is_empty() && unread.len() == 1);
+        assert_eq!(state().await, RequestState::Live);
+    }
+
+    #[tokio::test]
+    async fn critical_incidents_come_first() {
+        let daemon = |name: &str, daemon_set| {
+            let mut pod = daemon_pod(name, daemon_set, "gpu-1");
+            pod["status"]["conditions"][0]["status"] = json!("False");
+            pod["status"]["containerStatuses"][0]["ready"] = json!(false);
+            pod
+        };
+        let mut lost = node("cpu-1", json!({}), json!({}));
+        lost["status"]["conditions"][0]["status"] = json!("False");
+        let mut cluster = gpu_cluster(vec![daemon("driver-x", "nvidia-driver-daemonset")]);
+        cluster.nodes.push(lost);
+        let found = cluster.incidents().await;
+        let order: Vec<_> = found.iter().map(|f| f.severity).collect();
+        assert_eq!(order, [FindingSeverity::Critical, FindingSeverity::Warning]);
     }
 }

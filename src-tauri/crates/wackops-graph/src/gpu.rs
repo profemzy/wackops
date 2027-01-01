@@ -14,13 +14,15 @@ pub enum PodsRead<'a> {
     AllNamespaces(&'a [ResourceSummary]),
     /// Only some namespaces could be read, so other Pods may hold GPUs too.
     Partial(&'a [ResourceSummary]),
+    /// From an earlier read, so GPUs may be free or taken by now.
+    Outdated(&'a [ResourceSummary]),
     Unread,
 }
 
 impl<'a> PodsRead<'a> {
-    fn items(self) -> Option<&'a [ResourceSummary]> {
+    pub(crate) fn items(self) -> Option<&'a [ResourceSummary]> {
         match self {
-            Self::AllNamespaces(pods) | Self::Partial(pods) => Some(pods),
+            Self::AllNamespaces(pods) | Self::Partial(pods) | Self::Outdated(pods) => Some(pods),
             Self::Unread => None,
         }
     }
@@ -28,7 +30,7 @@ impl<'a> PodsRead<'a> {
     fn all(self) -> Option<&'a [ResourceSummary]> {
         match self {
             Self::AllNamespaces(pods) => Some(pods),
-            Self::Partial(_) | Self::Unread => None,
+            Self::Partial(_) | Self::Outdated(_) | Self::Unread => None,
         }
     }
 }
@@ -99,7 +101,7 @@ fn shown_health(pod: &ResourceSummary) -> HealthStatus {
     }
 }
 
-fn is_ready(pod: &ResourceSummary) -> bool {
+pub(crate) fn is_ready(pod: &ResourceSummary) -> bool {
     pod.status_label == "Running"
         && pod.health == HealthStatus::Healthy
         && active_pod(pod).is_some_and(|facts| facts.ready)
@@ -140,11 +142,11 @@ fn node_slots(node: &ResourceSummary, pods: PodsRead<'_>) -> Vec<GpuSlots> {
         .collect()
 }
 
-fn label<'a>(node: &'a ResourceSummary, key: &str) -> Option<&'a str> {
+pub(crate) fn label<'a>(node: &'a ResourceSummary, key: &str) -> Option<&'a str> {
     node.labels.get(key).map(String::as_str)
 }
 
-fn model_label(node: &ResourceSummary) -> Option<&str> {
+pub(crate) fn model_label(node: &ResourceSummary) -> Option<&str> {
     MODEL_LABELS.iter().find_map(|key| label(node, key))
 }
 
@@ -357,7 +359,7 @@ fn platform_pods(node: &ResourceSummary, pods: &[ResourceSummary]) -> Vec<GpuPla
     found
 }
 
-fn belongs_to(pod: &ResourceSummary, service: &ResourceSummary) -> bool {
+pub(crate) fn belongs_to(pod: &ResourceSummary, service: &ResourceSummary) -> bool {
     let target = &service.resource_ref;
     let group = target.api_version.split('/').next().unwrap_or_default();
     pod.resource_ref.namespace == target.namespace
@@ -379,7 +381,7 @@ fn service_row(service: &ResourceSummary, pods: Option<&[ResourceSummary]>) -> G
             .collect()
     });
     let load_failure = match &service.gpu {
-        Some(GpuFacts::Service { load_failure }) => load_failure.clone(),
+        Some(GpuFacts::Service { load_failure, .. }) => load_failure.clone(),
         _ => None,
     };
     let starting = service.health == HealthStatus::Danger
@@ -388,7 +390,10 @@ fn service_row(service: &ResourceSummary, pods: Option<&[ResourceSummary]>) -> G
             .iter()
             .flatten()
             .all(|(pod, _)| !is_failing(pod) && !is_ready(pod))
-        && own.iter().flatten().any(|(_, facts)| is_starting(facts));
+        && own
+            .iter()
+            .flatten()
+            .any(|(pod, facts)| is_coming_up(pod, facts));
     let (health, status_label) = if starting {
         (HealthStatus::Warning, "Starting".to_string())
     } else {
@@ -408,7 +413,7 @@ fn service_row(service: &ResourceSummary, pods: Option<&[ResourceSummary]>) -> G
 }
 
 /// A container failed, or runs again after it ended and is not ready yet, or the Pod was ready before.
-fn is_failing(pod: &ResourceSummary) -> bool {
+pub(crate) fn is_failing(pod: &ResourceSummary) -> bool {
     pod.health == HealthStatus::Danger
         || pod
             .containers
@@ -422,6 +427,16 @@ fn went_wrong(step: &StartStep) -> bool {
         step.state,
         StartStepState::Failed | StartStepState::LostReady
     )
+}
+
+/// It has a node and nothing failed, but it is not ready yet. Large images and models take minutes.
+pub(crate) fn is_coming_up(pod: &ResourceSummary, facts: &PodGpuFacts) -> bool {
+    let is_young = pod
+        .age_seconds
+        .is_some_and(|age| age <= LONGEST_PLAUSIBLE_LOAD_SECONDS);
+    !is_failing(pod)
+        && !is_ready(pod)
+        && (is_starting(facts) || (pod.node_name.is_some() && is_young))
 }
 
 fn is_starting(facts: &PodGpuFacts) -> bool {

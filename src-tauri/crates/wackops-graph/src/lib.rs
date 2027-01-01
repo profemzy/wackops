@@ -1,7 +1,9 @@
 mod blast;
 mod gpu;
+mod gpu_incidents;
 pub use blast::{Change, Template, blast_radius};
 pub use gpu::{PodsRead, build_gpu_overview, gpu_repair_findings, gpu_totals};
+pub use gpu_incidents::add_gpu_incidents;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
@@ -373,6 +375,10 @@ fn why_over(
     (quiet? >= needed).then(|| "Not repeated since then.".to_string())
 }
 
+pub(crate) fn container_state_field(container: &str) -> String {
+    format!("status.containerStatuses[{container}].state")
+}
+
 fn event_api_version(event: &EventSummary) -> &str {
     event
         .involved_api_version
@@ -567,7 +573,7 @@ pub fn analyze_incidents(
                                 target: r.resource_ref.clone(),
                                 evidence: vec![FindingEvidence {
                                     source: "Pod containerStatus".to_string(),
-                                    field: format!("status.containerStatuses[{}].state", c.name),
+                                    field: container_state_field(&c.name),
                                     message: format!(
                                         "state={}, reason={}, restarts={}",
                                         c.state, reason, c.restarts
