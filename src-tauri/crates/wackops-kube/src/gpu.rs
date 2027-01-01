@@ -194,13 +194,10 @@ fn start_steps(data: &Value, is_ai_server: bool) -> Vec<StartStep> {
     if (is_ai_server || !steps.is_empty())
         && let Some(name) = main_container(data).and_then(name_of)
     {
-        let ready_at = condition(data, "Ready")
-            .filter(|c| c.get("status").and_then(Value::as_str) == Some("True"))
-            .map(|c| time(c.get("lastTransitionTime")));
         steps.push(load_step(
             status("containerStatuses", &name),
             name,
-            ready_at,
+            condition(data, "Ready"),
         ));
     }
     steps
@@ -222,19 +219,24 @@ fn file_step(status: Option<&Value>, container: String) -> StartStep {
     step
 }
 
-/// `ready_at` is `None` while the Pod is not ready.
-fn load_step(
-    status: Option<&Value>,
-    container: String,
-    ready_at: Option<Option<DateTime<Utc>>>,
-) -> StartStep {
+/// `ready` is the Ready condition of the Pod.
+fn load_step(status: Option<&Value>, container: String, ready: Option<&Value>) -> StartStep {
     let mut step = container_step(status, StartStepKind::Load, container);
-    if let Some(ready_at) = ready_at {
-        let started = time(status.and_then(|s| s.pointer("/state/running/startedAt")));
-        step.state = StartStepState::Done;
-        step.seconds =
-            seconds_between(started, ready_at).filter(|s| *s <= LONGEST_PLAUSIBLE_LOAD_SECONDS);
-        step.exit_code = None;
+    let started = time(status.and_then(|s| s.pointer("/state/running/startedAt")));
+    let changed = time(ready.and_then(|c| c.get("lastTransitionTime")));
+    match ready.and_then(|c| c.get("status")?.as_str()) {
+        Some("True") => {
+            step.state = StartStepState::Done;
+            step.seconds =
+                seconds_between(started, changed).filter(|s| *s <= LONGEST_PLAUSIBLE_LOAD_SECONDS);
+            step.exit_code = None;
+        }
+        // The condition only changes after the start if the Pod was ready in between
+        Some("False") if started.is_some_and(|s| changed.is_some_and(|c| c > s)) => {
+            step.state = StartStepState::LostReady;
+            step.seconds = seconds_between(changed, Some(Utc::now()));
+        }
+        _ => {}
     }
     step
 }

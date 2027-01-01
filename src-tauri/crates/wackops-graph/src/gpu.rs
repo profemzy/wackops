@@ -151,6 +151,8 @@ fn unit(node: &ResourceSummary, resource: &str) -> GpuUnit {
     }
     match label_sharing(node) {
         Some(GpuSharing::TimeSlicing | GpuSharing::Mps) => GpuUnit::Share,
+        // The NVIDIA device plugin can rename a shared GPU
+        _ if resource.ends_with(".shared") => GpuUnit::Share,
         _ => GpuUnit::Gpu,
     }
 }
@@ -371,7 +373,10 @@ fn service_row(service: &ResourceSummary, pods: Option<&[ResourceSummary]>) -> G
     };
     let starting = service.health == HealthStatus::Danger
         && load_failure.is_none()
-        && own.iter().flatten().all(|(pod, _)| !is_failing(pod))
+        && own
+            .iter()
+            .flatten()
+            .all(|(pod, _)| !is_failing(pod) && !is_ready(pod))
         && own.iter().flatten().any(|(_, facts)| is_starting(facts));
     let (health, status_label) = if starting {
         (HealthStatus::Warning, "Starting".to_string())

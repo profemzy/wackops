@@ -52,6 +52,8 @@ pub enum StartStepState {
     Running,
     Done,
     Failed,
+    /// The Pod was ready since this container started, and then stopped being ready.
+    LostReady,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

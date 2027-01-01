@@ -90,13 +90,20 @@ function describeHeld(pod: GpuPod, node: GpuNode): string {
     .join(' + ');
 }
 
-function describeFree(totals: GpuTotals): string {
+/** What to call the parts of split GPUs in this cluster. */
+function partNoun(nodes: GpuNode[]): string | null {
+  const units = new Set(nodes.flatMap((n) => n.slots.map((s) => s.unit)).filter((unit) => unit !== 'gpu'));
+  if (units.size === 0) return null;
+  return units.size === 1 ? UNIT_NOUN[[...units][0]!] : 'part';
+}
+
+function describeFree(totals: GpuTotals, part: string): string {
   const { allocatable, requested, largestFree, freeShares } = totals;
   if (largestFree === null || freeShares === null) return 'Not all Pods could be read';
   if (allocatable === 0) return requested ? 'Held, but no longer offered to new Pods' : 'No node offers a GPU';
   const parts = [
     largestFree > 0 ? `Up to ${largestFree} free on one node` : null,
-    freeShares > 0 ? `${plural(freeShares, 'share')} free` : null,
+    freeShares > 0 ? `${plural(freeShares, part)} free` : null,
   ].filter((part) => part !== null);
   return parts.join(', ') || 'None free for a new Pod';
 }
@@ -130,6 +137,8 @@ export function describeStart(start: StartStep[]): string | null {
     const code = failed.exitCode === null ? '' : ` (exit code ${failed.exitCode})`;
     return `${failed.container} failed${code}`;
   }
+  const lost = start.find((s) => s.state === 'lostReady');
+  if (lost) return `Stopped being ready${lost.seconds === null ? '' : ` ${formatDuration(lost.seconds)} ago`}`;
   const running = start.find((s) => s.state === 'running');
   if (running) {
     const before = running.exitCode === null ? '' : `, last exit code ${running.exitCode}`;
@@ -171,7 +180,7 @@ function StartTimeline({ start }: { start: StartStep[] }) {
 
 function stepList(start: StartStep[]): string {
   return start
-    .map((s) => `${s.container}: ${s.state}${s.seconds === null ? '' : `, ${formatDuration(s.seconds)}`}`)
+    .map((s) => `${s.container}: ${s.state === 'lostReady' ? 'not ready any more' : s.state}${s.seconds === null ? '' : `, ${formatDuration(s.seconds)}`}`)
     .join('\n');
 }
 
@@ -280,10 +289,12 @@ function NodeCard({ node, onSelect }: { node: GpuNode; onSelect: (ref: ResourceR
               ) : null,
               lost > 0 ? (
                 <div key={`${slot.resource}-lost`} className="gpu-tile lost" style={{ gridColumn: 'span 2' }}>
-                  <span className="gpu-tile-name">{`${lost}${unit} not usable`}</span>
+                  <span className="gpu-tile-name">{`${lost}${unit} not offered to new Pods`}</span>
                   <span className="gpu-tile-sub">
                     <TriangleAlert size={12} aria-hidden="true" />
-                    Check the device plugin
+                    {slot.requested !== null && slot.requested > slot.allocatable
+                      ? 'Running Pods may still hold some'
+                      : 'Check the device plugin'}
                   </span>
                 </div>
               ) : null,
@@ -468,7 +479,7 @@ export function GpuAiView({
   const unread = shown?.unread ?? [];
   const idleHolders = nodes.flatMap((n) => n.pods).filter((p) => !p.ready);
   const idleGpus = sum(idleHolders.map((p) => p.gpus));
-  const sharedNodes = nodes.some((n) => n.slots.some((s) => s.unit !== 'gpu'));
+  const part = partNoun(nodes);
   const services = workloads.filter((w) => w.target.kind !== 'Pod');
   const servicesReady = services.filter((w) => w.health === 'healthy').length;
   const nothingFound =
@@ -515,7 +526,7 @@ export function GpuAiView({
 
       {nothingFound ? (
         <div className="empty-state">
-          <h2>No GPUs in this cluster</h2>
+          <h2>Kubernetes reports no GPUs</h2>
           <p>
             No node offers a GPU, no Pod asks for one, and there are no known AI services or servers in{' '}
             {scopeLabel(scope)}. If a node does have a GPU, install the device plugin of its vendor so that
@@ -536,12 +547,12 @@ export function GpuAiView({
             <div className="gpu-kpi-grid">
               <div className="card">
                 <div className="kpi-label">
-                  <span>{sharedNodes ? 'GPUs and shares in use' : 'GPUs in use'}</span>
+                  <span>{part ? `GPUs and ${part}s in use` : 'GPUs in use'}</span>
                   <Cpu size={15} aria-hidden="true" />
                 </div>
                 <div className="kpi-value">{totals ? `${totals.requested ?? '--'} / ${totals.allocatable}` : '--'}</div>
                 <div className="kpi-sub">
-                  {totals === null ? missingReason(state) : describeFree(totals)}
+                  {totals === null ? missingReason(state) : describeFree(totals, part ?? 'share')}
                 </div>
               </div>
               <div className="card">

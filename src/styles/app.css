@@ -1834,6 +1834,7 @@ textarea {
   background: var(--wackops-warning-icon);
 }
 
+.gpu-start-step.lostReady,
 .gpu-start-step.failed {
   background: var(--wackops-danger-icon);
 }

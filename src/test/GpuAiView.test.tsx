@@ -183,7 +183,7 @@ describe('GPU & AI view', () => {
 
   it('explains a cluster without GPUs instead of showing empty numbers', async () => {
     const { onNavigate } = show(empty);
-    expect(await screen.findByText('No GPUs in this cluster')).toBeInTheDocument();
+    expect(await screen.findByText('Kubernetes reports no GPUs')).toBeInTheDocument();
     expect(screen.queryByText('GPUs in use')).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Open Nodes' }));
     expect(onNavigate).toHaveBeenCalledWith('nodes');
@@ -192,7 +192,7 @@ describe('GPU & AI view', () => {
   it('does not claim that there are no GPUs while the cluster is unreachable', async () => {
     show(null, 'offline');
     expect(await screen.findByText(/Cluster unreachable/)).toBeInTheDocument();
-    expect(screen.queryByText('No GPUs in this cluster')).not.toBeInTheDocument();
+    expect(screen.queryByText('Kubernetes reports no GPUs')).not.toBeInTheDocument();
     expect(await card('GPUs in use')).toHaveTextContent('--');
   });
 
@@ -284,11 +284,11 @@ describe('GPU & AI view', () => {
         gpuNode({ target: ref('Node', 'unplugged'), sharing: null, slots: [] }),
       ],
     });
-    expect(await card('GPUs and shares in use')).toHaveTextContent('7 shares free');
+    expect(await card('GPUs and parts in use')).toHaveTextContent('7 parts free');
     const node = async (name: string) => within(await screen.findByRole('region', { name: `GPU node ${name}` }));
     expect((await node('shared')).getByText('Time-slicing, 4 shares of 1 GPU.')).toBeInTheDocument();
     expect((await node('mig')).getByText('3 × 1g.10gb free')).toBeInTheDocument();
-    expect((await node('mig')).getByText('2 × 1g.10gb not usable')).toBeInTheDocument();
+    expect((await node('mig')).getByText('2 × 1g.10gb not offered to new Pods')).toBeInTheDocument();
     expect((await node('unplugged')).getByText(/Kubernetes does not offer it to new Pods/)).toBeInTheDocument();
   });
 
@@ -327,6 +327,7 @@ describe('describeStart', () => {
     ['copy runs for 45s', [step({ state: 'running', seconds: 45 }), load({ state: 'waiting' })]],
     ['Not ready yet for 1h 2m', [step({}), load({ state: 'running', seconds: 3725 })]],
     ['Not ready yet for 5s, last exit code 137', [load({ state: 'running', seconds: 5, exitCode: 137 })]],
+    ['Stopped being ready 1m 0s ago', [step({}), load({ state: 'lostReady', seconds: 60 })]],
     ['Waiting to start', [load({ state: 'waiting', seconds: null })]],
     [null, [load({ seconds: null })]],
     [null, []],

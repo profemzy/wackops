@@ -589,7 +589,7 @@ export interface StartStep {
   /** `load` runs from the start of the main container until the Pod is ready. */
   kind: 'modelFiles' | 'load';
   container: string;
-  state: 'waiting' | 'running' | 'done' | 'failed';
+  state: 'waiting' | 'running' | 'done' | 'failed' | 'lostReady';
   seconds: number | null;
   exitCode: number | null;
 }

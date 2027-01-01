@@ -746,6 +746,7 @@ mod tests {
                     "nvidia.com/gpu.product": "NVIDIA-H100-80GB-HBM3", "nvidia.com/gpu.count": "3"
                 })),
                 node("amd", json!({ "amd.com/cpx_nps4": "8" }), json!({})),
+                node("renamed", json!({ "nvidia.com/gpu.shared": "10" }), json!({})),
             ],
             ..Default::default()
         }
@@ -775,7 +776,7 @@ mod tests {
         let totals = overview.totals.unwrap();
         assert_eq!(
             (totals.largest_free, totals.free_shares),
-            (Some(2), Some(16 + 56 + 7 + 8))
+            (Some(2), Some(16 + 56 + 7 + 8 + 10))
         );
     }
 
@@ -893,6 +894,13 @@ mod tests {
             { "name": "main", "ready": false, "restartCount": 4, "lastState": crashed.clone(),
               "state": { "waiting": { "reason": "CrashLoopBackOff" } } }
         ]);
+        // Served at first, and its readiness check fails since 10 seconds
+        let mut broke = loading("broke", json!({}));
+        broke["status"]["conditions"][0]["lastTransitionTime"] =
+            json!((chrono::Utc::now() - chrono::Duration::seconds(10)).to_rfc3339());
+        let mut ready_sibling = predictor("scaling", "gpu-1");
+        ready_sibling["metadata"]["name"] = json!("scaling-predictor-1");
+        ready_sibling["metadata"]["uid"] = json!("pod-scaling-1");
         let mut failed_sibling = loading("mixed", crashed.clone());
         failed_sibling["metadata"]["name"] = json!("mixed-predictor-1");
         failed_sibling["metadata"]["uid"] = json!("pod-mixed-1");
@@ -905,12 +913,17 @@ mod tests {
                 behind_proxy,
                 loading("mixed", json!({})),
                 failed_sibling,
+                broke,
+                loading("scaling", json!({})),
+                ready_sibling,
             ],
             services: Some(vec![
                 service("loading", not_ready.clone()),
                 service("crashing", not_ready.clone()),
                 service("behind-proxy", not_ready.clone()),
-                service("mixed", not_ready),
+                service("mixed", not_ready.clone()),
+                service("broke", not_ready.clone()),
+                service("scaling", not_ready),
                 service("broken", json!({
                     "conditions": [{ "type": "Ready", "status": "False" }],
                     "modelStatus": {
@@ -964,6 +977,12 @@ mod tests {
             ("main", StartStepState::Failed, Some(137))
         );
         assert_eq!(workload(&overview, "mixed").status_label, "Not Ready");
+        let broke = workload(&overview, "broke");
+        assert_eq!(broke.status_label, "Not Ready");
+        let load = broke.pods.as_ref().unwrap().start.last().unwrap();
+        assert_eq!(load.state, StartStepState::LostReady);
+        assert!((10..20).contains(&load.seconds.unwrap()));
+        assert_eq!(workload(&overview, "scaling").status_label, "Not Ready");
         let paused = workload(&overview, "paused");
         assert_eq!(
             (paused.status_label.as_str(), paused.health),
