@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react';
 import { X } from 'lucide-react';
+import { shortcut } from '@/platform';
 
 interface ShortcutsDialogProps {
   open: boolean;
@@ -7,15 +8,15 @@ interface ShortcutsDialogProps {
 }
 
 export const APP_SHORTCUTS: Array<[string, string]> = [
-  ['Ctrl+K', 'Open global command palette across views, contexts, namespaces, and resources'],
-  ['Ctrl+B', 'Fold or expand left navigation sidebar'],
-  ['Ctrl+J', 'Toggle inspector dock between Right Split and Bottom Drawer'],
-  ['Ctrl+Shift+M', 'Toggle full-workspace Focus Mode for the active inspector'],
+  [shortcut('Ctrl+K'), 'Open global command palette across views, contexts, namespaces, and resources'],
+  [shortcut('Ctrl+B'), 'Fold or expand left navigation sidebar'],
+  [shortcut('Ctrl+J'), 'Toggle inspector dock between Right Split and Bottom Drawer'],
+  [shortcut('Ctrl+Shift+M'), 'Toggle full-workspace Focus Mode for the active inspector'],
   ['/', 'Focus the active resource list filter'],
-  ['Ctrl+F', 'Focus find in the active inspector (Logs / YAML) or current view'],
-  ['Ctrl++ / Ctrl+=', 'Zoom in (+10%, up to 200%)'],
-  ['Ctrl+-', 'Zoom out (-10%, down to 80%)'],
-  ['Ctrl+0', 'Reset zoom to 100%'],
+  [shortcut('Ctrl+F'), 'Focus find in the active inspector (Logs / YAML) or current view'],
+  [`${shortcut('Ctrl++')} / ${shortcut('Ctrl+=')}`, 'Zoom in (+10%, up to 200%)'],
+  [shortcut('Ctrl+-'), 'Zoom out (-10%, down to 80%)'],
+  [shortcut('Ctrl+0'), 'Reset zoom to 100%'],
   ['?', 'Open keyboard shortcuts reference'],
   ['Esc', 'Close topmost dialog, popover, Focus Mode, or inspector'],
   ['ArrowUp / ArrowDown', 'Move through resource tables and command palette results'],

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { BrainCircuit, Check, Copy, Edit3, Eye } from 'lucide-react';
+import { shortcut } from '@/platform';
 
 interface YamlViewerProps {
   yaml: string;
@@ -254,7 +255,7 @@ export function YamlViewer({
               className="input"
               style={{ flex: 1 }}
               aria-label="Search YAML manifest"
-              placeholder="Find in YAML (Ctrl+F)..."
+              placeholder={`Find in YAML (${shortcut('Ctrl+F')})...`}
               value={search}
               onChange={(e) => setSearch(e.target.value)}
             />
