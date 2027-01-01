@@ -22,7 +22,8 @@ use url::Url;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
-const TOTAL_STREAM_TIMEOUT: Duration = Duration::from_secs(180);
+const TOTAL_STREAM_TIMEOUT: Duration = Duration::from_secs(600);
+pub const MAX_OUTPUT_TOKENS: u32 = 16384;
 const MAX_RETRY_AFTER_SECS: u64 = 15;
 
 #[derive(Debug, Clone, Default)]
@@ -779,12 +780,13 @@ impl OpenAiCompatProvider {
         let mut stream = resp.bytes_stream();
         let total_deadline = tokio::time::Instant::now() + TOTAL_STREAM_TIMEOUT;
 
-        loop {
+        'answer: loop {
             let now = tokio::time::Instant::now();
             if now >= total_deadline {
-                return Err(AiError::Timeout(
-                    "AI streaming analysis exceeded 180s total timeout.".into(),
-                ));
+                return Err(AiError::Timeout(format!(
+                    "The answer took longer than {} minutes.",
+                    TOTAL_STREAM_TIMEOUT.as_secs() / 60
+                )));
             }
             let next_timeout = (total_deadline - now).min(STREAM_IDLE_TIMEOUT);
 
@@ -835,16 +837,7 @@ impl OpenAiCompatProvider {
                             });
                         }
                     }
-                    SseParsedEvent::Done => {
-                        return Ok(StreamCompletionOutcome {
-                            full_text,
-                            full_reasoning,
-                            usage: final_usage,
-                            structured_mode_used: used_tier.as_str().to_string(),
-                            truncated,
-                            duration_ms: started.elapsed().as_millis() as u64,
-                        });
-                    }
+                    SseParsedEvent::Done => break 'answer,
                 }
             }
 
@@ -853,6 +846,11 @@ impl OpenAiCompatProvider {
             }
         }
 
+        if full_text.trim().is_empty() {
+            return Err(AiError::NoAnswer {
+                output_limit: truncated.then(|| output_token_limit(profile)),
+            });
+        }
         Ok(StreamCompletionOutcome {
             full_text,
             full_reasoning,
@@ -862,6 +860,10 @@ impl OpenAiCompatProvider {
             duration_ms: started.elapsed().as_millis() as u64,
         })
     }
+}
+
+pub fn output_token_limit(profile: &AiProviderProfile) -> u32 {
+    profile.max_output_tokens.clamp(128, MAX_OUTPUT_TOKENS)
 }
 
 /// Builds an OpenAI Chat Completions payload.
@@ -886,7 +888,7 @@ pub fn build_chat_payload(
     map.insert("stream".into(), json!(true));
     map.insert("temperature".into(), json!(profile.temperature));
 
-    let max_tok = profile.max_output_tokens.clamp(128, 16384);
+    let max_tok = output_token_limit(profile);
     if use_max_completion_tokens {
         map.insert("max_completion_tokens".into(), json!(max_tok));
     } else {
@@ -1065,6 +1067,23 @@ fn validate_custom_proxy_url(raw: &str, guard: &NetworkGuardContext) -> Result<(
     Ok(())
 }
 
+/// Whether a lowercase provider error says that the prompt, the requested output or both are too
+/// long. There is no standard code for this, so it goes by the wording of common servers.
+pub(crate) fn is_token_limit_error(lower: &str) -> bool {
+    [
+        "context_length_exceeded",
+        "context length",
+        "maximum context",
+        "context window",
+        "context size",
+        "too many tokens",
+        "output tokens",
+        "completion tokens",
+    ]
+    .iter()
+    .any(|wording| lower.contains(wording))
+}
+
 fn map_http_status_error(status: u16, retry_after: Option<u64>, body: &str) -> AiError {
     let message = extract_error_message(body);
     let lower = message.to_ascii_lowercase();
@@ -1082,11 +1101,7 @@ fn map_http_status_error(status: u16, retry_after: Option<u64>, body: &str) -> A
             }
         }
         400 | 413 | 422 => {
-            let context_length_exceeded = status == 413
-                || lower.contains("context_length_exceeded")
-                || lower.contains("maximum context length")
-                || lower.contains("context window")
-                || lower.contains("too many tokens");
+            let context_length_exceeded = status == 413 || is_token_limit_error(&lower);
             AiError::BadRequest {
                 status,
                 message,
@@ -1278,6 +1293,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn answer_that_hits_the_output_limit_is_partial_or_missing() {
+        let (base_url, server_handle) = spawn_mock_server(|req| async move {
+            let content = match req.uri().path() {
+                "/v1/partial/chat/completions" => r#","content":"The pod is heal""#,
+                "/v1/blank/chat/completions" => r#","content":"  ""#,
+                _ => "",
+            };
+            let finish = match req.uri().path() {
+                "/v1/blank/chat/completions" => "stop",
+                _ => "length",
+            };
+            let sse = format!(
+                "data: {{\"choices\":[{{\"delta\":{{\"reasoning_content\":\"hmm\"{content}}}}}]}}\n\n\
+                 data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"{finish}\"}}]}}\n\n\
+                 data: [DONE]\n\n"
+            );
+            Response::builder()
+                .header("content-type", "text/event-stream")
+                .body(Full::new(Bytes::from(sse)))
+                .unwrap()
+        })
+        .await;
+        let provider = OpenAiCompatProvider::new();
+        let guard = NetworkGuardContext::default();
+        let ask = async |path: &str| {
+            let profile = sample_profile(format!("{base_url}/{path}"));
+            let cancel = CancellationToken::new();
+            provider
+                .stream_chat_completion(&profile, None, "sys", "usr", cancel, &guard, |_| {})
+                .await
+        };
+
+        let partial = ask("partial").await.unwrap();
+        assert!(partial.truncated);
+        assert_eq!(partial.full_text, "The pod is heal");
+
+        let detail = ask("only-reasoning").await.unwrap_err().to_error_detail();
+        assert_eq!(detail.code, "AI_NO_ANSWER");
+        assert!(detail.message.contains("512"), "{}", detail.message);
+
+        let blank = ask("blank").await.unwrap_err();
+        assert!(matches!(blank, AiError::NoAnswer { output_limit: None }));
+        server_handle.abort();
+    }
+
+    #[test]
+    fn token_limit_rejections_point_to_the_token_settings() {
+        for message in [
+            // vLLM
+            "This model's maximum context length is 8192 tokens. However, you requested 9096 tokens",
+            "You passed 5000 input tokens and requested 4096 output tokens. However, the model's context length is only 8192 tokens",
+            "max_tokens=16384 cannot be greater than max_model_len=8192. Please request fewer output tokens.",
+            // OpenAI
+            "max_tokens is too large: 16384. This model supports at most 4096 completion tokens",
+            // llama.cpp
+            "request (9000 tokens) exceeds the available context size (8192 tokens), try increasing it",
+        ] {
+            let body = json!({ "error": { "message": message } }).to_string();
+            let detail = map_http_status_error(400, None, &body).to_error_detail();
+            assert_eq!(detail.code, "AI_CONTEXT_TOO_LARGE", "{message}");
+        }
+        let body = r#"{"error":{"message":"Unknown model parameter: top_k"}}"#;
+        let detail = map_http_status_error(400, None, body).to_error_detail();
+        assert_eq!(detail.code, "AI_BAD_REQUEST");
+    }
+
+    #[tokio::test]
     async fn blocks_http_302_redirects_and_ssrf_port_forward_and_maps_status_codes() {
         let (base_url, server_handle) = spawn_mock_server(|req| async move {
             match req.uri().path() {
@@ -1364,6 +1446,8 @@ mod tests {
                 ..
             }
         ));
+        let next_step = err.to_error_detail().next_step.unwrap();
+        assert!(next_step.contains("Max Output Tokens"), "{next_step}");
 
         // 4. SSRF guard blocks active port-forward port
         let port = Url::parse(&base_url).unwrap().port().unwrap();

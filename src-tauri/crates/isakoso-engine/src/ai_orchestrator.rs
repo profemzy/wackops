@@ -1,6 +1,6 @@
 use crate::{ActiveStream, IsakosoEngine};
 use chrono::Utc;
-use isakoso_ai::client::NetworkGuardContext;
+use isakoso_ai::client::{MAX_OUTPUT_TOKENS, NetworkGuardContext, output_token_limit};
 use isakoso_ai::context::{
     ContextAttachmentInput, StagedPromptBundle, build_staged_prompt, format_deduplicated_logs,
     parse_and_verify_analysis,
@@ -120,7 +120,7 @@ impl IsakosoEngine {
                 .filter(|s| !s.is_empty()),
             allow_insecure_lan_http: input.allow_insecure_lan_http,
             first_byte_timeout_secs: input.first_byte_timeout_secs.clamp(5, 180),
-            max_output_tokens: input.max_output_tokens.clamp(128, 16384),
+            max_output_tokens: input.max_output_tokens.clamp(128, MAX_OUTPUT_TOKENS),
             temperature: input.temperature.clamp(0.0, 1.5),
             is_default,
             has_api_key: existing.as_ref().is_some_and(|e| e.has_api_key),
@@ -1148,8 +1148,18 @@ impl IsakosoEngine {
                         name: manifest.endpoint_host.clone(),
                         action: manifest.task_kind.label().into(),
                         summary: summary_line,
-                        outcome: "succeeded".into(),
-                        error_message: None,
+                        outcome: if outcome.truncated {
+                            "partial"
+                        } else {
+                            "succeeded"
+                        }
+                        .into(),
+                        error_message: outcome.truncated.then(|| {
+                            let limit = output_token_limit(&profile);
+                            format!(
+                                "The answer stopped at a token limit (the output limit is {limit})."
+                            )
+                        }),
                         correlation_id: corr_id,
                     });
                     emit(AiStreamEnvelope {

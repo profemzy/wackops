@@ -1,9 +1,11 @@
 use crate::AiError;
+use crate::client::{MAX_OUTPUT_TOKENS, is_token_limit_error};
 use isakoso_domain::AiTokenUsage;
 use serde_json::Value;
 
 pub const MAX_SSE_EVENT_BYTES: usize = 256 * 1024;
-pub const MAX_SSE_STREAM_BYTES: usize = 2 * 1024 * 1024;
+/// Room for the longest answer a profile allows, at 1 KiB of JSON for each token.
+pub const MAX_SSE_STREAM_BYTES: usize = MAX_OUTPUT_TOKENS as usize * 1024;
 
 #[derive(Debug, Clone)]
 pub enum SseParsedEvent {
@@ -243,10 +245,7 @@ pub fn parse_openai_json_payload(raw: &str) -> Result<Option<SseParsedEvent>, Ai
             .and_then(Value::as_str)
             .unwrap_or("");
         let lower = msg.to_ascii_lowercase();
-        if code == "context_length_exceeded"
-            || lower.contains("context length")
-            || lower.contains("maximum context")
-        {
+        if code == "context_length_exceeded" || is_token_limit_error(&lower) {
             return Err(AiError::BadRequest {
                 status: 400,
                 message: msg,
@@ -429,6 +428,20 @@ mod tests {
             e,
             SseParsedEvent::Delta { content: Some(c), .. } if c == "pretty json ok"
         )));
+    }
+
+    #[test]
+    fn answer_at_the_highest_output_limit_fits_in_the_stream_cap() {
+        // Servers usually send one token per event, wrapped in up to about 500 bytes of JSON.
+        let padding = "x".repeat(450);
+        let event = format!(
+            "data: {{\"id\":\"{padding}\",\"choices\":[{{\"delta\":{{\"content\":\"a\"}}}}]}}\n\n"
+        );
+        let mut parser = SseParser::new();
+        for token in 0..MAX_OUTPUT_TOKENS {
+            let events = parser.feed(event.as_bytes());
+            assert!(events.is_ok(), "stopped at token {token}: {events:?}");
+        }
     }
 
     #[test]

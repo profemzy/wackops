@@ -99,7 +99,7 @@ export function ActivityView({ activeContext, density = 'comfortable' }: Activit
       sortValue: (e) => e.outcome,
       render: (e) => (
         <HealthBadge
-          health={e.outcome === 'succeeded' ? 'healthy' : ['blocked', 'unknown'].includes(e.outcome) ? 'warning' : 'danger'}
+          health={e.outcome === 'succeeded' ? 'healthy' : ['blocked', 'unknown', 'partial'].includes(e.outcome) ? 'warning' : 'danger'}
           label={formatOutcomeLabel(e.outcome)}
         />
       ),

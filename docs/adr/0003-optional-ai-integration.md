@@ -53,7 +53,7 @@ flowchart TD
 
 - `lib.rs`: Public `AiProvider` and `SecretStore` traits, typed `AiError`, endpoint classification (`Loopback`, `PrivateNetwork`, `PublicCloud`), and base URL normalization.
 - `client.rs`: `OpenAiCompatProvider` built on `reqwest 0.13` (`rustls-no-provider` + `ring` + `rustls-platform-verifier`), DNS-pinned SSRF checks, disabled auto-redirects, and custom CA PEM loading.
-- `sse.rs`: Hand-written (~150 LOC) bounded WHATWG SSE parser supporting split UTF-8 frames, `:` heartbeat comments, `choices[0].delta.content` and `reasoning_content`, mid-stream JSON error payloads, Ollama EOF without `[DONE]`, non-SSE JSON fallback, and hard caps (256 KiB per event frame, 2 MiB total streamed body).
+- `sse.rs`: Hand-written (~150 LOC) bounded WHATWG SSE parser supporting split UTF-8 frames, `:` heartbeat comments, `choices[0].delta.content` and `reasoning_content`, mid-stream JSON error payloads, Ollama EOF without `[DONE]`, non-SSE JSON fallback, and hard caps (256 KiB per event frame, 16 MiB total streamed body).
 - `credentials.rs`: `WindowsCredentialStore` using `windows-sys 0.61` (`Win32_Security_Credentials`: `CredWriteW`, `CredReadW`, `CredDeleteW`, `CredFree`) plus `InMemorySecretStore` for tests.
 - `context.rs`: Deterministic, redacted, token-budgeted context packer, nonce-delimited untrusted telemetry framing, and post-generation citation verifier.
 - `capabilities.rs`: In-memory per-`(profile_id, model)` compatibility cache for `stream_options`, `max_tokens` vs `max_completion_tokens`, and 3-tier structured-output fallback (`json_schema` -> `json_object` -> fenced Markdown sections).
@@ -94,7 +94,7 @@ Because `src-tauri/Cargo.lock` already includes `reqwest 0.13.6`, `rustls 0.23.4
   - `PublicCloud`: `https://` strictly mandatory with zero override.
 - **SSRF & DNS rebinding defense:** Resolve DNS in Rust prior to connect, canonicalize every `IpAddr` (`to_canonical()`), unconditionally block link-local / cloud IMDS (`169.254.0.0/16`, `fe80::/10`, `fd00:ec2::254`, `100.100.100.200`), unspecified/multicast/broadcast ranges, active `Ìṣàkóso` loopback port-forwards, and the active cluster's API server host+port; classify across all resolved IPs using the highest-risk tier; pin validated `SocketAddr`s via `resolve_to_addrs`.
 - **Redirect policy:** `reqwest::redirect::Policy::none()` so `Authorization` headers and cluster telemetry are never forwarded across HTTP 30x redirects.
-- **Split timeouts and retries:** `connect_timeout` (10s), `first_byte_timeout` (30s default, configurable up to 180s for cold local GPU loads), `stream_idle_timeout` (45s, reset on SSE `:` heartbeats), and `total_timeout` (180s).
+- **Split timeouts and retries:** `connect_timeout` (10s), `first_byte_timeout` (30s default, configurable up to 180s for cold local GPU loads), `stream_idle_timeout` (45s, reset on SSE `:` heartbeats), and `total_timeout` (600s, so that a slow local model can use its whole output limit).
   Retry at most twice before the first token on `429` (honoring `Retry-After` up to 15s unless quota-exhausted) or `502`/`503`/`504`; never retry `400`/`401`/`403`/`404`/`422` or cancellation.
 - **Base URL normalization:** Append `/v1` only when path is empty or `/`; preserve explicit paths (`/v1`, `/api/v1`, `/v1beta/openai`); strip accidental trailing `/chat/completions` or `/models`; reject embedded credentials, query strings, or fragments.
 

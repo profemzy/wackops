@@ -55,6 +55,9 @@ pub enum AiError {
     Cancelled,
     #[error("AI stream protocol error: {0}")]
     Protocol(String),
+    /// The model finished without any answer text. `output_limit` is set if that limit stopped it.
+    #[error("AI model returned no answer")]
+    NoAnswer { output_limit: Option<u32> },
 }
 
 impl AiError {
@@ -70,7 +73,8 @@ impl AiError {
             | Self::BadRequest { .. }
             | Self::ProviderError { .. }
             | Self::Cancelled
-            | Self::Protocol(_) => RequestState::Error,
+            | Self::Protocol(_)
+            | Self::NoAnswer { .. } => RequestState::Error,
         }
     }
 
@@ -144,7 +148,7 @@ impl AiError {
                 Some(*status),
                 false,
                 Some(if *context_length_exceeded {
-                    "Uncheck one or more attachments (such as YAML or logs) in the Context Manifest or lower max context tokens.".into()
+                    "Uncheck one or more attachments (such as YAML or logs) in the Context Manifest, or lower Max Output Tokens or Max context tokens in Settings -> AI Assistant.".into()
                 } else {
                     "Check model compatibility and structured output settings for this endpoint.".into()
                 }),
@@ -168,7 +172,7 @@ impl AiError {
                 format!("AI request timed out: {msg}"),
                 None,
                 true,
-                Some("If using a local GPU model with cold start, increase the first-byte timeout in Settings -> AI Assistant.".into()),
+                Some("If the model is slow to start, raise the First-Byte Timeout in Settings -> AI Assistant. If its answers run long, lower Max Output Tokens.".into()),
             ),
             Self::Cancelled => ErrorDetail::new(
                 "AI_CANCELLED",
@@ -184,6 +188,19 @@ impl AiError {
                 true,
                 Some("Verify the endpoint implements the OpenAI Chat Completions API.".into()),
             ),
+            Self::NoAnswer { output_limit } => {
+                let (message, next_step) = match output_limit {
+                    Some(limit) => (
+                        format!("The model ran out of tokens before giving an answer (the output limit is {limit})."),
+                        "Reasoning uses tokens too. Raise Max Output Tokens in Settings -> AI Assistant or attach less context, then try again.",
+                    ),
+                    None => (
+                        "The model finished without giving an answer.".into(),
+                        "Try again, or choose another model in Settings -> AI Assistant.",
+                    ),
+                };
+                ErrorDetail::new("AI_NO_ANSWER", message, None, true, Some(next_step.into()))
+            }
         }
     }
 }

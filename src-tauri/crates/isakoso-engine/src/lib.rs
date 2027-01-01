@@ -4600,4 +4600,80 @@ mod tests {
             .unwrap_err();
         assert_eq!(blocked.code, "AI_CONTEXT_BLOCKED");
     }
+
+    #[tokio::test]
+    async fn ai_answer_cut_off_at_the_output_limit_is_recorded_as_partial() {
+        use isakoso_domain::{AiStreamPayload, AiTaskKind};
+        use tokio::io::AsyncWriteExt;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let body = concat!(
+                r#"data: {"choices":[{"delta":{"content":"The pod is heal"},"finish_reason":"length"}]}"#,
+                "\n\ndata: [DONE]\n\n"
+            );
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            let _ = socket.read(&mut [0u8; 4096]).await;
+            socket.write_all((head + body).as_bytes()).await.unwrap();
+            while socket.read(&mut [0u8; 4096]).await.is_ok_and(|n| n > 0) {}
+        });
+
+        let engine = IsakosoEngine::new_for_test();
+        engine.enable_demo_mode().await;
+        let ctx = ContextId::new(DEMO_CTX_PRIMARY);
+        let (generation, _, _) = engine.select_context(ctx.clone()).await;
+        let profile = serde_json::json!({
+            "name": "Local", "preset": "ollama", "baseUrl": url, "model": "m",
+            "authMode": { "mode": "none" }, "proxyMode": { "mode": "direct" }, "isDefault": true
+        });
+        let profile = serde_json::from_value(profile).unwrap();
+        engine.save_ai_profile(profile).unwrap();
+        let mut settings = engine.get_ai_settings();
+        settings.enabled = true;
+        engine.save_ai_settings(settings).unwrap();
+        let manifest = engine
+            .prepare_ai_prompt(isakoso_domain::PrepareAiPromptRequest {
+                context_id: ctx.clone(),
+                generation,
+                task_kind: AiTaskKind::DiagnoseIncident,
+                profile_id: None,
+                user_prompt: "Is it healthy?".into(),
+                attachments: Vec::new(),
+                disabled_attachment_ids: Vec::new(),
+                scrub_network_and_pii: None,
+            })
+            .await
+            .unwrap();
+
+        let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let emit = move |event: isakoso_domain::AiStreamEnvelope| {
+            let _ = events.send(event.payload);
+        };
+        engine
+            .send_ai_prompt(&manifest.manifest_id, emit)
+            .await
+            .unwrap();
+        let mut last = None;
+        while let Some(event) = received.recv().await {
+            last = Some(event);
+        }
+        assert!(
+            matches!(
+                last,
+                Some(AiStreamPayload::Completed {
+                    truncated: true,
+                    ..
+                })
+            ),
+            "{last:?}"
+        );
+        let activity = engine.list_activity(Some(ctx.as_str()), 1);
+        assert_eq!(activity[0].outcome, "partial");
+        assert!(activity[0].error_message.is_some());
+    }
 }

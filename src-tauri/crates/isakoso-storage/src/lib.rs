@@ -3,7 +3,7 @@ use isakoso_diagnostics::redact_text;
 use isakoso_domain::{
     ActivityEntry, AiAuthMode, AiContextEgressPolicy, AiContextPolicyEntry, AiEndpointClass,
     AiProviderPreset, AiProviderProfile, AiProxyMode, AiSettings, AiStructuredOutputMode,
-    ContextId, ProjectDefinition, UserPreferences,
+    ContextId, DEFAULT_MAX_OUTPUT_TOKENS, ProjectDefinition, UserPreferences,
 };
 use rusqlite::{Connection, params};
 use std::fs;
@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use thiserror::Error;
 
-const SCHEMA_VERSION: i32 = 3;
+const SCHEMA_VERSION: i32 = 4;
 const MAX_ACTIVITY_ROWS: usize = 2000;
 
 #[derive(Debug, Error)]
@@ -139,11 +139,27 @@ impl AppStorage {
             )?;
         }
         let after_v2: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if after_v2 < SCHEMA_VERSION {
-            // A failure must not stop the app from opening its database. The next start tries again.
+        // From here a failure must not stop the app from opening its database. The next start
+        // tries again.
+        if after_v2 < 3 {
             let _ = Self::erase_saved_exec_output(conn);
         }
+        let after_v3: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if after_v3 == 3 {
+            let _ = Self::raise_default_output_limit(conn);
+        }
         Ok(())
+    }
+
+    /// Schema v4: 1536 was the default output limit and could not be edited, so nobody chose it.
+    fn raise_default_output_limit(conn: &Connection) -> rusqlite::Result<()> {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(
+            "UPDATE ai_profiles SET max_output_tokens = ?1 WHERE max_output_tokens = 1536",
+            [DEFAULT_MAX_OUTPUT_TOKENS],
+        )?;
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        tx.commit()
     }
 
     /// Schema v3: older versions saved failed exec output after the first line of `error_message`.
@@ -158,7 +174,7 @@ impl AppStorage {
         conn.execute_batch("VACUUM")?;
         let busy: i32 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
         if busy == 0 {
-            conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            conn.pragma_update(None, "user_version", 3)?;
         }
         Ok(())
     }
@@ -733,6 +749,41 @@ mod tests {
             );
         }
         drop(store);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn upgrade_raises_only_the_old_default_output_limit() {
+        let tmp = std::env::temp_dir().join(format!("isakoso-sqlv4-{}", Uuid::new_v4()));
+        let set_limits = |version: &str| {
+            let store = AppStorage::open(&tmp).unwrap();
+            let conn = store.conn.lock().unwrap();
+            conn.execute_batch(&format!(
+                "DELETE FROM ai_profiles;
+                 INSERT INTO ai_profiles (id, name, preset, base_url, endpoint_class, model,
+                    auth_mode_json, proxy_mode_json, structured_output_mode, max_output_tokens,
+                    created_at, updated_at)
+                 VALUES ('old', '', '', '', '', '', '', '', '', 1536, '', ''),
+                        ('own', '', '', '', '', '', '', '', '', 2048, '', '');
+                 {version}"
+            ))
+            .unwrap();
+        };
+        let limits = || -> Vec<i64> {
+            let store = AppStorage::open(&tmp).unwrap();
+            let conn = store.conn.lock().unwrap();
+            let mut stmt = conn
+                .prepare("SELECT max_output_tokens FROM ai_profiles ORDER BY id")
+                .unwrap();
+            let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+            rows.map(Result::unwrap).collect()
+        };
+
+        set_limits("PRAGMA user_version = 3;");
+        assert_eq!(limits(), [4096, 2048]);
+        // Once it can be edited, 1536 is a choice and must be kept.
+        set_limits("");
+        assert_eq!(limits(), [1536, 2048]);
         let _ = fs::remove_dir_all(&tmp);
     }
 
