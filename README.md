@@ -2,7 +2,7 @@
 
 By InfoTitans ([wackops.com](https://wackops.com) | [infotitans.com](https://infotitans.com)).
 
-Native desktop Kubernetes operations workbench built with Rust, Tauri 2, and React/TypeScript.
+Native desktop Kubernetes operations workbench for Windows, macOS and Linux, built with Rust, Tauri 2, and React/TypeScript.
 
 ## Core Principles
 
@@ -22,24 +22,27 @@ src-tauri/                       Tauri 2 native host and Cargo workspace
   crates/wackops-domain/         Pure domain models, RequestState, IPC DTOs
   crates/wackops-kube/           Multi-file kubeconfig, kube-rs/rustls client, Helm v3, RBAC, mutations
   crates/wackops-engine/         Per-context isolated engine, generation guards, fuzzy search, demo sandbox
-  crates/wackops-storage/        Bundled SQLite (%APPDATA%\WackOps) for prefs, Projects, redacted Activity
+  crates/wackops-storage/        Bundled SQLite for prefs, Projects, redacted Activity
   crates/wackops-graph/          Typed Kubernetes dependency graph with provenance and Incident Lens
-  crates/wackops-diagnostics/    Secret redactor, rolling logs (%LOCALAPPDATA%\WackOps\logs), zip exporter
+  crates/wackops-diagnostics/    Secret redactor, rolling logs, zip exporter
 docs/adr/                        Architecture Decision Records
 docs/design/                     Warm Precision design system and accessibility specification
 docs/release/                    Performance budgets, Windows packaging spec, release checklist
+.github/workflows/build.yml      Checks and installers for Windows, macOS and Linux
 scripts/build-windows.ps1        Repeatable Windows x64 NSIS build, checksum, and size-budget script
 ```
 
-## Prerequisites (Windows 11 / 10 x64)
+## Prerequisites
 
-- Rust MSVC toolchain (`x86_64-pc-windows-msvc`) and Visual Studio Build Tools 2022
-- Node.js 22+ and `pnpm`
-- Microsoft Edge WebView2 Runtime (preinstalled on Windows 11)
+- Rust, Node.js 22+ and `pnpm`
+- **Windows 10 / 11 x64:** Rust MSVC toolchain (`x86_64-pc-windows-msvc`), Visual Studio Build Tools 2022, and Microsoft Edge WebView2 Runtime (preinstalled on Windows 11)
+- **macOS 13+:** Xcode Command Line Tools
+- **Linux:** the packages listed in `.github/workflows/build.yml`.
+  Saved AI keys also need a running Secret Service, for example GNOME Keyring or KWallet.
 
 ## Development, Testing, and Packaging
 
-```powershell
+```shell
 # Install frontend dependencies
 pnpm install
 
@@ -56,7 +59,10 @@ cargo clippy --manifest-path src-tauri/Cargo.toml --workspace --all-targets -- -
 # Run desktop app in development mode
 pnpm tauri dev
 
-# Build Windows x64 NSIS installer into dist/release/
+# Build the installers for the system you are on into src-tauri/target/release/bundle/
+pnpm tauri build
+
+# Windows release build: NSIS installer, checksum and size check in dist/release/
 powershell -ExecutionPolicy Bypass -File scripts/build-windows.ps1
 ```
 
@@ -74,9 +80,29 @@ It installs next to the old app as a separate program.
   Its data folder stays until you delete it.
   Early versions saved the output of failed Pod commands there, so delete the folder when you no longer need the backup.
 
+## Where WackOps Keeps Its Data
+
+| | Windows | macOS | Linux |
+| --- | --- | --- | --- |
+| Settings, Projects, Activity | `%APPDATA%\WackOps` | `~/Library/Application Support/WackOps` | `~/.config/WackOps` |
+| Logs | `%LOCALAPPDATA%\WackOps\logs` | `~/Library/Application Support/WackOps/logs` | `~/.local/share/WackOps/logs` |
+| AI API keys | Credential Manager | Keychain | Secret Service |
+
 ## Release Artifacts and Signing
 
-`scripts/build-windows.ps1` emits:
+The `Build` workflow runs on every pull request and on `v*` tags, and can be started by hand.
+It keeps these files as artifacts of the run and does not publish a release:
+
+| System | Files |
+| --- | --- |
+| Windows x64 | `.exe` installer |
+| macOS 13+, Apple silicon and Intel | `.dmg` |
+| Linux x64 and arm64 with glibc 2.39+, such as Ubuntu 24.04, Debian 13 or Fedora 40 | `.deb`, `.rpm`, `.AppImage` |
+
+These files are not signed by a known publisher.
+macOS blocks the app on its first start until you allow it under System Settings > Privacy & Security.
+
+For a Windows release, `scripts/build-windows.ps1` emits:
 
 - `dist/release/WackOps-Setup-<version>-x64.exe` (per-user NSIS installer, zero UAC prompt, Start Menu shortcut `WackOps`, base size budget `<= 25 MB`)
 - `dist/release/SHA256SUMS.txt`
