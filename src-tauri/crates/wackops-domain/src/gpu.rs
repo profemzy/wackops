@@ -1,6 +1,6 @@
 //! GPUs, what holds them and the AI services on them, as far as Kubernetes itself reports it.
 
-use crate::{ErrorDetail, HealthStatus, ResourceRef, UnreadSource};
+use crate::{ErrorDetail, GitOpsOwner, HealthStatus, ResourceRef, UnreadSource};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -186,6 +186,7 @@ pub struct GpuWorkload {
     pub status_label: String,
     pub server: Option<String>,
     pub load_failure: Option<String>,
+    pub gitops_owner: Option<GitOpsOwner>,
     /// `None` if the Pods could not be read.
     pub pods: Option<WorkloadPods>,
 }
