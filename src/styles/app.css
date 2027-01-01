@@ -2070,11 +2070,15 @@ textarea {
   min-width: 0;
 }
 
-.gitops-pill {
+.inspector-header .status-pill {
   max-width: 100%;
 }
 
-.gitops-pill > span {
+.inspector-header .status-pill > svg {
+  flex-shrink: 0;
+}
+
+.inspector-header .status-pill > span {
   overflow: hidden;
   text-overflow: ellipsis;
 }
@@ -2797,6 +2801,10 @@ textarea {
   overflow-wrap: anywhere;
   font-size: 0.98rem;
   line-height: 1.35;
+}
+
+.dock-bottom .inspector-title {
+  -webkit-line-clamp: 1;
 }
 
 .inspector-header-name-row {

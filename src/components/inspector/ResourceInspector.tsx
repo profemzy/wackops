@@ -634,7 +634,13 @@ export function ResourceInspector({
           <div className="inspector-header-top">
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', minWidth: 0 }}>
               <span className="status-pill info">{effectiveKind}</span>
-              {detail && <HealthBadge health={detail.summary.health} label={detail.summary.statusLabel} />}
+              {detail && (
+                <HealthBadge
+                  health={detail.summary.health}
+                  label={detail.summary.statusLabel}
+                  title={detail.summary.statusLabel}
+                />
+              )}
               {maximized && <span className="status-pill stale">Focus Mode</span>}
             </div>
 
@@ -760,7 +766,7 @@ export function ResourceInspector({
               {target.contextId} · {target.namespace ? `ns: ${target.namespace}` : 'cluster-scoped'}
             </div>
             {gitOpsOwner && (
-              <span className="status-pill stale gitops-pill" title={gitOpsDriftWarning(gitOpsOwner)}>
+              <span className="status-pill stale" title={gitOpsDriftWarning(gitOpsOwner)}>
                 <GitBranch size={12} aria-hidden="true" />
                 <span>{gitOpsOwnerName(gitOpsOwner)}</span>
               </span>
