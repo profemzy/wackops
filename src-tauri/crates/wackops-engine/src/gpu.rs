@@ -728,6 +728,24 @@ mod tests {
         assert_eq!(totals.largest_free, Some(0));
     }
 
+    #[test]
+    fn the_gpu_software_of_the_demo_cluster_is_healthy() {
+        let (pods, others): (Vec<_>, Vec<_>) = crate::demo::DemoCluster::primary()
+            .resources
+            .into_iter()
+            .partition(|r| r.resource_ref.kind == "Pod");
+        let nodes: Vec<_> = others
+            .into_iter()
+            .filter(|r| r.resource_ref.kind == "Node")
+            .collect();
+        let overview =
+            build_gpu_overview(Some(&nodes), PodsRead::AllNamespaces(&pods), &[], |_| true);
+        let [software] = overview.nodes[0].platform.as_slice() else {
+            panic!("one GPU software Pod: {:?}", overview.nodes[0].platform)
+        };
+        assert_eq!(software.health, HealthStatus::Healthy);
+    }
+
     #[tokio::test]
     async fn pods_on_a_dead_node_do_not_count_as_ready() {
         // The node no longer reports, so the containers keep their last state

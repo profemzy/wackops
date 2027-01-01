@@ -751,7 +751,11 @@ export function ResourceListView({
           type: 'number',
           width: '7%',
           sortValue: (r) => parseCpuCores(r.summaryFields['CPU Capacity']),
-          render: (r) => <span className="tabular">{r.summaryFields['CPU Capacity'] ?? '-'}</span>,
+          render: (r) => (
+            <span className="tabular" title={r.summaryFields['CPU Capacity'] ?? undefined}>
+              {r.summaryFields['CPU Capacity'] ?? '-'}
+            </span>
+          ),
         },
         {
           id: 'memory',
@@ -841,8 +845,12 @@ export function ResourceListView({
           width: '12%',
           sortValue: (r) => r.summaryFields['Type'] ?? r.statusLabel,
           render: (r) => (
-            <span className="status-pill stale mono" style={{ fontSize: '0.73rem' }}>
-              {r.summaryFields['Type'] ?? r.statusLabel}
+            <span
+              className="status-pill stale mono"
+              style={{ fontSize: '0.73rem' }}
+              title={r.summaryFields['Type'] ?? r.statusLabel}
+            >
+              <span>{r.summaryFields['Type'] ?? r.statusLabel}</span>
             </span>
           ),
         },
