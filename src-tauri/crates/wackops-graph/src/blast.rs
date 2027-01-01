@@ -1,6 +1,8 @@
 //! Works out what else a change affects, only from fields of the objects.
 
 use crate::api_group;
+use crate::gpu::active_pod;
+use crate::gpu_room::GpuNeed;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use wackops_domain::{
     AffectedObject, BlastRadius, GpuCounts, GpuFacts, HealthStatus, OwnerRefSummary, ResourceRef,
@@ -79,6 +81,68 @@ pub fn blast_radius(target: &ResourceRef, change: Change, all: &[Object]) -> Bla
         }
     }
     radius.result
+}
+
+/// The GPUs that new Pods need after the change, if it starts any that use GPUs.
+pub fn gpu_need(target: &ResourceRef, change: Change, all: &[Object]) -> Option<GpuNeed> {
+    let mut radius = Radius::new(target, change, all);
+    let pods = radius.add_pods();
+    // Its Pods run on their own nodes, also on ones that take no others
+    let of_daemon_set = radius.manager().is_some_and(|m| m.kind == "DaemonSet");
+    if target.kind == "DaemonSet" || of_daemon_set {
+        return None;
+    }
+    let running: Vec<&Object> = radius
+        .owned
+        .iter()
+        .copied()
+        .filter(|o| is_running(o))
+        .collect();
+    let (stopped, replaced, extra, replicas) = match change {
+        // A node takes its GPUs with it
+        Change::Delete if radius.pods_come_back() && !radius.is_core("Node") => {
+            (Vec::new(), pods.stopped, 0, None)
+        }
+        Change::Pods { scale_to, template } => {
+            let wanted = scale_to.map_or(running.len(), |n| n.max(0) as usize);
+            let replaced = match template {
+                Template::Changed => pods.replaced,
+                _ => Vec::new(),
+            };
+            let replicas = scale_to.or(radius.root?.replicas_desired).or(Some(1));
+            (
+                pods.stopped,
+                replaced,
+                wanted.saturating_sub(running.len()),
+                replicas,
+            )
+        }
+        _ => return None,
+    };
+    // The newest Pod is most likely made from the current template
+    let like = if running.is_empty() {
+        &replaced
+    } else {
+        &running
+    };
+    let newest = like
+        .iter()
+        .min_by_key(|p| p.age_seconds.unwrap_or(i64::MAX))?;
+    let per_pod = active_pod(newest)?.requests.clone();
+    if per_pod.values().all(|n| *n == 0) || replaced.len() + extra == 0 {
+        return None;
+    }
+    let uids = |pods: &[&Object]| pods.iter().map(|p| uid_of(p).to_string()).collect();
+    Some(GpuNeed {
+        per_pod,
+        stopped: uids(&stopped),
+        replaced: uids(&replaced),
+        extra,
+        new_first: replicas
+            .zip(radius.root)
+            .is_some_and(|(n, root)| i64::from(n) <= root.relations.new_first_up_to),
+        old_runs: replaced.iter().any(|p| p.node_name.is_some()),
+    })
 }
 
 /// What happens to the running Pods.
@@ -648,6 +712,7 @@ fn sentence(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gpu_warning;
     use crate::tests::make_resource;
     use wackops_domain::{PodGpuFacts, Use};
 
@@ -896,6 +961,274 @@ mod tests {
         let (facts, effect) = service(&two_pods(), both(1));
         assert!(facts.starts_with("Stops 1 of 2 Pods.") && facts.ends_with("Replaces 1 Pod."));
         assert!(effect.starts_with("Can be interrupted"), "{effect}");
+    }
+
+    fn gpu_node(name: &str, gpus: i64, status: &str) -> Object {
+        let mut node = object("Node", name);
+        let gpus = GpuCounts::from([("nvidia.com/gpu".to_string(), gpus)]);
+        node.gpu = Some(GpuFacts::Node {
+            capacity: gpus.clone(),
+            allocatable: gpus,
+        });
+        node.status_label = status.into();
+        node
+    }
+
+    fn waiting(name: &str, gpus: i64) -> Object {
+        let mut pod = pod(name);
+        pod.node_name = None;
+        if let Some(GpuFacts::Pod(facts)) = &mut pod.gpu {
+            facts.requests = [("nvidia.com/gpu".to_string(), gpus)].into();
+        }
+        pod
+    }
+
+    fn warning(all: &[Object], kind: &str, name: &str, change: Change, nodes: &[Object]) -> String {
+        let target = object(kind, name).resource_ref;
+        let need = gpu_need(&target, change, all);
+        let pods = all.iter().filter(|o| o.resource_ref.kind == "Pod");
+        let pods: Vec<_> = pods.cloned().collect();
+        need.and_then(|need| gpu_warning(&need, Some(nodes), Some(&pods)))
+            .unwrap_or_default()
+    }
+
+    /// Deployment `api` whose new Pods start first.
+    fn new_first(pods: Vec<Object>) -> Vec<Object> {
+        let mut all = shop(pods);
+        find(&mut all, "Deployment").relations.new_first_up_to = 3;
+        all
+    }
+
+    fn on(node: &str, mut pod: Object) -> Object {
+        pod.node_name = Some(node.into());
+        pod
+    }
+
+    fn closed(name: &str, gpus: i64) -> Object {
+        gpu_node(name, gpus, "Ready,SchedulingDisabled")
+    }
+
+    fn open(name: &str, gpus: i64) -> Object {
+        gpu_node(name, gpus, "Ready")
+    }
+
+    fn restart(all: &[Object], nodes: &[Object]) -> String {
+        warning(all, "Deployment", "api", RESTART, nodes)
+    }
+
+    fn assert_says(text: &str, parts: &[&str]) {
+        for part in parts {
+            assert!(text.contains(part), "{part}\n{text}");
+        }
+    }
+
+    #[test]
+    fn warns_if_an_update_waits_for_the_gpu_of_its_old_pod() {
+        let one = new_first(vec![pod("a")]);
+        let found = restart(&one, &[open("n1", 1)]);
+        assert_says(
+            &found,
+            &[
+                "The update will wait until a GPU is free",
+                "has 1 x nvidia.com/gpu free. The old Pods keep running. To avoid this",
+                "before the new one is ready.",
+            ],
+        );
+        assert!(!found.contains("But Pod"));
+        assert_eq!(restart(&one, &[open("n1", 1), open("n2", 1)]), "");
+
+        // The advice would stop a Pod that cannot start again
+        for nodes in [
+            vec![closed("n1", 1)],
+            vec![gpu_node("n1", 1, "NotReady"), closed("n2", 1)],
+            vec![open("n1", 0)],
+        ] {
+            let found = restart(&one, &nodes);
+            assert_says(
+                &found,
+                &[
+                    "The update will wait, and the old Pods keep running. Of the new Pods, no node that accepts Pods has 1 x nvidia.com/gpu free, even after the old Pod stops.",
+                    "does not make enough room",
+                ],
+            );
+            assert!(!found.contains("maxSurge"), "{found}");
+        }
+
+        let mut all = one.clone();
+        all.push(waiting("rival", 1));
+        assert_says(
+            &restart(&all, &[open("n1", 1)]),
+            &["ready. But Pod rival in shop also waits for a GPU and can take it first."],
+        );
+
+        // With 4 replicas, one old Pod stops first
+        let mut four = new_first(["a", "b", "c", "d"].map(pod).to_vec());
+        find(&mut four, "Deployment").replicas_desired = Some(4);
+        assert_eq!(restart(&four, &[open("n1", 4)]), "");
+
+        for rollout in [Rollout::Paused, Rollout::OnDelete] {
+            let mut all = one.clone();
+            find(&mut all, "Deployment").relations.rollout = rollout;
+            assert_eq!(restart(&all, &[open("n1", 1)]), "");
+        }
+        let mut edited = RESTART;
+        if let Change::Pods { template, .. } = &mut edited {
+            *template = Template::MayChange;
+        }
+        let unsure = warning(&one, "Deployment", "api", edited, &[open("n1", 1)]);
+        assert_eq!(unsure, "");
+    }
+
+    #[test]
+    fn warns_if_not_all_new_pods_fit_after_the_old_ones_stop() {
+        let all = shop(vec![pod("a")]);
+        assert_eq!(restart(&all, &[open("n1", 1)]), "");
+        assert_eq!(
+            restart(&all, &[closed("n1", 1)]),
+            "The new Pod has to wait: no node that accepts Pods has 1 x nvidia.com/gpu free, even after the old Pod stops."
+        );
+        // The Pod that waited already
+        assert_eq!(
+            restart(&shop(vec![waiting("a", 1)]), &[open("n1", 0)]),
+            "The new Pod has to wait: no node that accepts Pods has 1 x nvidia.com/gpu free."
+        );
+        assert_eq!(
+            restart(&new_first(vec![waiting("a", 1)]), &[open("n1", 0)]),
+            "The new Pod has to wait: no node that accepts Pods has 1 x nvidia.com/gpu free."
+        );
+        let split = vec![pod("a"), on("n2", pod("b"))];
+        assert_eq!(
+            restart(&shop(split), &[closed("n1", 1), open("n2", 1)]),
+            "Some new Pods have to wait: only 1 of 2 find 1 x nvidia.com/gpu free, even after the old Pods stop."
+        );
+        let both = new_first(two_pods()[..2].to_vec());
+        assert_says(
+            &restart(&both, &[closed("n1", 2), open("n2", 1)]),
+            &["Some new Pods have to wait: only 1 of 2 find"],
+        );
+        // More is held than the node still offers
+        let held = [pod("b"), pod("c")];
+        let all = [shop(vec![pod("a")]), held.to_vec()].concat();
+        assert_says(&restart(&all, &[open("n1", 1)]), &["has to wait"]);
+
+        let mut two_kinds = pod("a");
+        if let Some(GpuFacts::Pod(facts)) = &mut two_kinds.gpu {
+            facts.requests.insert("nvidia.com/mig-1g.10gb".into(), 1);
+        }
+        assert_says(
+            &restart(&shop(vec![two_kinds]), &[open("n1", 4)]),
+            &["has 1 x nvidia.com/gpu and 1 x nvidia.com/mig-1g.10gb free"],
+        );
+    }
+
+    #[test]
+    fn warns_if_another_pod_can_take_the_gpu_first() {
+        let with = |other: Object| [shop(vec![pod("a")]), vec![other]].concat();
+        let (full, spare) = ([open("n1", 1)], [open("n1", 1), open("n2", 1)]);
+        let rival = "no node has 1 x nvidia.com/gpu free until the old one stops. Pod rival in shop also waits";
+        assert_says(&restart(&with(waiting("rival", 1)), &full), &[rival]);
+        assert_eq!(restart(&with(waiting("rival", 1)), &spare), "");
+        assert_eq!(restart(&with(waiting("rival", 2)), &full), "");
+        assert_eq!(restart(&with(on("n2", pod("rival"))), &spare), "");
+        let mut leaving = waiting("rival", 1);
+        leaving.relations.terminating = true;
+        assert_eq!(restart(&with(leaving), &full), "");
+        let mut queued = waiting("rival", 1);
+        let mut other_gpu = queued.clone();
+        if let Some(GpuFacts::Pod(facts)) = &mut queued.gpu {
+            facts.held_back = true;
+        }
+        assert_eq!(restart(&with(queued), &full), "");
+        if let Some(GpuFacts::Pod(facts)) = &mut other_gpu.gpu {
+            facts.requests = [("amd.com/gpu".to_string(), 1)].into();
+        }
+        let mut mixed = full.clone();
+        if let Some(GpuFacts::Node { allocatable, .. }) = &mut mixed[0].gpu {
+            allocatable.insert("amd.com/gpu".into(), 1);
+        }
+        assert_eq!(restart(&with(other_gpu), &mixed), "");
+        // One of its own Pods is not a rival
+        let own = shop(vec![pod("a"), waiting("b", 1)]);
+        let found = restart(&own, &full);
+        assert_says(&found, &["only 1 of 2"]);
+        let own = shop(vec![pod("a"), pod("b"), waiting("c", 1)]);
+        let down = Change::Pods {
+            scale_to: Some(2),
+            template: Template::Changed,
+        };
+        let found = warning(&own, "Deployment", "api", down, &[open("n1", 2)]);
+        assert_eq!(found, "");
+
+        // A Pod comes back after it was deleted, a Deployment does not
+        let all = with(waiting("rival", 1));
+        let delete = |kind, name| warning(&all, kind, name, Change::Delete, &full);
+        assert_says(&delete("Pod", "a"), &[rival]);
+        assert_eq!(delete("Deployment", "api") + &delete("Node", "n1"), "");
+    }
+
+    #[test]
+    fn a_daemon_set_pod_needs_no_free_node() {
+        let set = object("DaemonSet", "agent");
+        let all = [set.clone(), owned(pod("agent-a"), &set)];
+        let nodes = [closed("n1", 1)];
+        assert_eq!(warning(&all, "DaemonSet", "agent", RESTART, &nodes), "");
+        let deleted = warning(&all, "Pod", "agent-a", Change::Delete, &nodes);
+        assert_eq!(deleted, "");
+    }
+
+    #[test]
+    fn counts_the_gpus_for_additional_pods() {
+        let all = shop(vec![pod("a")]);
+        let scaled = |to, free| {
+            let nodes = [open("n1", 1), open("n2", free)];
+            warning(&all, "Deployment", "api", scale(to), &nodes)
+        };
+        assert_eq!(
+            scaled(2, 0),
+            "The new Pod has to wait: no node that accepts Pods has 1 x nvidia.com/gpu free."
+        );
+        assert!(scaled(3, 0).starts_with("The 2 new Pods have to wait: no node"));
+        assert!(scaled(4, 2).contains("only 2 of 3 find 1 x nvidia.com/gpu free."));
+        assert_eq!(scaled(3, 2) + &scaled(1, 0) + &scaled(0, 0), "");
+
+        // Together with a new template
+        let both = |from: Vec<Object>, to: i32, gpus: i64| {
+            let change = Change::Pods {
+                scale_to: Some(to),
+                template: Template::Changed,
+            };
+            let nodes = [open("n1", gpus)];
+            warning(&new_first(from), "Deployment", "api", change, &nodes)
+        };
+        assert_eq!(both(vec![pod("a"), pod("b")], 1, 2), "");
+        assert_says(&both(vec![pod("a")], 3, 2), &["only 2 of 3 find"]);
+        let fewer = vec![pod("a"), pod("b"), pod("c"), waiting("d", 1)];
+        assert_says(&both(fewer, 3, 3), &["The update will wait until"]);
+        // With 5 replicas, an old Pod stops first
+        let more = both(["a", "b", "c"].map(pod).to_vec(), 5, 3);
+        assert!(
+            more.starts_with("Some new Pods have to wait: only 3 of 5"),
+            "{more}"
+        );
+
+        let target = object("Deployment", "api").resource_ref;
+        let need = gpu_need(&target, scale(2), &all).unwrap();
+        for (nodes, pods) in [(None, Some(&all[..])), (Some(&all[..]), None)] {
+            assert_says(
+                &gpu_warning(&need, nodes, pods).unwrap(),
+                &["It is unknown"],
+            );
+        }
+        let mut no_gpu = pod("a");
+        no_gpu.gpu = None;
+        assert_eq!(gpu_need(&target, scale(2), &shop(vec![no_gpu])), None);
+        // The newest Pod has the current template
+        let mut old = waiting("old", 2);
+        (old.age_seconds, old.node_name) = (Some(900), Some("n1".into()));
+        let mut new = pod("new");
+        new.age_seconds = Some(5);
+        let need = gpu_need(&target, scale(3), &shop(vec![old, new])).unwrap();
+        assert_eq!(need.per_pod["nvidia.com/gpu"], 1);
     }
 
     #[test]

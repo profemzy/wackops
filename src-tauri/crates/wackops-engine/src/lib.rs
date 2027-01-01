@@ -108,6 +108,7 @@ struct CachedPreviewEntry {
     requires_typed_confirmation: bool,
     can_execute: bool,
     change: Option<wackops_graph::Change>,
+    keeps_gpus: bool,
     created_at: Instant,
 }
 
@@ -2305,6 +2306,7 @@ impl WackOpsEngine {
                 requires_typed_confirmation: preview.requires_typed_confirmation,
                 can_execute: preview.can_execute,
                 change: blast::change_of(req, preview),
+                keeps_gpus: blast::keeps_gpus(preview),
                 created_at: now,
             },
         );
@@ -4094,6 +4096,7 @@ mod tests {
 
     #[tokio::test]
     async fn shows_what_a_previewed_change_affects() {
+        use wackops_domain::SimulatedChange;
         let engine = WackOpsEngine::new_for_test();
         engine.enable_demo_mode().await;
         let context_id = ContextId::new(DEMO_CTX_PRIMARY);
@@ -4133,6 +4136,7 @@ mod tests {
             );
         }
         assert!(radius.unread.is_empty(), "{radius:?}");
+        let (scaled, radius_at_zero) = (request.clone(), radius);
 
         for (kind, name) in [
             ("ConfigMap", "checkout-config"),
@@ -4157,6 +4161,22 @@ mod tests {
         let radius = engine.get_blast_radius(&preview.preview_id).await;
         assert_eq!(radius.unwrap(), None);
         assert!(engine.get_blast_radius("gone").await.is_err());
+
+        // The same without a preview
+        let workload = scaled.target;
+        let stopped = engine.simulate_change(&workload, SimulatedChange::ScaleToZero);
+        assert_eq!(stopped.await.unwrap(), radius_at_zero);
+        let restarted = engine.simulate_change(&workload, SimulatedChange::Restart);
+        let restarted = restarted.await.unwrap();
+        assert!(restarted.facts[0].contains("eplace"), "{restarted:?}");
+        let deleted = engine.simulate_change(&workload, SimulatedChange::Delete);
+        let deleted = deleted.await.unwrap().affected;
+        assert!(deleted.iter().any(|a| a.effect == "Is deleted too."));
+        let mut pod = workload;
+        pod.kind = "Pod".into();
+        for change in [SimulatedChange::Restart, SimulatedChange::ScaleToZero] {
+            assert!(engine.simulate_change(&pod, change).await.is_err());
+        }
     }
 
     #[tokio::test]

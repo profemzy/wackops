@@ -830,9 +830,14 @@ export interface AffectedObject {
   isLoss: boolean;
 }
 
+/** A change to look at without asking the cluster for it. */
+export type SimulatedChange = 'delete' | 'restart' | 'scaleToZero';
+
 /** What else a change affects. */
 export interface BlastRadius {
   facts: string[];
+  /** Why the change may not work out. */
+  warnings: string[];
   affected: AffectedObject[];
   /** Kinds that could not be read, so objects of them can be missing. */
   unread: string[];

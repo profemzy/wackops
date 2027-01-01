@@ -5,6 +5,7 @@ use crate::gpu::{
     PodsRead, belongs_to, build_gpu_overview, is_coming_up, is_failing, is_ready, label,
     model_label,
 };
+use crate::gpu_room::describe;
 use std::collections::HashMap;
 use wackops_domain::{
     FindingCategory, FindingEvidence, FindingSeverity, GpuCounts, GpuFacts, GpuNode, GpuOverview,
@@ -625,13 +626,6 @@ fn deployment_of(pod: &ResourceSummary) -> Option<(&str, &str)> {
     let set = pod.owner_refs.iter().find(|o| o.kind == "ReplicaSet")?;
     let name = set.name.strip_suffix(version)?.strip_suffix('-')?;
     Some((name, version))
-}
-
-fn describe(requests: &GpuCounts) -> String {
-    let each = requests
-        .iter()
-        .map(|(name, count)| format!("{count} x {name}"));
-    each.collect::<Vec<_>>().join(" and ")
 }
 
 fn full_name(target: &ResourceRef) -> String {

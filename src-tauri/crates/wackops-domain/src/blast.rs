@@ -11,6 +11,8 @@ pub struct Relations {
     /// Uid of the owner that keeps it in its state. Other owners only delete it with them.
     pub controller: Option<String>,
     pub rollout: Rollout,
+    /// Up to this many replicas, a new Pod must be ready before an old one stops.
+    pub new_first_up_to: i64,
     /// Number of the first Pod of a StatefulSet.
     pub first_ordinal: i64,
     /// Kind and name of the object that a HorizontalPodAutoscaler scales.
@@ -62,9 +64,20 @@ pub struct AffectedObject {
 pub struct BlastRadius {
     /// Sentences about the change as a whole, such as how many Pods it stops.
     pub facts: Vec<String>,
+    /// Why the change may not work out.
+    pub warnings: Vec<String>,
     pub affected: Vec<AffectedObject>,
     /// Kinds that could not be read, so objects of them can be missing.
     pub unread: Vec<String>,
     /// The only namespace that was read, or `None` for all of them.
     pub namespace: Option<String>,
+}
+
+/// A change to look at without asking the cluster for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SimulatedChange {
+    Delete,
+    Restart,
+    ScaleToZero,
 }

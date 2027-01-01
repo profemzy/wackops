@@ -4,9 +4,10 @@ use crate::{WackOpsEngine, unreadable_error};
 use futures::future::join_all;
 use wackops_domain::{
     ActionPreview, ApiResourceDescriptor, BlastRadius, ContextId, DiffLineKind, ErrorDetail,
-    Generation, MutationKind, MutationRequest, NamespaceScope, RequestState, ResourceSummary,
+    Generation, MutationKind, MutationRequest, NamespaceScope, RequestState, ResourceRef,
+    ResourceSummary, SimulatedChange,
 };
-use wackops_graph::{Change, Template, blast_radius};
+use wackops_graph::{Change, Template, blast_radius, gpu_need, gpu_warning};
 use wackops_kube::client::list_dynamic_resources;
 
 /// API group, plural and shown name of what is read.
@@ -30,19 +31,26 @@ const KINDS: [(&str, &str, &str); 13] = [
     ("batch", "cronjobs", "CronJobs"),
 ];
 
+/// Whether the object counts Pods, and whether it replaces them for a new template.
+fn pods_of(target: &ResourceRef) -> (bool, bool) {
+    // Other kinds can count something else than Pods, or replace them in another way
+    let kind = match target.api_version.starts_with("apps/") {
+        true => target.kind.as_str(),
+        false => "",
+    };
+    (
+        matches!(kind, "Deployment" | "StatefulSet" | "ReplicaSet"),
+        matches!(kind, "Deployment" | "StatefulSet" | "DaemonSet"),
+    )
+}
+
 /// What the change does to the object, or `None` if it cannot affect anything else.
 pub(crate) fn change_of(req: &MutationRequest, preview: &ActionPreview) -> Option<Change> {
     if preview.is_noop {
         return None;
     }
     let pods = |scale_to, template| Some(Change::Pods { scale_to, template });
-    // Other kinds can count something else than Pods, or replace them in another way
-    let kind = match req.target.api_version.starts_with("apps/") {
-        true => req.target.kind.as_str(),
-        false => "",
-    };
-    let has_replicas = matches!(kind, "Deployment" | "StatefulSet" | "ReplicaSet");
-    let rolls_out = matches!(kind, "Deployment" | "StatefulSet" | "DaemonSet");
+    let (has_replicas, rolls_out) = pods_of(&req.target);
     match preview.mutation_kind {
         MutationKind::Delete => Some(Change::Delete),
         MutationKind::Restart if rolls_out => pods(None, Template::Changed),
@@ -94,13 +102,29 @@ pub(crate) fn change_of(req: &MutationRequest, preview: &ActionPreview) -> Optio
     }
 }
 
+/// The new Pods ask for the same GPUs as the old ones, as far as the change tells.
+pub(crate) fn keeps_gpus(preview: &ActionPreview) -> bool {
+    let can_change_gpus = |path: &str| {
+        // A whole container can come or go with its GPUs
+        let whole = match path.strip_prefix("spec.template.spec.") {
+            Some(field) => {
+                !field.contains('.')
+                    && (field.starts_with("containers") || field.starts_with("initContainers"))
+            }
+            None => matches!(path, "spec" | "spec.template" | "spec.template.spec"),
+        };
+        whole || path.contains(".resources")
+    };
+    !preview.diff_lines.iter().any(|d| can_change_gpus(&d.path))
+}
+
 impl WackOpsEngine {
     /// What else the change of this preview affects. `None` if it only changes the object itself.
     pub async fn get_blast_radius(
         &self,
         preview_id: &str,
     ) -> Result<Option<BlastRadius>, ErrorDetail> {
-        let (context_id, target, change) = {
+        let (target, change, keeps_gpus) = {
             let previews = self.pending_previews.read().await;
             let Some(entry) = previews.get(preview_id) else {
                 return Err(ErrorDetail::new(
@@ -114,8 +138,45 @@ impl WackOpsEngine {
             let Some(change) = entry.change else {
                 return Ok(None);
             };
-            (entry.context_id.clone(), entry.target.clone(), change)
+            (entry.target.clone(), change, entry.keeps_gpus)
         };
+        let radius = self.radius_of(&target, change, keeps_gpus).await;
+        Ok(Some(radius))
+    }
+
+    /// What a change would affect. Only reads.
+    pub async fn simulate_change(
+        &self,
+        target: &ResourceRef,
+        change: SimulatedChange,
+    ) -> Result<BlastRadius, ErrorDetail> {
+        let (has_replicas, rolls_out) = pods_of(target);
+        let pods = |scale_to, template| Some(Change::Pods { scale_to, template });
+        let change = match change {
+            SimulatedChange::Delete => Some(Change::Delete),
+            SimulatedChange::Restart if rolls_out => pods(None, Template::Changed),
+            SimulatedChange::ScaleToZero if has_replicas => pods(Some(0), Template::Same),
+            _ => None,
+        };
+        let Some(change) = change else {
+            return Err(ErrorDetail::new(
+                "INVALID_INPUT",
+                "This kind of object cannot be changed like this.",
+                None,
+                false,
+                None,
+            ));
+        };
+        Ok(self.radius_of(target, change, true).await)
+    }
+
+    async fn radius_of(
+        &self,
+        target: &ResourceRef,
+        change: Change,
+        keeps_gpus: bool,
+    ) -> BlastRadius {
+        let context_id = &target.context_id;
         let namespace = match target.kind.as_str() {
             "Namespace" => Some(target.name.clone()),
             _ => target.namespace.clone(),
@@ -127,7 +188,7 @@ impl WackOpsEngine {
             None => NamespaceScope::AllNamespaces,
         };
         let reads = KINDS.iter().map(|(group, plural, name)| {
-            let (context_id, scope) = (&context_id, &scope);
+            let scope = &scope;
             async move {
                 (
                     *name,
@@ -143,10 +204,21 @@ impl WackOpsEngine {
                 None => unread.push(name.to_string()),
             }
         }
-        let mut result = blast_radius(&target, change, &all);
+        let mut result = blast_radius(target, change, &all);
+        if keeps_gpus && let Some(need) = gpu_need(target, change, &all) {
+            // A GPU can be held from any namespace
+            let scopes = (NamespaceScope::ClusterScoped, NamespaceScope::AllNamespaces);
+            let (nodes, pods) = tokio::join!(
+                self.list_related(context_id, "", "nodes", &scopes.0),
+                self.list_related(context_id, "", "pods", &scopes.1),
+            );
+            result.warnings = gpu_warning(&need, nodes.as_deref(), pods.as_deref())
+                .into_iter()
+                .collect();
+        }
         result.unread = unread;
         result.namespace = namespace;
-        Ok(Some(result))
+        result
     }
 
     /// `None` if the list could not be read, and empty if the cluster does not have this kind.
@@ -202,12 +274,12 @@ mod tests {
         change_by(MutationKind::ApplyYaml, "apps/v1", kind, paths)
     }
 
-    fn change_by(
+    fn preview_of(
         mutation_kind: MutationKind,
         api_version: &str,
         kind: &str,
         paths: &[(&str, Option<&str>)],
-    ) -> Option<Change> {
+    ) -> (MutationRequest, ActionPreview) {
         let context_id = ContextId::new("c");
         let target = ResourceRef {
             context_id: context_id.clone(),
@@ -260,7 +332,39 @@ mod tests {
             gitops_owner: None,
             git_patch: None,
         };
+        (req, preview)
+    }
+
+    fn change_by(
+        mutation_kind: MutationKind,
+        api_version: &str,
+        kind: &str,
+        paths: &[(&str, Option<&str>)],
+    ) -> Option<Change> {
+        let (req, preview) = preview_of(mutation_kind, api_version, kind, paths);
         change_of(&req, &preview)
+    }
+
+    #[test]
+    fn knows_if_an_edit_can_change_the_gpus_of_the_pods() {
+        for (path, expected) in [
+            ("spec.template.spec.containers[main].image", true),
+            ("spec.template.metadata.annotations.restartedAt", true),
+            ("spec.template.spec.nodeSelector.pool", true),
+            ("spec", false),
+            ("spec.template", false),
+            ("spec.template.spec", false),
+            ("spec.template.spec.containers[1]", false),
+            ("spec.template.spec.initContainers", false),
+            (
+                "spec.template.spec.containers[main].resources.limits.nvidia.com/gpu",
+                false,
+            ),
+        ] {
+            let paths = [(path, Some("1"))];
+            let (_, preview) = preview_of(MutationKind::ApplyYaml, "apps/v1", "Deployment", &paths);
+            assert_eq!(keeps_gpus(&preview), expected, "{path}");
+        }
     }
 
     #[test]
