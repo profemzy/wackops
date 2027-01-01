@@ -27,3 +27,41 @@ if (!window.matchMedia) {
     dispatchEvent: () => false,
   });
 }
+
+// Polyfill localStorage when Node 25+ disables its built-in Web Storage without --localstorage-file
+const hasWorkingLocalStorage = (() => {
+  try {
+    return typeof window.localStorage?.getItem === 'function';
+  } catch {
+    return false;
+  }
+})();
+
+if (!hasWorkingLocalStorage) {
+  const store = new Map<string, string>();
+  const memoryStorage: Storage = {
+    get length() {
+      return store.size;
+    },
+    clear() {
+      store.clear();
+    },
+    getItem(key: string) {
+      return store.get(String(key)) ?? null;
+    },
+    key(index: number) {
+      return Array.from(store.keys())[index] ?? null;
+    },
+    removeItem(key: string) {
+      store.delete(String(key));
+    },
+    setItem(key: string, value: string) {
+      store.set(String(key), String(value));
+    },
+  };
+  Object.defineProperty(window, 'localStorage', {
+    configurable: true,
+    enumerable: true,
+    value: memoryStorage,
+  });
+}
