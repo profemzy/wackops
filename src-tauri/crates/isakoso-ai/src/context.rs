@@ -196,6 +196,39 @@ pub fn format_deduplicated_logs(lines: &[(u64, &str)], max_lines: usize) -> (Str
     (out.join("\n"), seqs)
 }
 
+/// Shortens the output of `format_deduplicated_logs`, with its header, to `max_bytes` by leaving
+/// out the oldest lines. Also returns the number of the first line that is left.
+fn keep_newest_log_lines(text: &str, max_bytes: usize) -> (String, u64) {
+    const NOTE: &str = "...[older log lines omitted to fit context token budget]\n";
+    let line_starts: Vec<usize> = text
+        .match_indices("\n[L")
+        .map(|(newline, _)| newline + 1)
+        .collect();
+    let header = &text[..line_starts.first().copied().unwrap_or(0)];
+    let room = max_bytes.saturating_sub(header.len() + NOTE.len());
+    let start = line_starts
+        .iter()
+        .copied()
+        .find(|start| text.len() - start <= room)
+        .or(line_starts.last().copied())
+        .unwrap_or(0);
+    let mut kept = &text[start..];
+    if kept.len() > room {
+        let cut = (0..=room).rev().find(|i| kept.is_char_boundary(*i));
+        kept = &kept[..cut.unwrap_or(0)];
+    }
+    let first_seq = kept
+        .strip_prefix("[L")
+        .and_then(|rest| {
+            rest.split(|c: char| !c.is_ascii_digit())
+                .next()?
+                .parse()
+                .ok()
+        })
+        .unwrap_or(0);
+    (format!("{header}{NOTE}{kept}"), first_seq)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn build_staged_prompt(
     context_id: isakoso_domain::ContextId,
@@ -262,7 +295,7 @@ pub fn build_staged_prompt(
         warnings.push("Profile uses plaintext HTTP on a private/LAN endpoint.".into());
     }
 
-    for att in raw_attachments {
+    for mut att in raw_attachments {
         let mut att_stats = RedactionStats::default();
         let sanitized_text = if let Some(ref json_val) = att.raw_json {
             let outcome = redact_json_value_with_stats(json_val, &opts, &mut pseudo);
@@ -288,6 +321,11 @@ pub fn build_staged_prompt(
                     "Omitted '{}' ({}) due to context token budget.",
                     att.label, att.kind
                 ));
+            } else if final_body.len() > remaining_bytes && att.kind == "logs" {
+                let (shortened, first_seq) = keep_newest_log_lines(&final_body, remaining_bytes);
+                final_body = shortened;
+                att.log_seqs.retain(|seq| *seq >= first_seq);
+                truncated = true;
             } else if final_body.len() > remaining_bytes {
                 // Trim cleanly on UTF-8 char boundary
                 let mut cut = remaining_bytes.saturating_sub(64);
@@ -972,6 +1010,90 @@ mod tests {
             build_system_prompt(AiTaskKind::DiagnoseIncident, "n")
                 .contains("If they show no problem, say so")
         );
+    }
+
+    /// The prompt for `lines` log lines of `width` characters each.
+    fn staged_logs(lines: u64, width: usize) -> StagedPromptBundle {
+        let profile = serde_json::from_value(serde_json::json!({
+            "id": "p", "name": "Local", "preset": "ollama", "baseUrl": "http://127.0.0.1:11434/v1",
+            "endpointClass": "loopback", "model": "m", "authMode": { "mode": "none" },
+            "createdAt": "2026-01-01T00:00:00Z", "updatedAt": "2026-01-01T00:00:00Z"
+        }))
+        .unwrap();
+        let text = "x".repeat(width);
+        let pairs: Vec<(u64, &str)> = (1..=lines)
+            .map(|seq| {
+                (
+                    seq,
+                    if seq % 2 == 0 {
+                        text.as_str()
+                    } else {
+                        &text[1..]
+                    },
+                )
+            })
+            .collect();
+        let (body, log_seqs) = format_deduplicated_logs(&pairs, 400);
+        let logs = ContextAttachmentInput {
+            id: "logs-0".into(),
+            label: "Pod api-0 logs".into(),
+            kind: "logs".into(),
+            priority: 2,
+            raw_text: format!("Pod logs: default/api-0\n{body}"),
+            raw_json: None,
+            log_seqs,
+            event_reasons: Vec::new(),
+            resource_refs: Vec::new(),
+        };
+        build_staged_prompt(
+            isakoso_domain::ContextId::new("ctx"),
+            "ctx".into(),
+            isakoso_domain::Generation(1),
+            AiTaskKind::AnalyzeLogs,
+            &profile,
+            "127.0.0.1".into(),
+            AiContextEgressPolicy::Ask,
+            false,
+            &AiSettings::default(),
+            false,
+            "Explain",
+            vec![logs],
+            &HashSet::new(),
+            None,
+        )
+    }
+
+    #[test]
+    fn logs_over_the_budget_lose_their_oldest_lines() {
+        let bundle = staged_logs(400, 200);
+        let logs = &bundle.manifest.attachments[0];
+        assert!(logs.truncated);
+        assert!(
+            logs.redacted_preview
+                .starts_with("Pod logs: default/api-0\n")
+        );
+        assert!(logs.redacted_preview.contains("older log lines omitted"));
+        assert!(logs.redacted_preview.contains("\n[L400] x"));
+        assert!(!logs.redacted_preview.contains("[L1] "));
+        // A line that was not sent cannot be cited
+        for seq in 1..=400 {
+            assert_eq!(
+                bundle.citation_index.log_seqs.contains(&seq),
+                logs.redacted_preview.contains(&format!("\n[L{seq}] ")),
+                "line {seq}"
+            );
+        }
+        assert!(logs.bytes <= 8192 * 4);
+
+        // One line that is too long by itself keeps its start
+        let bundle = staged_logs(2, 200_000);
+        let logs = &bundle.manifest.attachments[0];
+        assert!(logs.redacted_preview.contains("\n[L2] x"));
+        assert!(logs.bytes <= 8192 * 4);
+
+        let bundle = staged_logs(3, 10);
+        assert!(!bundle.manifest.attachments[0].truncated);
+        assert_eq!(bundle.citation_index.log_seqs.len(), 3);
     }
 
     #[test]
