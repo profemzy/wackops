@@ -72,12 +72,18 @@ interface BuiltRequest {
   asked?: AskedQuestion;
 }
 
-/** The suggested questions become buttons when the answer is complete. */
+const ASK_NEXT = /^((#+ *|\*\*)ask next( questions)?( *\([^)]*\))?[:* ]*|ask next( questions)?:)$/i;
+
+/** The suggested questions become buttons when the answer is complete, so they are not shown before. */
 export function withoutSuggestedQuestions(answer: string): string {
-  return answer.replace(
-    /(^|\n)((#+ *|\*\*)ask next( questions)?( *\([^)\n]*\))?[:* ]*|ask next( questions)?: *)(\n[\s\S]*)?$/i,
-    '',
-  );
+  let inCode = false;
+  const lines = answer.split(/\r?\n/);
+  const at = lines.findIndex((line) => {
+    const text = line.trim();
+    if (text.startsWith('```')) inCode = !inCode;
+    return !inCode && ASK_NEXT.test(text);
+  });
+  return at < 0 ? answer : lines.slice(0, at).join('\n');
 }
 
 const answerOf = ({ result, streamText }: AiSessionState) =>

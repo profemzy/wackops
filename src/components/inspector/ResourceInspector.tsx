@@ -437,6 +437,7 @@ export function ResourceInspector({
   const startOver = () => {
     setAiAsked(null);
     void aiSession.clear();
+    aiBoxRef.current?.focus();
   };
   const aiBusy = aiSession.state.preparing || aiSession.state.streaming;
 

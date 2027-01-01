@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { resetApiClient, setApiClientForTesting, type WackOpsApi } from '@/api/client';
 import { ResourceInspector, type InspectorAiTrigger } from '@/components/inspector/ResourceInspector';
 import { buildResourceQuestion, neighborhood } from '@/components/ai/evidence';
+import { withoutSuggestedQuestions } from '@/components/ai/useAiSession';
 import { evidenceFor, playbooksFor } from '@/components/ai/playbooks';
 import type {
   AiStreamEnvelope,
@@ -802,6 +803,7 @@ describe('ready-made questions in the details panel', () => {
         ask(/Why does it crash/);
       } else {
         ask(way);
+        expect(box()).toHaveFocus();
         await waitFor(() => expect(screen.queryByText('Two.')).not.toBeInTheDocument());
         type('Something else?');
       }
@@ -849,7 +851,7 @@ describe('ready-made questions in the details panel', () => {
       type('And here?');
       await waitFor(() => expect(asked).toHaveLength(5));
       ask('Cancel');
-      expect(screen.queryByText('Two.')).not.toBeInTheDocument();
+      expect(screen.queryByText(/^(One|Two)\.$/)).not.toBeInTheDocument();
       expect(turnsOf(asked[4])).toEqual([]);
     });
 
@@ -878,6 +880,17 @@ describe('ready-made questions in the details panel', () => {
       expect(turnsOf(asked[1])!.map((t) => t.answer.trim())).toEqual([
         'It panics.\n\n### Ask next door\nOK\n\n(This answer is incomplete.)',
       ]);
+    });
+
+    it.each([
+      ['Down.\n### Ask next (optional)\n- Why', 'Down.'],
+      ['Down.\r\n  ### Ask next questions\r\n- Why', 'Down.'],
+      ['Down.\nAsk next:\n- Why', 'Down.'],
+      ['Down.\n**Ask next**:\n- Why', 'Down.'],
+      ['Down.\n```\n# ask next\n```\nMore.', 'Down.\n```\n# ask next\n```\nMore.'],
+      ['Down.\nWhat I would ask next:\n- Why', 'Down.\nWhat I would ask next:\n- Why'],
+    ])('hides the suggestions while %j arrives', (text, shown) => {
+      expect(withoutSuggestedQuestions(text)).toBe(shown);
     });
 
     it('reads the logs that the first question was about again', async () => {
