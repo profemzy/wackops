@@ -2731,6 +2731,7 @@ textarea {
 
 /* Code / YAML / Logs */
 .code-box {
+  font-variant-ligatures: none;
   background: var(--wackops-bg-sunken);
   border: 1px solid var(--wackops-border-subtle);
   border-radius: var(--wackops-radius-md);
