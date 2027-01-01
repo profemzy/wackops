@@ -202,7 +202,11 @@ export function DependencyMapView({
   const [showAllNodes, setShowAllNodes] = useState(false);
   const [viewMode, setViewMode] = useState<'graph' | 'list'>('graph');
   const [selectedNode, setSelectedNode] = useState<GraphNode | null>(null);
-  const [simulated, setSimulated] = useState<{ node: GraphNode; change: SimulatedChange } | null>(null);
+  const [simulated, setSimulated] = useState<{
+    contextId: string;
+    node: GraphNode;
+    change: SimulatedChange;
+  } | null>(null);
 
   const canvasRef = useRef<HTMLDivElement>(null);
   const dragRef = useRef<{ x: number; y: number; panX: number; panY: number } | null>(null);
@@ -531,8 +535,9 @@ export function DependencyMapView({
     [contextId],
   );
 
-  // It ends when another node is selected or the map is read again
-  const change = simulated && simulated.node === selectedNode ? simulated.change : null;
+  // It ends when another node is selected, or the map is read again
+  if (simulated && (simulated.node !== selectedNode || simulated.contextId !== contextId)) setSimulated(null);
+  const change = simulated?.change ?? null;
   const simulate = useCallback(async () => {
     const ref = selectedNode && buildNodeResourceRef(selectedNode);
     return ref && change ? getApi().simulateChange(ref, change) : null;
@@ -1096,7 +1101,11 @@ export function DependencyMapView({
                       className="segmented-btn"
                       aria-pressed={change === option.change}
                       onClick={() =>
-                        setSimulated(change === option.change ? null : { node: selectedNode, change: option.change })
+                        setSimulated(
+                          change === option.change || contextId === undefined
+                            ? null
+                            : { contextId, node: selectedNode, change: option.change },
+                        )
                       }
                     >
                       {option.label}
@@ -1111,7 +1120,7 @@ export function DependencyMapView({
                 {affected && affected.size > 0 && (
                   <p className="blast-radius-note">
                     Marked on the map: {markedCount} of {affected.size} affected objects.
-                    {markedCount < affected.size && ' A filter hides the others, or the map does not show their kind.'}
+                    {markedCount < affected.size && ' The others are hidden by a filter, or this map does not contain them.'}
                   </p>
                 )}
               </section>

@@ -31,6 +31,7 @@ export function useBlastRadius(
     );
     return () => {
       current = false;
+      setState(null);
     };
   }, [question, load]);
 
@@ -69,7 +70,7 @@ export function BlastRadiusReport({
         {state?.status === 'ready' && state.radius && <Warnings of={state.radius} />}
       </div>
       {state?.status === 'ready' && state.radius && (
-        <Result key={state.question} radius={state.radius} onSelect={onSelect} />
+        <Result radius={state.radius} onSelect={onSelect} />
       )}
     </>
   );

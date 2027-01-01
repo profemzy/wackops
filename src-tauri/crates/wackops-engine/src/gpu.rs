@@ -194,7 +194,10 @@ impl WackOpsEngine {
         Ok(details)
     }
 
-    async fn read_summary(&self, target: &ResourceRef) -> Result<ResourceSummary, KubeError> {
+    pub(crate) async fn read_summary(
+        &self,
+        target: &ResourceRef,
+    ) -> Result<ResourceSummary, KubeError> {
         if let Some(demo) = self.demo_clusters.read().await.get(&target.context_id) {
             if demo.simulated_offline {
                 return Err(KubeError::Offline("simulated".into()));
@@ -307,7 +310,7 @@ mod tests {
     use wackops_domain::{
         AiServiceCount, FindingCategory, FindingSeverity, GpuLive, GpuNode, GpuSharing, GpuSummary,
         GpuTotals, GpuUnit, GpuWorkload, HealthStatus, IncidentFinding, MutationKind,
-        MutationRequest, StartStep, StartStepKind, StartStepState, WaitingGpuPods,
+        MutationRequest, SimulatedChange, StartStep, StartStepKind, StartStepState, WaitingGpuPods,
     };
 
     /// An API server with these objects. Any other path is not found, except that `denied` ones
@@ -1994,18 +1997,19 @@ mod tests {
             }
             .connect()
             .await;
-            let request = MutationRequest {
+            let target = ResourceRef {
                 context_id: context.clone(),
-                target: ResourceRef {
-                    context_id: context,
-                    api_version: "apps/v1".into(),
-                    kind: "Deployment".into(),
-                    plural: "deployments".into(),
-                    namespace: Some("ai".into()),
-                    name: "chat".into(),
-                    uid: "chat".into(),
-                    resource_version: None,
-                },
+                api_version: "apps/v1".into(),
+                kind: "Deployment".into(),
+                plural: "deployments".into(),
+                namespace: Some("ai".into()),
+                name: "chat".into(),
+                uid: "chat".into(),
+                resource_version: None,
+            };
+            let request = MutationRequest {
+                context_id: context,
+                target: target.clone(),
                 mutation_kind: kind,
                 desired_replicas: Some(2),
                 yaml_content: yaml.map(|y| y.to_string()),
@@ -2016,7 +2020,12 @@ mod tests {
             };
             let preview = engine.preview_action(request).await.unwrap();
             let radius = engine.get_blast_radius(&preview.preview_id).await.unwrap();
-            radius.unwrap().warnings.join(" ")
+            let warnings = radius.unwrap().warnings;
+            if kind == MutationKind::Restart {
+                let simulated = engine.simulate_change(&target, SimulatedChange::Restart);
+                assert_eq!(simulated.await.unwrap().warnings, warnings);
+            }
+            warnings.join(" ")
         };
         let waits = warnings(MutationKind::Restart, None, vec![]).await;
         assert!(waits.starts_with("The update will wait"), "{waits}");

@@ -7,7 +7,7 @@ import { answer } from './gpuFixtures';
 
 function mapped(kind: string, name: string): GraphNode {
   const status = { health: 'healthy' as const, statusLabel: 'Ready', x: 0, y: 0 };
-  return { uid: `${kind}-${name}`, kind, name, namespace: 'shop', ...status } as GraphNode;
+  return { uid: `uid-of-${kind}-${name}`, kind, name, namespace: 'shop', ...status } as GraphNode;
 }
 
 const edge = (source: GraphNode, target: GraphNode) => ({
@@ -23,16 +23,17 @@ const edge = (source: GraphNode, target: GraphNode) => ({
   provenanceDetail: 'detail',
 });
 
-const [api, pod, service, other] = [
+const [api, pod, service, other, oldPod] = [
   mapped('Deployment', 'api'),
   mapped('Pod', 'api-1'),
   mapped('Service', 'web'),
   mapped('Service', 'other'),
+  { ...mapped('Pod', 'api-1'), uid: 'older', namespace: 'test' },
 ];
 const graph = {
   contextId: 'ctx',
   scope: { kind: 'allNamespaces' },
-  nodes: [api, pod, service, other],
+  nodes: [api, pod, service, other, oldPod],
   edges: [edge(api, pod), edge(service, pod), edge(other, pod)],
   unread: [],
   layoutMs: 1,
@@ -87,21 +88,29 @@ describe('simulating a change in the Dependency Map', () => {
     fireEvent.click(button('Scale to 0'));
     expect(await screen.findByText('Stops 1 running Pod.')).toBeInTheDocument();
     expect(simulateChange).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({ contextId: 'ctx', uid: 'Deployment-api', plural: 'deployments', apiVersion: 'apps/v1' }),
+      expect.objectContaining({ contextId: 'ctx', uid: 'uid-of-Deployment-api', plural: 'deployments', apiVersion: 'apps/v1' }),
       'scaleToZero',
     );
     expect(button('Scale to 0')).toHaveAttribute('aria-pressed', 'true');
     const marked = button(/^Service web .*In the simulation: Has no ready Pods left\./);
     expect(marked).toHaveAttribute('opacity', '1');
-    expect(marked.querySelector('svg')).not.toBeNull();
+    expect(marked.querySelector('.lucide-triangle-alert')).not.toBeNull();
+    expect(marked.querySelector('title')).toHaveTextContent('In the simulation: Has no ready Pods left.');
+    expect(button(/^Pod api-1 in test, Ready$/)).toHaveAttribute('opacity', '0.35');
+    const effects = within(screen.getByRole('list', { name: 'Affected objects' }));
+    expect(effects.getAllByRole('img', { name: 'Loss' })).toHaveLength(2);
     expect(button(/^Service other in shop, Ready$/)).toHaveAttribute('opacity', '0.35');
-    expect(screen.getByText(/Marked on the map: 2 of 3 affected objects\. A filter hides/)).toBeInTheDocument();
+    expect(screen.getByText(/Marked on the map: 2 of 3 affected objects\. The others are hidden/)).toBeInTheDocument();
     fireEvent.click(button('HorizontalPodAutoscaler/api'));
     expect(onSelectResource).toHaveBeenCalledWith(expect.objectContaining({ kind: 'HorizontalPodAutoscaler' }));
 
     const lines = [...document.querySelectorAll('path[stroke-opacity]')];
     const strong = lines.filter((line) => line.getAttribute('stroke-opacity') === '0.96');
     expect([lines.length, strong.length]).toEqual([3, 2]);
+
+    fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'web' } });
+    expect(screen.getByText(/Marked on the map: 1 of 3/)).toBeInTheDocument();
+    fireEvent.change(screen.getByRole('searchbox'), { target: { value: '' } });
 
     fireEvent.click(button('Node List'));
     const row = screen.getByText('web').closest('button')!;
@@ -122,6 +131,59 @@ describe('simulating a change in the Dependency Map', () => {
     expect(button('Delete')).toHaveAttribute('aria-pressed', 'false');
     expect(screen.queryByRole('button', { name: 'Restart' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Scale to 0' })).not.toBeInTheDocument();
+  });
+
+  it('marks an effect that is no loss with another icon, and explains nothing if all are marked', async () => {
+    const affected = [affects(service, 'Can have a short gap.', false)];
+    await show(async () => ({ ...stopped, affected }));
+    fireEvent.click(button('Restart'));
+    const marked = await screen.findByRole('button', { name: /^Service web .*Can have a short gap/ });
+    expect(marked.querySelector('.lucide-arrow-right')).not.toBeNull();
+    expect(screen.getByText('Marked on the map: 1 of 1 affected objects.')).toBeInTheDocument();
+    const effects = within(screen.getByRole('list', { name: 'Affected objects' }));
+    expect(effects.queryByRole('img', { name: 'Loss' })).not.toBeInTheDocument();
+  });
+
+  it('asks again each time, and never shows an earlier answer for it', async () => {
+    const simulateChange = vi.fn<WackOpsApi['simulateChange']>(async () => stopped);
+    await show(simulateChange);
+    const nothingShown = () => {
+      expect(screen.queryByText('Stops 1 running Pod.')).not.toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: /In the simulation/ })).not.toBeInTheDocument();
+    };
+    fireEvent.click(button('Delete'));
+    await screen.findByText('Stops 1 running Pod.');
+    fireEvent.click(button(/^Service other/));
+    fireEvent.click(button(/^Deployment api/));
+    expect(button('Delete')).toHaveAttribute('aria-pressed', 'false');
+    nothingShown();
+    expect(simulateChange).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(button('Delete'));
+    await screen.findByText('Stops 1 running Pod.');
+    simulateChange.mockImplementation(() => new Promise(() => {}));
+    fireEvent.click(button('Delete'));
+    fireEvent.click(button('Delete'));
+    expect(screen.getByText('Checking...')).toBeInTheDocument();
+    nothingShown();
+    expect(simulateChange).toHaveBeenCalledTimes(3);
+  });
+
+  it('asks nothing when the cluster changes', async () => {
+    const simulateChange = vi.fn(async () => stopped);
+    const getDependencyGraph = async (id: string) => answer(id, 1, graph);
+    setApiClientForTesting({ getDependencyGraph, simulateChange } as unknown as WackOpsApi);
+    const map = (id: string) => (
+      <DependencyMapView context={{ id } as ContextInfo} generation={1} scope={{ kind: 'allNamespaces' }} />
+    );
+    const { rerender } = render(map('ctx'));
+    fireEvent.click(await screen.findByRole('button', { name: /^Deployment api in shop/ }));
+    fireEvent.click(button('Delete'));
+    await screen.findByText('Stops 1 running Pod.');
+    rerender(map('other'));
+    await waitFor(() => expect(screen.queryByText('Simulate a change')).not.toBeInTheDocument());
+    expect(await screen.findByRole('button', { name: /^Service web in shop, Ready$/ })).toBeInTheDocument();
+    expect(simulateChange).toHaveBeenCalledTimes(1);
   });
 
   it('shows only the answer for the chosen change, and why there is none', async () => {
