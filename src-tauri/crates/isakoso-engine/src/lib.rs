@@ -4958,6 +4958,68 @@ mod tests {
         assert!(!saved.has_api_key && saved.key_last4.is_none());
     }
 
+    /// A key store that can refuse to delete.
+    #[derive(Default)]
+    struct StubbornStore {
+        inner: InMemorySecretStore,
+        refuses: std::sync::atomic::AtomicBool,
+    }
+
+    impl SecretStore for StubbornStore {
+        fn store_secret(
+            &self,
+            id: &str,
+            secret: &isakoso_ai::credentials::ApiKeySecret,
+        ) -> Result<(), isakoso_ai::AiError> {
+            self.inner.store_secret(id, secret)
+        }
+        fn load_secret(
+            &self,
+            id: &str,
+        ) -> Result<Option<isakoso_ai::credentials::ApiKeySecret>, isakoso_ai::AiError> {
+            self.inner.load_secret(id)
+        }
+        fn delete_secret(&self, id: &str) -> Result<(), isakoso_ai::AiError> {
+            if self.refuses.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(isakoso_ai::AiError::Credential("locked".into()));
+            }
+            self.inner.delete_secret(id)
+        }
+    }
+
+    #[tokio::test]
+    async fn ai_key_never_outlives_its_profile() {
+        let tmp = std::env::temp_dir().join(format!("isakoso-test-{}", Uuid::new_v4()));
+        let store = Arc::new(StubbornStore::default());
+        let secrets: Arc<dyn SecretStore> = store.clone();
+        let engine =
+            IsakosoEngine::new_with_secret_store("test", AppPaths::from_root(&tmp), secrets);
+        let has_key = || store.load_secret("p").unwrap().is_some();
+        let url = "http://127.0.0.1:11434/v1";
+        engine.save_ai_profile(ai_profile(url)).await.unwrap();
+        let key = "sk-first-server-1234".to_string();
+        engine.set_ai_profile_secret("p", key).await.unwrap();
+
+        store
+            .refuses
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let refused = engine.delete_ai_profile("p").await.unwrap_err();
+        assert_eq!(refused.code, "AI_CREDENTIAL_ERROR");
+        assert!(engine.list_ai_profiles()[0].has_api_key && has_key());
+
+        store
+            .refuses
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        engine.delete_ai_profile("p").await.unwrap();
+        assert!(engine.list_ai_profiles().is_empty() && !has_key());
+
+        // A key left behind by an older version does not come back with the ID
+        let old = isakoso_ai::credentials::ApiKeySecret::new("sk-left-behind-1234".into());
+        store.store_secret("p", &old.unwrap()).unwrap();
+        engine.save_ai_profile(ai_profile(url)).await.unwrap();
+        assert!(!has_key());
+    }
+
     #[tokio::test]
     async fn reviewed_ai_prompt_only_goes_to_the_endpoint_it_was_reviewed_for() {
         let engine = IsakosoEngine::new_for_test();

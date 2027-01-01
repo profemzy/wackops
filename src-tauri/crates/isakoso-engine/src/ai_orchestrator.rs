@@ -99,17 +99,23 @@ impl IsakosoEngine {
                 .map_err(|e| ErrorDetail::new("STORAGE_ERROR", e.to_string(), None, false, None))?,
             None => None,
         };
+        let given_id = input.id.filter(|s| !s.trim().is_empty());
         // A key belongs to the server it was entered for. Remove it before the address changes,
         // even if none is recorded: storing one may have worked and recording it failed.
-        if let Some(old) = &existing
-            && url::Url::parse(&old.base_url).map(|u| u.origin()) != Ok(normalized_url.origin())
-        {
-            existing = Some(self.clear_ai_profile_secret(&old.id).await?);
+        if let Some(old) = &existing {
+            if url::Url::parse(&old.base_url).map(|u| u.origin()) != Ok(normalized_url.origin()) {
+                existing = Some(self.clear_ai_profile_secret(&old.id).await?);
+            }
+        } else if let Some(id) = &given_id {
+            // The ID of a deleted profile, whose key may still be there
+            delete_secret_async(Arc::clone(&self.ai_secrets), id.clone())
+                .await
+                .map_err(|e| e.to_error_detail())?;
         }
         let id = existing
             .as_ref()
             .map(|p| p.id.clone())
-            .or_else(|| input.id.filter(|s| !s.trim().is_empty()))
+            .or(given_id)
             .unwrap_or_else(|| Uuid::new_v4().to_string());
 
         let existing_profiles = self.list_ai_profiles();
@@ -164,7 +170,10 @@ impl IsakosoEngine {
     }
 
     pub async fn delete_ai_profile(&self, profile_id: &str) -> Result<(), ErrorDetail> {
-        let _ = delete_secret_async(Arc::clone(&self.ai_secrets), profile_id.to_string()).await;
+        // Keep the profile if its key cannot be removed, so that the operator can try again
+        delete_secret_async(Arc::clone(&self.ai_secrets), profile_id.to_string())
+            .await
+            .map_err(|e| e.to_error_detail())?;
         self.storage
             .delete_ai_profile(profile_id)
             .map_err(|e| ErrorDetail::new("STORAGE_ERROR", e.to_string(), None, false, None))?;

@@ -197,6 +197,12 @@ function profileToInput(p: AiProviderProfile): AiProviderProfileInput {
   };
 }
 
+function errorText(err: unknown): string {
+  return typeof err === 'object' && err && 'message' in err
+    ? String((err as { message: unknown }).message)
+    : String(err);
+}
+
 export function AiSettingsSection({
   contexts,
   settings,
@@ -232,7 +238,7 @@ export function AiSettingsSection({
   const [fetchingModels, setFetchingModels] = useState(false);
   const [models, setModels] = useState<AiModelInfo[]>([]);
   const [modelsNote, setModelsNote] = useState<string | null>(null);
-  const [testResult, setTestResult] = useState<AiConnectionTestResult | null>(null);
+  const [lastTest, setLastTest] = useState<{ profile: string; result: AiConnectionTestResult } | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
   const [extraPrefixesText, setExtraPrefixesText] = useState(
     settings.extraRedactedPrefixes.join(', '),
@@ -286,6 +292,9 @@ export function AiSettingsSection({
   );
   const serverChanged =
     selectedProfile !== null && draftOrigin !== originOf(selectedProfile.baseUrl);
+  // The saved profile that a connection test used. Every saved change makes a new one.
+  const testedProfile = selectedProfile && `${selectedProfile.id} ${selectedProfile.updatedAt}`;
+  const testResult = lastTest?.profile === testedProfile && !serverChanged ? lastTest?.result : null;
   const keyWillBeRemoved = serverChanged && selectedProfile.hasApiKey;
 
   const policyMap = useMemo(() => {
@@ -312,7 +321,7 @@ export function AiSettingsSection({
           : 'Zero AI UI or network activity while disabled.',
       );
     } catch (err) {
-      setFormError(String(err));
+      setFormError(errorText(err));
     } finally {
       setTogglingEnabled(false);
     }
@@ -323,7 +332,7 @@ export function AiSettingsSection({
       await getApi().saveAiSettings({ ...settings, ...patch });
       await onRefreshAiState();
     } catch (err) {
-      setFormError(String(err));
+      setFormError(errorText(err));
     }
   };
 
@@ -341,14 +350,10 @@ export function AiSettingsSection({
       }
       onToast?.('healthy', `Saved AI profile "${saved.name}"`);
     } catch (err) {
-      const msg =
-        typeof err === 'object' && err && 'message' in err
-          ? String((err as { message: unknown }).message)
-          : String(err);
-      setFormError(msg);
+      setFormError(errorText(err));
     } finally {
       // Also after a failure, because part of the change may have been saved.
-      await onRefreshAiState().catch((err) => setFormError(String(err)));
+      await onRefreshAiState().catch((err) => setFormError(errorText(err)));
       // Only after the refresh: until then a new profile is not in the list and cannot be selected.
       if (saved) {
         const { id } = saved;
@@ -372,11 +377,7 @@ export function AiSettingsSection({
       await onRefreshAiState();
       onToast?.('healthy', 'API key stored in Windows Credential Manager');
     } catch (err) {
-      const msg =
-        typeof err === 'object' && err && 'message' in err
-          ? String((err as { message: unknown }).message)
-          : String(err);
-      setFormError(msg);
+      setFormError(errorText(err));
     } finally {
       setSavingKey(false);
     }
@@ -393,7 +394,7 @@ export function AiSettingsSection({
       await onRefreshAiState();
       onToast?.('info', 'API key removed from Windows Credential Manager');
     } catch (err) {
-      setFormError(String(err));
+      setFormError(errorText(err));
     } finally {
       setSavingKey(false);
     }
@@ -409,12 +410,11 @@ export function AiSettingsSection({
       setReplacingKey(false);
       setSelectedId('__new__');
       setDraft(emptyDraft('ollama'));
-      setTestResult(null);
       setModels([]);
       await onRefreshAiState();
       onToast?.('info', `Deleted AI profile "${selectedProfile.name}"`);
     } catch (err) {
-      setFormError(String(err));
+      setFormError(errorText(err));
     } finally {
       setDeletingProfile(false);
     }
@@ -433,21 +433,21 @@ export function AiSettingsSection({
           : res.note ?? `Discovered ${res.models.length} model(s) in ${res.durationMs}ms.`,
       );
     } catch (err) {
-      setModelsNote(String(err));
+      setModelsNote(errorText(err));
     } finally {
       setFetchingModels(false);
     }
   };
 
   const handleTestConnection = async () => {
-    if (!selectedProfile) return;
+    if (!selectedProfile || !testedProfile) return;
     setTesting(true);
-    setTestResult(null);
+    setLastTest(null);
     try {
-      const res = await getApi().testAiConnection(selectedProfile.id);
-      setTestResult(res);
+      const result = await getApi().testAiConnection(selectedProfile.id);
+      setLastTest({ profile: testedProfile, result });
     } catch (err) {
-      setFormError(String(err));
+      setFormError(errorText(err));
     } finally {
       setTesting(false);
     }
@@ -516,7 +516,6 @@ export function AiSettingsSection({
                       setDraft(profileToInput(p));
                       setTypedKey(null);
                       setReplacingKey(false);
-                      setTestResult(null);
                       setModels([]);
                       setFormError(null);
                     }}
@@ -539,7 +538,6 @@ export function AiSettingsSection({
                     setDraft(emptyDraft('ollama'));
                     setTypedKey(null);
                     setReplacingKey(false);
-                    setTestResult(null);
                     setModels([]);
                     setFormError(null);
                   }}
@@ -899,7 +897,8 @@ export function AiSettingsSection({
                     <button
                       type="button"
                       className="btn btn-ai"
-                      disabled={testing}
+                      disabled={testing || serverChanged}
+                      title={serverChanged ? 'Save the profile to test the new server' : undefined}
                       onClick={() => void handleTestConnection()}
                     >
                       <BrainCircuit size={14} aria-hidden="true" />
