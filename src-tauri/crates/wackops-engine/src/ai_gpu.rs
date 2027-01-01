@@ -117,7 +117,7 @@ fn describe_node(node: &GpuNode, lines: &mut Vec<String>) {
         node.status_label.clone(),
         node.model.clone().unwrap_or("GPU model unknown".into()),
     ];
-    facts.extend(node.gpu_count.map(|n| format!("{n} physical GPUs")));
+    facts.extend(node.gpu_count.map(|n| format!("physical GPUs: {n}")));
     facts.extend(node.memory_mib.map(|m| format!("{m} MiB memory per GPU")));
     facts.extend(node.driver_version.as_ref().map(|v| format!("driver {v}")));
     facts.extend(node.cuda_version.as_ref().map(|v| format!("CUDA {v}")));
@@ -278,7 +278,7 @@ mod tests {
             "  Runtime class: nvidia",
             "  Start, fetch the model files (storage): done, 30 s",
             "  Start, load the model, until the Pod is ready (main): failed, exit code 1",
-            "Node gpu-1: Ready, RTX 4090, 1 physical GPUs, 24564 MiB memory per GPU, driver 580.1",
+            "Node gpu-1: Ready, RTX 4090, physical GPUs: 1, 24564 MiB memory per GPU, driver 580.1",
             "  Sharing: time-slicing, Pods take turns on a GPU and its memory is not divided",
             "  nvidia.com/gpu (shares of a GPU): 4 offered to Pods, 1 held by Pods",
             "  Held by [Pod/chat-0] in ai: 1 x nvidia.com/gpu, Running",
