@@ -401,10 +401,10 @@ pub fn build_staged_prompt(
 fn build_system_prompt(task_kind: AiTaskKind, nonce: &str) -> String {
     let task_focus = match task_kind {
         AiTaskKind::DiagnoseIncident => {
-            "Correlate container states, Warning events, and logs to identify the most probable root cause(s), ordered by likelihood, and propose safe, minimal draft checks or patches."
+            "Correlate container states, Warning events, and logs. If they show a problem, identify the most probable root cause(s), ordered by likelihood, and propose safe, minimal draft checks or patches. If they show no problem, say so and do not suggest one."
         }
         AiTaskKind::AnalyzeLogs => {
-            "Analyze the deduplicated pod log lines to isolate the primary error chain, distinguish noise from root cause, and cite exact [Log L<seq>] tags."
+            "Explain what the deduplicated pod log lines show, citing exact [Log L<seq>] tags. If they contain errors, isolate the primary error chain and distinguish noise from root cause. If they contain none, say so, summarize normal activity, and do not suggest an error chain."
         }
         AiTaskKind::ExplainResource => {
             "Explain the Kubernetes resource or CRD spec, status, and operational risks clearly, citing exact [YAML <path>] fields."
@@ -432,8 +432,8 @@ fn build_system_prompt(task_kind: AiTaskKind, nonce: &str) -> String {
          TASK FOCUS:\n\
          {task_focus}\n\n\
          RESPONSE FORMAT:\n\
-         Respond in concise, well-structured Markdown with clear headings (Summary, Root Cause Hypotheses, Recommended Checks, and optional Proposed Draft YAML or diagnostic command fenced code blocks). \
-         If the caller requests JSON schema / json_object output, return a JSON object with fields: summary (string), rootCauseHypotheses (string[]), recommendedChecks (string[]), markdown (string), and optional drafts (array of {{kind: 'scale'|'restart'|'applyYamlPatch'|'createYaml'|'diagnosticExec', title, rationale, desiredReplicas?, yamlContent?, command?}})."
+         Respond in concise, well-structured Markdown with clear headings (Summary, Root Cause Hypotheses only if there is a problem, Recommended Checks, and optional Proposed Draft YAML or diagnostic command fenced code blocks). \
+         If the caller requests JSON schema / json_object output, return a JSON object with fields: summary (string), rootCauseHypotheses (string[], empty if there is no problem), recommendedChecks (string[]), markdown (string), and optional drafts (array of {{kind: 'scale'|'restart'|'applyYamlPatch'|'createYaml'|'diagnosticExec', title, rationale, desiredReplicas?, yamlContent?, command?}})."
     )
 }
 
@@ -961,6 +961,18 @@ fn extract_and_verify_citations(text: &str, index: &CitationIndex) -> Vec<AiCita
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnosis_and_log_prompts_allow_for_nothing_being_wrong() {
+        assert!(
+            build_system_prompt(AiTaskKind::AnalyzeLogs, "n")
+                .contains("If they contain none, say so")
+        );
+        assert!(
+            build_system_prompt(AiTaskKind::DiagnoseIncident, "n")
+                .contains("If they show no problem, say so")
+        );
+    }
 
     #[test]
     fn strips_ansi_nul_bidi_and_unicode_tag_characters() {

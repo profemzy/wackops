@@ -4573,6 +4573,36 @@ mod tests {
             .contains("hard-blocked from AI egress"));
         assert!(!manifest.attachments[0].redacted_preview.contains("whsec_"));
 
+        // The AI is told that usage was not read, not why it might be missing
+        let pods = engine
+            .list_resources(
+                &ctx_a,
+                gen1,
+                "pods",
+                Some("v1"),
+                &NamespaceScope::AllNamespaces,
+            )
+            .await;
+        let pod = pods.data.unwrap().remove(0).resource_ref;
+        let summary = engine
+            .prepare_ai_prompt(PrepareAiPromptRequest {
+                context_id: ctx_a.clone(),
+                generation: gen1,
+                task_kind: AiTaskKind::ExplainResource,
+                profile_id: Some(prof.id.clone()),
+                user_prompt: "Explain this resource".into(),
+                attachments: vec![AiAttachmentSpec::ResourceSummary { target: pod }],
+                disabled_attachment_ids: Vec::new(),
+                scrub_network_and_pii: None,
+            })
+            .await
+            .unwrap();
+        assert!(
+            summary.attachments[0]
+                .redacted_preview
+                .contains("Live CPU and memory usage was not read")
+        );
+
         // 4. Context switch purges staged manifests immediately
         let _ = engine.select_context(ctx_b.clone()).await;
         let send_after_switch = engine

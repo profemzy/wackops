@@ -505,7 +505,10 @@ impl IsakosoEngine {
                             }
                         }
                         if !detail.metrics_note.is_empty() {
-                            lines.push(format!("Negative Fact: {}", detail.metrics_note));
+                            lines.push(
+                                "Negative Fact: Live CPU and memory usage was not read. Whether the cluster provides it is unknown."
+                                    .into(),
+                            );
                         }
                         if detail.summary.resource_ref.kind == "Secret" {
                             lines.push(
