@@ -1,9 +1,9 @@
 use chrono::{Duration, Utc};
 use isakoso_domain::{
     ApiResourceDescriptor, AuthMode, ConditionSummary, ConfigRefTarget, ContainerSummary,
-    ContextId, ContextInfo, EventSummary, HealthStatus, HelmListResult, HelmReleaseSummary,
-    MaskedSecretKey, NamespaceScope, OwnerRefSummary, RbacVerdict, RequestState, ResourceDetail,
-    ResourceRef, ResourceSummary,
+    ContainerTermination, ContextId, ContextInfo, EventSummary, HealthStatus, HelmListResult,
+    HelmReleaseSummary, MaskedSecretKey, NamespaceScope, OwnerRefSummary, RbacVerdict,
+    RequestState, ResourceDetail, ResourceRef, ResourceSummary,
 };
 use isakoso_kube::client::standard_descriptors;
 use std::collections::BTreeMap;
@@ -269,6 +269,7 @@ impl DemoCluster {
             ready: true,
             state: "Running".into(),
             reason: None,
+            last_termination: None,
             restarts: 0,
             is_init: false,
             has_memory_limit: true,
@@ -312,6 +313,11 @@ impl DemoCluster {
             ready: false,
             state: "Waiting".into(),
             reason: Some("CrashLoopBackOff".into()),
+            last_termination: Some(ContainerTermination {
+                reason: Some("Error".into()),
+                exit_code: Some(1),
+                finished_at: Some((now - Duration::minutes(4)).to_rfc3339()),
+            }),
             restarts: 7,
             is_init: false,
             has_memory_limit: false,
@@ -349,6 +355,7 @@ impl DemoCluster {
             ready: true,
             state: "Running".into(),
             reason: None,
+            last_termination: None,
             restarts: 0,
             is_init: false,
             has_memory_limit: true,
@@ -388,6 +395,7 @@ impl DemoCluster {
             ready: true,
             state: "Running".into(),
             reason: None,
+            last_termination: None,
             restarts: 0,
             is_init: false,
             has_memory_limit: true,

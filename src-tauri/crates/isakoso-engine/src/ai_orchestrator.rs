@@ -490,6 +490,14 @@ impl IsakosoEngine {
                                     c.cpu_limit.as_deref().unwrap_or("-"),
                                     c.memory_limit.as_deref().unwrap_or("-"),
                                 ));
+                                if let Some(last) = &c.last_termination {
+                                    lines.push(format!(
+                                        "    previous run ended: reason={}, exitCode={}, at={}",
+                                        last.reason.as_deref().unwrap_or("-"),
+                                        last.exit_code.map_or("-".into(), |code| code.to_string()),
+                                        last.finished_at.as_deref().unwrap_or("-"),
+                                    ));
+                                }
                             }
                         }
                         if !detail.conditions.is_empty() {
@@ -661,9 +669,12 @@ impl IsakosoEngine {
                         lines.iter().map(|l| (l.seq, l.text.as_str())).collect();
                     let (formatted, seqs) = format_deduplicated_logs(&pairs, tail_cap);
                     let header = format!(
-                        "Pod logs: {namespace}/{pod_name} (container={}, previous={})\n",
+                        "Pod logs: {namespace}/{pod_name} (container={}, previous={})\n\
+                         These are the last {} of the {} lines loaded in the app, after its filters. The full log may hold more.\n",
                         container.as_deref().unwrap_or("default"),
-                        previous
+                        previous,
+                        pairs.len().min(tail_cap),
+                        pairs.len(),
                     );
                     att_inputs.push(ContextAttachmentInput {
                         id: format!("logs-{idx}"),

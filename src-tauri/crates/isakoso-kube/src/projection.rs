@@ -1,7 +1,8 @@
 use chrono::{DateTime, Utc};
 use isakoso_domain::{
-    ConditionSummary, ConfigRefTarget, ContainerSummary, ContextId, EventSummary, HealthStatus,
-    MaskedSecretKey, OwnerRefSummary, ResourceDetail, ResourceRef, ResourceSummary,
+    ConditionSummary, ConfigRefTarget, ContainerSummary, ContainerTermination, ContextId,
+    EventSummary, HealthStatus, MaskedSecretKey, OwnerRefSummary, ResourceDetail, ResourceRef,
+    ResourceSummary,
 };
 use kube::api::DynamicObject;
 use serde_json::{Value, json};
@@ -334,6 +335,7 @@ pub fn project_dynamic_object(
                             ready,
                             state: state_str,
                             reason,
+                            last_termination: extract_last_termination(cs),
                             restarts: rc,
                             is_init,
                             has_memory_limit: meta.is_some_and(|m| m.has_mem_lim),
@@ -358,6 +360,7 @@ pub fn project_dynamic_object(
                         ready: false,
                         state: phase.to_string(),
                         reason: None,
+                        last_termination: None,
                         restarts: 0,
                         is_init: meta.is_init,
                         has_memory_limit: meta.has_mem_lim,
@@ -1465,6 +1468,16 @@ fn extract_container_state(cs: &Value) -> (String, Option<String>) {
     ("Unknown".to_string(), None)
 }
 
+fn extract_last_termination(cs: &Value) -> Option<ContainerTermination> {
+    let last = cs.pointer("/lastState/terminated")?;
+    let text = |field| last.get(field).and_then(Value::as_str).map(String::from);
+    Some(ContainerTermination {
+        reason: text("reason"),
+        exit_code: last.get("exitCode").and_then(Value::as_i64),
+        finished_at: text("finishedAt"),
+    })
+}
+
 fn str_at<'a>(val: &'a Value, path: &[&str]) -> Option<&'a str> {
     let mut curr = val;
     for p in path {
@@ -1636,6 +1649,10 @@ mod tests {
         let p_rec = project_dynamic_object(&ContextId::new("live"), "v1", "Pod", "pods", &recovered);
         assert_eq!(p_rec.status_label, "Running");
         assert_eq!(p_rec.health, HealthStatus::Healthy);
+        // but its last termination must still be reported
+        let last = p_rec.containers[0].last_termination.as_ref().unwrap();
+        assert_eq!(last.reason.as_deref(), Some("OOMKilled"));
+        assert_eq!(last.exit_code, Some(137));
     }
 
     #[test]

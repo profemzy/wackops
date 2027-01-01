@@ -4583,7 +4583,25 @@ mod tests {
                 &NamespaceScope::AllNamespaces,
             )
             .await;
-        let pod = pods.data.unwrap().remove(0).resource_ref;
+        let pod = pods
+            .data
+            .unwrap()
+            .into_iter()
+            .find(|p| p.status_label == "CrashLoopBackOff")
+            .unwrap()
+            .resource_ref;
+        let log_line = |seq, text: &str| isakoso_domain::LogLine {
+            seq,
+            timestamp: None,
+            text: text.into(),
+        };
+        let logs = AiAttachmentSpec::PodLogs {
+            namespace: "payments".into(),
+            pod_name: pod.name.clone(),
+            container: None,
+            previous: true,
+            lines: vec![log_line(1, "starting"), log_line(2, "ready")],
+        };
         let summary = engine
             .prepare_ai_prompt(PrepareAiPromptRequest {
                 context_id: ctx_a.clone(),
@@ -4591,7 +4609,7 @@ mod tests {
                 task_kind: AiTaskKind::ExplainResource,
                 profile_id: Some(prof.id.clone()),
                 user_prompt: "Explain this resource".into(),
-                attachments: vec![AiAttachmentSpec::ResourceSummary { target: pod }],
+                attachments: vec![AiAttachmentSpec::ResourceSummary { target: pod }, logs],
                 disabled_attachment_ids: Vec::new(),
                 scrub_network_and_pii: None,
             })
@@ -4601,6 +4619,17 @@ mod tests {
             summary.attachments[0]
                 .redacted_preview
                 .contains("Live CPU and memory usage was not read")
+        );
+        // It also learns how a container's previous run ended, and that logs are only a part
+        assert!(
+            summary.attachments[0]
+                .redacted_preview
+                .contains("previous run ended: reason=Error, exitCode=1")
+        );
+        assert!(
+            summary.attachments[1]
+                .redacted_preview
+                .contains("the last 2 of the 2 lines loaded in the app")
         );
 
         // 4. Context switch purges staged manifests immediately

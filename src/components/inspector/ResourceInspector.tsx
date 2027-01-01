@@ -48,7 +48,7 @@ import type {
   ResourceDetail,
   ResourceRef,
 } from '@/types/ipc';
-import { detectGitOpsOwner, formatAge } from '@/types/ipc';
+import { detectGitOpsOwner, formatAge, formatUtcTimestamp } from '@/types/ipc';
 
 export type InspectorTab = 'overview' | 'yaml' | 'events' | 'logs' | 'debug' | 'actions' | 'ai';
 export type InspectorDock = 'right' | 'bottom';
@@ -953,6 +953,21 @@ export function ResourceInspector({
                             <span>CPU: {cpuSpec}</span>
                             <span>Mem: {memSpec}</span>
                           </div>
+                          {c.lastTermination && (
+                            <div
+                              style={{
+                                fontSize: '0.76rem',
+                                marginTop: 5,
+                                color: c.lastTermination.exitCode === 0
+                                  ? 'var(--isakoso-ink-muted)'
+                                  : 'var(--isakoso-warning-text)',
+                              }}
+                            >
+                              Previous run ended: {c.lastTermination.reason ?? 'Unknown reason'}
+                              {c.lastTermination.exitCode !== null && ` (exit code ${c.lastTermination.exitCode})`}
+                              {c.lastTermination.finishedAt && `, ${formatUtcTimestamp(c.lastTermination.finishedAt)}`}
+                            </div>
+                          )}
                         </div>
                       );
                     })}

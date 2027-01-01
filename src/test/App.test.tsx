@@ -579,6 +579,27 @@ describe('Ìṣàkóso UI truthfulness and safety invariants', () => {
     expect(screen.getByRole('button', { name: /^Run$/i })).not.toBeDisabled();
   });
 
+  it('shows how the previous run of a running container ended', async () => {
+    const base = buildMockApi({ offline: false });
+    const { getResourceDetail } = base;
+    base.getResourceDetail = async (target, generation) => {
+      const response = await getResourceDetail(target, generation);
+      const summary = response.data!.summary;
+      const lastTermination = { reason: 'OOMKilled', exitCode: 137, finishedAt: '2026-01-02T00:00:00Z' };
+      const containers = summary.containers.map((c) => ({ ...c, lastTermination }));
+      return { ...response, data: { ...response.data!, summary: { ...summary, containers } } };
+    };
+    setApiClientForTesting(base);
+    render(<App />);
+
+    const nav = within(await screen.findByRole('navigation', { name: 'Primary' }));
+    fireEvent.click(nav.getByRole('button', { name: /^Pods\b/i }));
+    fireEvent.click(await screen.findByText('checkout-api-0'));
+    expect(
+      await screen.findByText('Previous run ended: OOMKilled (exit code 137), 2026-01-02 00:00:00 UTC'),
+    ).toBeInTheDocument();
+  });
+
   it('offers a fresh preview after a change fails, and applies only that one', async () => {
     const api = buildMockApi({ offline: false });
     const mockPreview = api.previewMutation;

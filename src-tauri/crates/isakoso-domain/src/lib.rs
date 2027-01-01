@@ -273,6 +273,15 @@ pub struct OwnerRefSummary {
     pub uid: String,
 }
 
+/// How a container's previous run ended.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContainerTermination {
+    pub reason: Option<String>,
+    pub exit_code: Option<i64>,
+    pub finished_at: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ContainerSummary {
@@ -281,6 +290,8 @@ pub struct ContainerSummary {
     pub ready: bool,
     pub state: String,
     pub reason: Option<String>,
+    #[serde(default)]
+    pub last_termination: Option<ContainerTermination>,
     pub restarts: i32,
     pub is_init: bool,
     pub has_memory_limit: bool,

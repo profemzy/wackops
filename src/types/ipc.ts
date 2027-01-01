@@ -102,12 +102,20 @@ export interface OwnerRefSummary {
   uid: string;
 }
 
+/** How a container's previous run ended. */
+export interface ContainerTermination {
+  reason: string | null;
+  exitCode: number | null;
+  finishedAt: string | null;
+}
+
 export interface ContainerSummary {
   name: string;
   image: string;
   ready: boolean;
   state: string;
   reason: string | null;
+  lastTermination?: ContainerTermination | null;
   restarts: number;
   isInit: boolean;
   hasMemoryLimit: boolean;
