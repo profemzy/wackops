@@ -5293,6 +5293,9 @@ mod tests {
         let text = |i: usize| check.attachments[i].redacted_preview.as_str();
         assert!(text(0).starts_with("Scope: All namespaces\nKubernetes: v"));
         assert!(text(0).contains("\nNodes: ") && !text(0).contains("could not be read"));
+        for attachment in &check.attachments {
+            assert!(!attachment.redacted_preview.contains("[REDACTED"));
+        }
         assert!(
             text(1).starts_with("Found: ") && text(1).contains("\nActive now:\n- [Critical] [")
         );
