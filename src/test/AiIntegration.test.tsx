@@ -90,6 +90,7 @@ function buildMinimalMockApi(overrides: Partial<WackOpsApi> = {}): WackOpsApi {
   return {
     setZoomLevel: async (z) => z,
     getStartupMetrics: async () => 50,
+    getStorageProblem: async () => null,
     listContexts: async () => [ctx],
     enableDemoMode: async () => [ctx],
     setDemoOffline: async () => ctx,

@@ -29,8 +29,8 @@ use wackops_domain::{
     HomeOverview, IncidentFinding, IncidentReport, LogBatch, LogLine, MutationKind,
     MutationRequest, NamespaceScope, PortForwardInfo, ProjectDefinition, RbacCheckRequest,
     RbacCheckResult, RbacVerdict, RequestState, ResourceDetail, ResourceRef, ResourceSummary,
-    ScopedResponse, SearchResultItem, SemanticDiffLine, UnreadSource, UserPreferences,
-    WriteModeState,
+    ScopedResponse, SearchResultItem, SemanticDiffLine, StorageProblem, UnreadSource,
+    UserPreferences, WriteModeState,
 };
 use wackops_graph::{analyze_incidents, build_dependency_graph};
 use wackops_kube::KubeError;
@@ -104,6 +104,7 @@ struct CachedPreviewEntry {
 pub struct WackOpsEngine {
     app_version: String,
     pub(crate) storage: Arc<AppStorage>,
+    storage_problem: Option<StorageProblem>,
     pub(crate) diagnostics: Arc<DiagnosticsStore>,
     kubeconfig_sources: RwLock<Vec<String>>,
     pub(crate) contexts: RwLock<HashMap<ContextId, ContextRuntime>>,
@@ -137,6 +138,8 @@ impl WackOpsEngine {
         };
         let opened =
             AppStorage::open_or_import(&paths.data_dir, &paths.legacy_data_dir, &import_key);
+        let database = AppStorage::file_to_open(&paths.data_dir, &paths.legacy_data_dir);
+        let mut storage_problem = None;
         let diagnostics = DiagnosticsStore::new(paths);
         diagnostics.record(
             "INFO",
@@ -162,12 +165,17 @@ impl WackOpsEngine {
                         "Could not open the database, so nothing is saved in this session: {err}"
                     ),
                 );
+                storage_problem = Some(StorageProblem {
+                    reason: err.to_string(),
+                    database_path: database.display().to_string(),
+                });
                 AppStorage::open_in_memory().expect("in-memory SQLite")
             }
         };
         Self {
             app_version: app_version.into(),
             storage: Arc::new(storage),
+            storage_problem,
             diagnostics: Arc::new(diagnostics),
             kubeconfig_sources: RwLock::new(Vec::new()),
             contexts: RwLock::new(HashMap::new()),
@@ -183,6 +191,10 @@ impl WackOpsEngine {
             staged_manifests: RwLock::new(HashMap::new()),
             ai_streams: Arc::new(RwLock::new(HashMap::new())),
         }
+    }
+
+    pub fn storage_problem(&self) -> Option<StorageProblem> {
+        self.storage_problem.clone()
     }
 
     pub fn log_warning(&self, component: &str, message: &str) {
@@ -5077,6 +5089,37 @@ mod tests {
         let key = "sk-this-server-1234".to_string();
         engine.set_ai_profile_secret("p", key).await.unwrap();
         assert!(engine.ai_profile_with_key("p").await.unwrap().1.is_some());
+    }
+
+    #[test]
+    fn a_database_that_cannot_be_opened_is_reported() {
+        let root = std::env::temp_dir().join(format!("wackops-test-{}", Uuid::new_v4()));
+        let paths = AppPaths::from_root(&root);
+        let start = || {
+            let secrets = Arc::new(InMemorySecretStore::new());
+            WackOpsEngine::new_with_secret_store("test", paths.clone(), secrets)
+        };
+        assert!(start().storage_problem().is_none());
+
+        let database = paths.data_dir.join("wackops.db");
+        std::fs::write(&database, vec![b'x'; 4096]).unwrap();
+        let problem = start().storage_problem().unwrap();
+        assert_eq!(problem.database_path, database.display().to_string());
+        assert!(
+            problem.reason.contains("not a database"),
+            "{}",
+            problem.reason
+        );
+
+        std::fs::create_dir_all(&paths.legacy_data_dir).unwrap();
+        let legacy = paths.legacy_data_dir.join("isakoso.db");
+        std::fs::rename(&database, &legacy).unwrap();
+        let problem = start().storage_problem().unwrap();
+        assert_eq!(problem.database_path, legacy.display().to_string());
+
+        std::fs::remove_file(&legacy).unwrap();
+        assert!(start().storage_problem().is_none());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]

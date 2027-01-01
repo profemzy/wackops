@@ -140,6 +140,7 @@ function buildMockApi(options?: { offline?: boolean }): WackOpsApi {
       return currentZoom;
     },
     getStartupMetrics: async () => 120,
+    getStorageProblem: async () => null,
     listContexts: async () => [ctx],
     enableDemoMode: async () => [ctx],
     setDemoOffline: async () => ctx,
@@ -524,6 +525,24 @@ describe('WackOps UI truthfulness and safety invariants', () => {
     // A later choice wins over the old one
     render(<App />);
     expect(await screen.findByRole('button', { name: /Fold sidebar/i })).toBeInTheDocument();
+  });
+
+  it('says in every view that nothing is saved if the database cannot be opened', async () => {
+    const api = buildMockApi({ offline: false });
+    api.getStorageProblem = async () => ({ reason: 'file is not a database', databasePath: 'C:\\data\\wackops.db' });
+    setApiClientForTesting(api);
+    render(<App />);
+    expect(await screen.findByText('Nothing is saved in this session.')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /^Settings/ }));
+    fireEvent.change(await screen.findByLabelText(/Additional kubeconfig file paths/i), {
+      target: { value: '/other/kubeconfig' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Save preferences/i }));
+    expect(await screen.findByText('Preferences changed for this session only')).toBeInTheDocument();
+    expect(screen.queryByText('Preferences saved')).not.toBeInTheDocument();
+    expect(screen.getByText('C:\\data\\wackops.db')).toBeInTheDocument();
+    expect(screen.getByText('file is not a database')).toBeInTheDocument();
+    expect(screen.getByText(/Do not delete or move the database/)).toBeInTheDocument();
   });
 
   it('shows Access denied on Helm 403 instead of a misleading 0 releases', async () => {

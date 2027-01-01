@@ -69,6 +69,16 @@ impl AppStorage {
         Ok((Self::open(data_dir)?, imported))
     }
 
+    /// The file that `open_or_import` reads first.
+    pub fn file_to_open(data_dir: &Path, legacy_data_dir: &Path) -> PathBuf {
+        let (current, legacy) = (data_dir.join(DB_FILE), legacy_data_dir.join(LEGACY_DB_FILE));
+        if !current.exists() && legacy.exists() {
+            legacy
+        } else {
+            current
+        }
+    }
+
     fn import(
         legacy: &Path,
         db_path: &Path,

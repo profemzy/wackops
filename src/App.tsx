@@ -72,6 +72,7 @@ import type {
   ResourceRef,
   SearchResultItem,
   TypedEdge,
+  StorageProblem,
   UserPreferences,
   WriteModeState,
 } from '@/types/ipc';
@@ -198,6 +199,7 @@ export function App() {
   );
   const [systemTheme, setSystemTheme] = useState<'light' | 'dark'>(() => resolveBrowserSystemTheme());
   const [liveAnnouncement, setLiveAnnouncement] = useState('');
+  const [storageProblem, setStorageProblem] = useState<StorageProblem | null>(null);
 
   // Transient UI state
   const [contextMenuOpen, setContextMenuOpen] = useState(false);
@@ -660,6 +662,9 @@ export function App() {
   useEffect(() => {
     if (bootstrappedRef.current) return;
     bootstrappedRef.current = true;
+    void getApi()
+      .getStorageProblem()
+      .then(setStorageProblem, () => {});
     (async () => {
       try {
         const [prefs, ctxList] = await Promise.all([
@@ -1523,6 +1528,18 @@ export function App() {
           }`}
         >
           <main id="main-content" className="main-pane" tabIndex={-1}>
+            {storageProblem && (
+              <div className="state-banner danger storage-problem" role="alert">
+                <div>
+                  <strong>Nothing is saved in this session.</strong> WackOps could not open or copy its database, so
+                  changes to settings, Projects and AI profiles, and new Session Activity, are lost when you close it.
+                  Close other WackOps and Isakoso windows, check that the disk is not full, and restart WackOps. Do not
+                  delete or move the database, because it may still hold your data.
+                  <div className="mono">{storageProblem.databasePath}</div>
+                  <div className="mono">{storageProblem.reason}</div>
+                </div>
+              </div>
+            )}
             {route === 'home' && (
               <HomeView
                 context={activeContext}
@@ -1691,7 +1708,11 @@ export function App() {
                   setSelectedResource((current) =>
                     reloaded.some((c) => c.id === current?.contextId) ? current : null,
                   );
-                  addToast('healthy', 'Preferences saved');
+                  if (storageProblem) {
+                    addToast('warning', 'Preferences changed for this session only');
+                  } else {
+                    addToast('healthy', 'Preferences saved');
+                  }
                 }}
                 onEnableDemo={handleEnableDemo}
                 onToggleDemoOffline={handleToggleDemoOffline}
