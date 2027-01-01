@@ -33,6 +33,7 @@ function workload(name: string, changes: Partial<GpuWorkload> = {}): GpuWorkload
     statusLabel: 'Ready',
     server: 'vLLM',
     loadFailure: null,
+    gitopsOwner: null,
     pods: { total: 1, ready: 1, gpus: 1, nodes: ['gpu-1'], runtimeClass: null, start: [] },
     ...changes,
   };
@@ -151,6 +152,15 @@ describe('GPU & AI view', () => {
     expect(await card('AI services ready')).toHaveTextContent('1 / 2');
     fireEvent.click(screen.getByText('embeddings'));
     expect(onSelectResource).toHaveBeenCalledWith(expect.objectContaining({ name: 'embeddings' }));
+  });
+
+  it('names the tool that can undo a live change of a workload', async () => {
+    const owner = { tool: 'Argo CD', app: 'models', appNamespace: null, createdFrom: null, usesHelm: false };
+    show({ ...empty, workloads: [workload('chat', { gitopsOwner: owner }), workload('embeddings')] });
+    const owned = (await screen.findByText('chat')).closest('tr')!;
+    expect(owned).toHaveTextContent('Managed by Argo CD: models');
+    expect(within(owned).getByTitle(/^Managed by Argo CD: models\. Argo CD can undo a live change/)).toBeInTheDocument();
+    expect(screen.getByText('embeddings').closest('tr')).not.toHaveTextContent('Managed by');
   });
 
   it('does not offer free GPUs of a node that takes no new Pods', async () => {

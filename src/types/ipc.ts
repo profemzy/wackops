@@ -641,6 +641,7 @@ export interface GpuWorkload {
   statusLabel: string;
   server: string | null;
   loadFailure: string | null;
+  gitopsOwner: GitOpsOwner | null;
   /** `null` if the Pods could not be read. */
   pods: WorkloadPods | null;
 }

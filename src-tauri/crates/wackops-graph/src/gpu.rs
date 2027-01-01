@@ -487,6 +487,7 @@ fn service_row(service: &ResourceSummary, pods: Option<&[ResourceSummary]>) -> G
             .flatten()
             .find_map(|(_, facts)| facts.server.clone()),
         load_failure,
+        gitops_owner: service.gitops_owner(),
         pods: own.map(|own| summarize_pods(&own)),
     }
 }
@@ -533,6 +534,7 @@ fn pod_row(pod: &ResourceSummary, facts: &PodGpuFacts) -> GpuWorkload {
         status_label: pod.status_label.clone(),
         server: facts.server.clone(),
         load_failure: None,
+        gitops_owner: pod.gitops_owner(),
         pods: Some(summarize_pods(&[(pod, facts)])),
     }
 }
