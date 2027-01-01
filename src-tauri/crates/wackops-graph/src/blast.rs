@@ -67,8 +67,8 @@ pub fn blast_radius(target: &ResourceRef, change: Change, all: &[Object]) -> Bla
         radius.fact("Kubernetes does not delete the Pods of this Job.");
         match radius.owned.iter().filter(|o| is_running(o)).count() {
             0 => {}
-            1 => radius.fact("1 Pod keeps running."),
-            count => radius.fact(format!("{count} Pods keep running.")),
+            1 => radius.fact("1 Pod has not ended and stays."),
+            count => radius.fact(format!("{count} Pods have not ended and stay.")),
         }
         return radius.result;
     }
@@ -966,11 +966,11 @@ mod tests {
 
         all.push(owned(pod("train-y"), &job));
         let (facts, effects) = run(&all, "Job", "train", Change::Delete);
-        assert_eq!(facts, [owner, leaves, "1 Pod keeps running."]);
+        assert_eq!(facts, [owner, leaves, "1 Pod has not ended and stays."]);
         assert!(effects.is_empty(), "{effects:?}");
         all.push(owned(pod("train-z"), &job));
         let (facts, _) = run(&all, "Job", "train", Change::Delete);
-        assert_eq!(facts[2], "2 Pods keep running.");
+        assert_eq!(facts[2], "2 Pods have not ended and stay.");
     }
 
     #[test]

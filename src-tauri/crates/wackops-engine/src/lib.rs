@@ -4034,6 +4034,11 @@ mod tests {
             });
             found.unwrap().resource_ref.clone()
         };
+        for demo in engine.demo_clusters.read().await.values() {
+            let mut owned = demo.resources.iter().filter(|r| !r.owner_refs.is_empty());
+            let missing = owned.find(|r| r.relations.controller.is_none());
+            assert!(missing.is_none(), "{missing:?}");
+        }
         let mut request = MutationRequest {
             context_id,
             target,

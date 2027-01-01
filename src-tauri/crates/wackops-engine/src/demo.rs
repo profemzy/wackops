@@ -1051,7 +1051,7 @@ fn gpu_resources(ctx_id: &ContextId, now: DateTime<Utc>) -> Vec<ResourceSummary>
                 "metadata": {
                     "name": "nvidia-device-plugin-daemonset-q8vmd", "namespace": "monitoring", "uid": "demo-ai-device-plugin",
                     "creationTimestamp": ago(42 * 86_400), "resourceVersion": "1001",
-                    "ownerReferences": [{ "apiVersion": "apps/v1", "kind": "DaemonSet", "name": "nvidia-device-plugin-daemonset", "uid": "demo-ds-device-plugin" }]
+                    "ownerReferences": [{ "apiVersion": "apps/v1", "kind": "DaemonSet", "name": "nvidia-device-plugin-daemonset", "uid": "demo-ds-device-plugin", "controller": true }]
                 },
                 "spec": { "nodeName": "k8s-gpu-01", "containers": [{ "name": "plugin", "image": "nvcr.io/nvidia/k8s-device-plugin:v0.18.0",
                     "resources": { "requests": { "cpu": "50m" }, "limits": { "memory": "128Mi" } } }] },
@@ -1069,7 +1069,7 @@ fn gpu_resources(ctx_id: &ContextId, now: DateTime<Utc>) -> Vec<ResourceSummary>
                 "metadata": {
                     "name": "nvidia-dcgm-exporter-7c2lx", "namespace": "monitoring", "uid": "demo-ai-dcgm-exporter",
                     "creationTimestamp": ago(42 * 86_400), "resourceVersion": "1001",
-                    "ownerReferences": [{ "apiVersion": "apps/v1", "kind": "DaemonSet", "name": "nvidia-dcgm-exporter", "uid": "demo-ds-dcgm-exporter" }]
+                    "ownerReferences": [{ "apiVersion": "apps/v1", "kind": "DaemonSet", "name": "nvidia-dcgm-exporter", "uid": "demo-ds-dcgm-exporter", "controller": true }]
                 },
                 "spec": { "nodeName": "k8s-gpu-01", "containers": [{ "name": "exporter", "image": "nvcr.io/nvidia/k8s/dcgm-exporter:4.7.0-4.9.0-distroless",
                     "resources": { "requests": { "cpu": "50m" }, "limits": { "memory": "128Mi" } } }] },
