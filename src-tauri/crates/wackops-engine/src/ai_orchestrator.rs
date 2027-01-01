@@ -304,7 +304,7 @@ impl WackOpsEngine {
 
     /// The profile and key are stored apart. If the profile changes while they are read, the key may
     /// belong to another server than the address.
-    async fn ai_profile_with_key(
+    pub(crate) async fn ai_profile_with_key(
         &self,
         profile_id: &str,
     ) -> Result<(AiProviderProfile, Option<ApiKeySecret>), ErrorDetail> {
@@ -330,6 +330,8 @@ impl WackOpsEngine {
                 Some("Try again.".into()),
             ));
         }
+        // A key that is not recorded may have been left behind for another server
+        let secret = secret.filter(|_| profile.has_api_key);
         Ok((profile, secret))
     }
 

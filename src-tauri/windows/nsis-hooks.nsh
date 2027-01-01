@@ -1,6 +1,6 @@
-; Ìṣàkóso NSIS installer hooks (UTF-8)
-; Preserves per-user installation under %LOCALAPPDATA% with Unicode Start Menu naming.
-; Standard uninstall preserves %APPDATA%\Isakoso and %LOCALAPPDATA%\Isakoso unless explicitly purged.
+; WackOps NSIS installer hooks
+; Preserves per-user installation under %LOCALAPPDATA%.
+; Standard uninstall preserves %APPDATA%\WackOps and %LOCALAPPDATA%\WackOps unless explicitly purged.
 
 !macro NSIS_HOOK_PREINSTALL
 !macroend

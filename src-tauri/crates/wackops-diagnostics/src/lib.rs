@@ -896,6 +896,8 @@ pub fn redact_json_value(value: &Value) -> Value {
 #[derive(Debug, Clone)]
 pub struct AppPaths {
     pub data_dir: PathBuf,
+    /// Where the data was before the product was renamed.
+    pub legacy_data_dir: PathBuf,
     pub cache_dir: PathBuf,
     pub log_dir: PathBuf,
 }
@@ -903,19 +905,21 @@ pub struct AppPaths {
 impl AppPaths {
     pub fn resolve() -> Self {
         if let Some(base) = BaseDirs::new() {
-            let data_dir = base.config_dir().join("Isakoso");
-            let local = base.data_local_dir().join("Isakoso");
+            let data_dir = base.config_dir().join("WackOps");
+            let local = base.data_local_dir().join("WackOps");
             let cache_dir = local.join("cache");
             let log_dir = local.join("logs");
             Self {
                 data_dir,
+                legacy_data_dir: base.config_dir().join("Isakoso"),
                 cache_dir,
                 log_dir,
             }
         } else {
-            let fallback = std::env::temp_dir().join("Isakoso");
+            let fallback = std::env::temp_dir().join("WackOps");
             Self {
                 data_dir: fallback.join("data"),
+                legacy_data_dir: std::env::temp_dir().join("Isakoso").join("data"),
                 cache_dir: fallback.join("cache"),
                 log_dir: fallback.join("logs"),
             }
@@ -925,6 +929,7 @@ impl AppPaths {
     pub fn from_root(root: &Path) -> Self {
         Self {
             data_dir: root.join("roaming"),
+            legacy_data_dir: root.join("legacy-roaming"),
             cache_dir: root.join("local").join("cache"),
             log_dir: root.join("local").join("logs"),
         }
@@ -972,11 +977,11 @@ impl DiagnosticsStore {
             }
             guard.push_back(line.clone());
 
-            let log_file = self.paths.log_dir.join("isakoso.log");
+            let log_file = self.paths.log_dir.join("wackops.log");
             if let Ok(meta) = fs::metadata(&log_file)
                 && meta.len() > MAX_LOG_FILE_BYTES
             {
-                let rotated = self.paths.log_dir.join("isakoso.log.1");
+                let rotated = self.paths.log_dir.join("wackops.log.1");
                 let _ = fs::rename(&log_file, rotated);
             }
 
@@ -1000,7 +1005,7 @@ impl DiagnosticsStore {
         active_contexts: usize,
     ) -> DiagnosticsReport {
         DiagnosticsReport {
-            app_name: "Ìṣàkóso - Management / Operations".to_string(),
+            app_name: "WackOps".to_string(),
             app_version: app_version.to_string(),
             os_info: format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
             kubectl_dependency_required: false,

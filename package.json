@@ -1,8 +1,8 @@
 {
-  "name": "isakoso",
+  "name": "wackops",
   "private": true,
   "version": "0.1.0",
-  "description": "Ìṣàkóso - Management / Operations: native Windows Kubernetes operations desktop application",
+  "description": "WackOps by InfoTitans - Native Rust Kubernetes operations workbench for Windows, with read-only-by-default guarded writes and optional private BYO-AI",
   "type": "module",
   "scripts": {
     "dev": "vite",

@@ -2,7 +2,7 @@
 
 ## 1. Purpose and Scope
 
-This document defines the performance budgets, measurement harness design, Tauri 2 security boundaries, Windows 11 desktop integration standards, NSIS per-user installer configuration, WebView2 distribution strategy, and code-signing policy for Ìṣàkóso - Management / Operations.
+This document defines the performance budgets, measurement harness design, Tauri 2 security boundaries, Windows 11 desktop integration standards, NSIS per-user installer configuration, WebView2 distribution strategy, and code-signing policy for WackOps - Kubernetes & AI Operations.
 Every release candidate targeting `x86_64-pc-windows-msvc` must satisfy the hard gates in this specification before publication.
 All specifications in this document apply to `0.1.0` and subsequent minor releases unless superseded by an updated Architecture Decision Record.
 
@@ -26,7 +26,7 @@ Debug builds are never eligible for budget sign-off because unoptimized Rust sym
 
 ## 3. Performance Budgets
 
-The table below defines the release-blocking performance budgets for Ìṣàkóso.
+The table below defines the release-blocking performance budgets for WackOps.
 
 | Category | Metric | Budget Target | Gate Type | Primary Owner |
 | --- | --- | --- | --- | --- |
@@ -45,7 +45,7 @@ The table below defines the release-blocking performance budgets for Ìṣàkós
 | Memory | Idle private working set (full process tree) | <= 200 MB | Hard | Rust + WebView2 |
 | Memory | Private working set after loading 5,000 resources | <= 350 MB | Hard | Rust + WebView2 |
 | CPU | Idle CPU utilization (60 s average) | <= 1.0% | Hard | Rust + WebView2 |
-| Packaging | Base NSIS installer (`Isakoso-Setup-0.1.0-x64.exe`) | <= 25 MB (26,214,400 bytes) | Hard | Release Packaging |
+| Packaging | Base NSIS installer (`WackOps-Setup-0.1.0-x64.exe`) | <= 25 MB (26,214,400 bytes) | Hard | Release Packaging |
 
 ## 4. Measurement Methodology and Harness Design
 
@@ -59,7 +59,7 @@ Startup latency is measured from native OS process entry to the first interactiv
 2. Defer non-critical background discovery (provider polling, telemetry hydration, secondary caches) until after the initial shell paints.
 3. Expose the Rust start offset over a minimal startup IPC command or window initialization payload.
 4. On the frontend, fire a completion marker inside the first `requestAnimationFrame` callback after the application shell mounts and input handlers attach.
-5. Cold launch protocol: point `WEBVIEW2_USER_DATA_FOLDER` to a fresh empty temporary directory (`%TEMP%\isakoso-bench-cold-<run>`), run 5 independent launches with a 5-second cooldown between runs, and gate on both median and `p95 <= 2.0 s`.
+5. Cold launch protocol: point `WEBVIEW2_USER_DATA_FOLDER` to a fresh empty temporary directory (`%TEMP%\wackops-bench-cold-<run>`), run 5 independent launches with a 5-second cooldown between runs, and gate on both median and `p95 <= 2.0 s`.
 6. Warm launch protocol: populate a reusable profile directory with 1 unmeasured warm-up launch, then execute 10 consecutive launches and gate on both median and `p95 <= 1.0 s`.
 
 ### 4.2 Main-Thread Responsiveness and Long Tasks
@@ -83,7 +83,7 @@ The table harness uses a deterministic seeded generator producing 10,000 realist
 
 ### 4.4 Command Palette (10,000 Indexed Entries)
 
-The command palette harness seeds an index of 10,000 entries spanning commands, resources, workspaces, views, and operational shortcuts, including Unicode names such as `Ìṣàkóso`.
+The command palette harness seeds an index of 10,000 entries spanning commands, resources, workspaces, views, and operational shortcuts, including names with non-ASCII characters.
 
 1. Execute 100 deterministic queries spanning 1-character prefixes, 3-character abbreviations, 8-character substrings, fuzzy typo patterns, and diacritic-sensitive and diacritic-folded queries.
 2. Measure end-to-end latency from keystroke event timestamp to rendered result list update.
@@ -113,7 +113,7 @@ The topology harness validates rendering smoothness and thread isolation on a se
 
 Memory and CPU measurements must cover the entire application process tree, never just the Rust executable in isolation.
 
-1. Enumerate the root `isakoso.exe` PID and all descendant `msedgewebview2.exe` processes (browser, renderer, GPU, network, and utility processes) belonging to the Ìṣàkóso user data directory.
+1. Enumerate the root `wackops.exe` PID and all descendant `msedgewebview2.exe` processes (browser, renderer, GPU, network, and utility processes) belonging to the WackOps user data directory.
 2. Sample `Working Set - Private` across the full process tree and sum all members.
 3. Idle budget test: launch the release build, wait 30 seconds for initial JIT and WebView2 settle, then sample memory and CPU once per second for 60 seconds with no user input.
 4. Assert idle private working set `<= 200 MB` and 60-second mean CPU utilization `<= 1.0%` (total process-tree CPU time divided by wall-clock duration and logical processor count).
@@ -121,7 +121,7 @@ Memory and CPU measurements must cover the entire application process tree, neve
 
 ## 5. Tauri 2 Security Architecture and Capabilities
 
-Ìṣàkóso operates as a local desktop control plane and therefore enforces strict least-privilege isolation between the WebView frontend and the Rust native backend.
+WackOps operates as a local desktop control plane and therefore enforces strict least-privilege isolation between the WebView frontend and the Rust native backend.
 
 ### 5.1 Minimum-Privilege Capabilities
 
@@ -156,37 +156,41 @@ Policy requirements:
 
 ## 6. Windows 11 Desktop Integration and NSIS Per-User Installer
 
-Ìṣàkóso targets native, frictionless installation for standard Windows 11 users without administrator rights.
+WackOps targets native, frictionless installation for standard Windows 11 users without administrator rights.
 
 ### 6.1 Application Identity and Filesystem Layout
 
 | Attribute | Value |
 | --- | --- |
-| Display Name (Unicode) | `Ìṣàkóso` |
-| Subtitle | `Management / Operations` |
-| ASCII Slug | `isakoso` |
-| Executable Name | `isakoso.exe` |
-| Installer Filename | `Isakoso-Setup-<version>-x64.exe` (for example `Isakoso-Setup-0.1.0-x64.exe`) |
-| Bundle Identifier | `app.isakoso.desktop` |
-| Per-User Install Directory | `%LOCALAPPDATA%\Isakoso` |
-| Roaming Config Directory | `%APPDATA%\Isakoso` |
-| Local Cache / WebView2 / Logs | `%LOCALAPPDATA%\Isakoso` |
-| Start Menu Shortcut | `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Ìṣàkóso.lnk` |
-| Desktop Shortcut (Optional) | `%USERPROFILE%\Desktop\Ìṣàkóso.lnk` (unchecked by default) |
+| Display Name | `WackOps` |
+| Publisher | `InfoTitans` |
+| Subtitle | `Kubernetes & AI Operations` |
+| ASCII Slug | `wackops` |
+| Executable Name | `wackops.exe` |
+| Installer Filename | `WackOps-Setup-<version>-x64.exe` (for example `WackOps-Setup-0.1.0-x64.exe`) |
+| Bundle Identifier | `com.wackops.desktop` |
+| Per-User Install Directory | `%LOCALAPPDATA%\WackOps` |
+| Roaming Config Directory | `%APPDATA%\WackOps` |
+| Local Cache / Logs | `%LOCALAPPDATA%\WackOps` |
+| WebView2 Data | `%LOCALAPPDATA%\com.wackops.desktop` |
+| Start Menu Shortcut | `%APPDATA%\Microsoft\Windows\Start Menu\Programs\WackOps.lnk` |
+| Desktop Shortcut (Optional) | `%USERPROFILE%\Desktop\WackOps.lnk` (unchecked by default) |
 
-Keeping filesystem paths ASCII (`Isakoso`) while rendering the display name, window title, Apps & Features display name, and shortcuts in UTF-8 Unicode (`Ìṣàkóso`) prevents breakage in legacy CLI tools while preserving authentic Yoruba typography everywhere users see the product.
+The product was called Isakoso before.
+On the first start, WackOps copies the database from `%APPDATA%\Isakoso` and the window layout from the WebView2 folder of the old bundle identifier `app.isakoso.desktop`, and leaves both originals in place.
+It copies the API keys of the copied AI profiles at the same time, and never reads the old ones again, because the old app may have moved a profile to another server since.
 
 ### 6.2 NSIS Configuration Requirements
 
 Configure `bundle.windows.nsis` in `src-tauri/tauri.conf.json` with a dedicated UTF-8 NSIS hooks file (`src-tauri/windows/nsis-hooks.nsh`):
 
 1. **Per-user mode (no admin prompt)**: set `installMode: "currentUser"` so NSIS writes `RequestExecutionLevel user`, installs strictly under `%LOCALAPPDATA%`, and registers uninstall metadata under `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\`.
-2. **Unicode Start Menu shortcut**: ensure Unicode NSIS and UTF-8 encoding with BOM for custom `.nsh` hook files so `Ìṣàkóso.lnk` renders exact diacritics (`U+00CC`, `U+1E63`, `U+00E0`, `U+006B`, `U+00F3`, `U+0073`, `U+006F`) in Start Menu search and pinned tiles.
+2. **Start Menu shortcut**: create `WackOps.lnk` so the app can be found in Start Menu search and pinned.
 3. **Optional Desktop shortcut unchecked by default**: configure installer behavior so Desktop shortcuts are not forced onto the user's desktop by default.
-4. **Running-instance check**: during upgrade or uninstall, detect running `isakoso.exe` processes and prompt cleanly to close the app before replacing files.
+4. **Running-instance check**: during upgrade or uninstall, detect running `wackops.exe` processes and prompt cleanly to close the app before replacing files.
 5. **Clean uninstall with user-data choice**:
-   - Standard uninstall removes the installed application binaries, Start Menu shortcut (`Ìṣàkóso.lnk`), Desktop shortcut (if present), and `HKCU` uninstall registry entry.
-   - Standard uninstall preserves `%APPDATA%\Isakoso` and `%LOCALAPPDATA%\Isakoso` by default so accidental uninstalls or manual reinstalls do not wipe user settings or workspace metadata.
+   - Standard uninstall removes the installed application binaries, Start Menu shortcut (`WackOps.lnk`), Desktop shortcut (if present), and `HKCU` uninstall registry entry.
+   - Standard uninstall preserves `%APPDATA%\WackOps` and `%LOCALAPPDATA%\WackOps` by default so accidental uninstalls or manual reinstalls do not wipe user settings or workspace metadata.
    - The uninstaller offers an opt-in option to remove local application data.
 6. **Compression and Size Control (`<= 25 MB`)**:
    - Set NSIS `compression: "lzma"`.
@@ -197,7 +201,7 @@ Configure `bundle.windows.nsis` in `src-tauri/tauri.conf.json` with a dedicated 
 
 ### 7.1 Default Online Installer (`downloadBootstrapper`)
 
-The primary release installer (`Isakoso-Setup-<version>-x64.exe`) uses Tauri's `webviewInstallMode: { type: "downloadBootstrapper" }`.
+The primary release installer (`WackOps-Setup-<version>-x64.exe`) uses Tauri's `webviewInstallMode: { type: "downloadBootstrapper" }`.
 
 - On Windows 11 (including the reference Build 26300 machine with Evergreen WebView2 159.0.4402.78), the bootstrapper checks the registry, detects the installed Evergreen runtime, and performs zero network calls.
 - On older or customized Windows systems missing Evergreen WebView2, the bootstrapper downloads Microsoft's Evergreen runtime installer automatically.
@@ -207,17 +211,17 @@ The primary release installer (`Isakoso-Setup-<version>-x64.exe`) uses Tauri's `
 
 Environments without outbound internet access have two documented deployment paths:
 
-1. **Recommended enterprise path (pre-staged Evergreen runtime)**: administrators download Microsoft's official `MicrosoftEdgeWebView2RuntimeInstallerX64.exe` (Evergreen Standalone Installer) once, deploy it silently (`MicrosoftEdgeWebView2RuntimeInstallerX64.exe /silent /install`), and then run the standard `Isakoso-Setup-<version>-x64.exe` completely offline.
-2. **Optional self-contained offline build variant**: when an air-gapped site requires a single-file installer, maintainers can build with `webviewInstallMode: { type: "offlineInstaller" }` and publish the result as `Isakoso-Setup-<version>-x64-offline.exe`.
+1. **Recommended enterprise path (pre-staged Evergreen runtime)**: administrators download Microsoft's official `MicrosoftEdgeWebView2RuntimeInstallerX64.exe` (Evergreen Standalone Installer) once, deploy it silently (`MicrosoftEdgeWebView2RuntimeInstallerX64.exe /silent /install`), and then run the standard `WackOps-Setup-<version>-x64.exe` completely offline.
+2. **Optional self-contained offline build variant**: when an air-gapped site requires a single-file installer, maintainers can build with `webviewInstallMode: { type: "offlineInstaller" }` and publish the result as `WackOps-Setup-<version>-x64-offline.exe`.
    This offline variant embeds Microsoft's Evergreen Standalone Installer and is explicitly exempted from the `25 MB` base installer size budget.
 
 ## 8. Code Signing, Integrity, and SmartScreen Policy
 
-Ìṣàkóso follows an honest, zero-fabrication trust policy.
+WackOps follows an honest, zero-fabrication trust policy.
 
 1. **No fabricated certificates**: never generate self-signed certificates, fake root CAs, or synthetic trust claims for release binaries.
 2. **Honest unsigned labeling**: until a legitimate Authenticode certificate is provisioned, every release artifact is explicitly labeled `UNSIGNED` in build logs, `release-metadata.json`, and release notes.
-3. **Mandatory SHA-256 checksums**: every release build generates `SHA256SUMS.txt` containing lowercase SHA-256 hashes for `Isakoso-Setup-<version>-x64.exe` and companion artifacts so users can verify integrity with `Get-FileHash -Algorithm SHA256`.
+3. **Mandatory SHA-256 checksums**: every release build generates `SHA256SUMS.txt` containing lowercase SHA-256 hashes for `WackOps-Setup-<version>-x64.exe` and companion artifacts so users can verify integrity with `Get-FileHash -Algorithm SHA256`.
 4. **Windows SmartScreen advisory**: release notes for unsigned builds must explicitly note that Windows Defender SmartScreen may warn on unsigned executables, and instruct users to verify `SHA256SUMS.txt` and evaluate publisher trust according to their organization's policy.
 5. **CI Authenticode hook readiness**:
    - `scripts/build-windows.ps1` supports optional Authenticode signing activated only when CI secret environment variables are present.
@@ -232,7 +236,7 @@ The canonical Windows release build script (`scripts/build-windows.ps1`) orchest
 2. **Version alignment check**: assert that `package.json`, `src-tauri/Cargo.toml`, and `src-tauri/tauri.conf.json` declare the exact same semantic version.
 3. **Frontend production build**: run `pnpm install --frozen-lockfile` and `pnpm build`.
 4. **Tauri NSIS bundle**: run `pnpm tauri build --bundles nsis` targeting `x86_64-pc-windows-msvc`.
-5. **Artifact normalization**: copy the produced NSIS installer to `dist/release/Isakoso-Setup-<version>-x64.exe`.
+5. **Artifact normalization**: copy the produced NSIS installer to `dist/release/WackOps-Setup-<version>-x64.exe`.
 6. **Optional Authenticode signing**: invoke the configured signing hook if secret env vars are present; otherwise log honest `UNSIGNED` status.
 7. **Size budget enforcement**: verify installer byte size is `<= 26,214,400` bytes (`25 MB`) for the default online installer.
 8. **Integrity manifest**: generate `dist/release/SHA256SUMS.txt` and `dist/release/release-metadata.json`.

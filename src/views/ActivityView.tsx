@@ -103,7 +103,7 @@ export function ActivityView({ activeContext, density = 'comfortable' }: Activit
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `isakoso-session-activity-${Date.now()}.json`;
+    a.download = `wackops-session-activity-${Date.now()}.json`;
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -200,7 +200,7 @@ export function ActivityView({ activeContext, density = 'comfortable' }: Activit
         <div>
           <h1 className="view-title">Session Activity ({entries.length})</h1>
           <p className="view-scope-subtitle">
-            Changes attempted and AI requests sent from Ìṣàkóso, kept on this computer with secrets redacted. This is not the
+            Changes attempted and AI requests sent from WackOps, kept on this computer with secrets redacted. This is not the
             cluster&apos;s audit log.
           </p>
         </div>

@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Ìṣàkóso",
+  "productName": "WackOps",
   "version": "0.1.0",
-  "identifier": "app.isakoso.desktop",
+  "identifier": "com.wackops.desktop",
   "build": {
     "beforeDevCommand": "pnpm dev",
     "devUrl": "http://localhost:1420",
@@ -14,7 +14,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "Ìṣàkóso - Management / Operations",
+        "title": "WackOps - Kubernetes & AI Operations",
         "width": 1440,
         "height": 900,
         "minWidth": 1024,
@@ -33,9 +33,10 @@
   "bundle": {
     "active": true,
     "targets": ["nsis"],
-    "publisher": "Ìṣàkóso",
-    "shortDescription": "Ìṣàkóso - Management / Operations",
-    "longDescription": "Fast, truthful, native Windows desktop application for observing, troubleshooting, and safely operating Kubernetes clusters.",
+    "publisher": "InfoTitans",
+    "homepage": "https://wackops.com",
+    "shortDescription": "WackOps by InfoTitans - Native Rust Kubernetes operations workbench for Windows, with read-only-by-default guarded writes and optional private BYO-AI",
+    "longDescription": "WackOps (wackops.com) by InfoTitans (infotitans.com): fast, truthful, zero-account native Windows desktop Kubernetes workbench built in Rust, featuring read-only-by-default guarded writes and optional private OpenAI-compatible AI triage.",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

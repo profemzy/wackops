@@ -80,7 +80,7 @@ export function ShortcutsDialog({ open, onClose }: ShortcutsDialogProps) {
           </button>
         </div>
         <div className="dialog-content">
-          <div className="shortcuts-table" role="table" aria-label="Ìṣàkóso keyboard shortcuts">
+          <div className="shortcuts-table" role="table" aria-label="WackOps keyboard shortcuts">
             <div className="shortcuts-row shortcuts-head" role="row">
               <span role="columnheader">Shortcut</span>
               <span role="columnheader">Action</span>

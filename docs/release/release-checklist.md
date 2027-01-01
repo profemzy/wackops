@@ -1,6 +1,6 @@
 # Windows Release Verification Checklist
 
-This checklist gates every Windows x64 release of Ìṣàkóso - Management / Operations.
+This checklist gates every Windows x64 release of WackOps - Kubernetes & AI Operations.
 Complete every section in order using real command output and attach the generated evidence files (`SHA256SUMS.txt`, `release-metadata.json`, and `perf-report.json`) to the release record.
 
 ## 1. Release Identification
@@ -13,7 +13,7 @@ Complete every section in order using real command output and attach the generat
 | Reference Host | `i7-12850HX / 31.6 GB RAM / Windows 11 Pro Build 26300` |
 | WebView2 Runtime | `159.0.4402.78` |
 | Toolchain | `Rust 1.101.0 / Node 26.15.1 / pnpm 12.29.0 / VS 2022 MSVC` |
-| Primary Artifact | `Isakoso-Setup-0.1.0-x64.exe` |
+| Primary Artifact | `WackOps-Setup-0.1.0-x64.exe` |
 | Signing Status | `UNSIGNED` or `SIGNED (Authenticode verified)` |
 
 ## 2. Pre-Flight Repository and Toolchain Checks
@@ -34,8 +34,8 @@ Complete every section in order using real command output and attach the generat
 ## 4. Build, Size Budget, Checksums, and Signing Verification
 
 - [ ] Run `scripts/build-windows.ps1` and confirm exit code `0`.
-- [ ] Confirm `dist/release/Isakoso-Setup-<version>-x64.exe` exists with exact ASCII naming.
-- [ ] Confirm `Isakoso-Setup-<version>-x64.exe` file size is `<= 25 MB` (`<= 26,214,400` bytes).
+- [ ] Confirm `dist/release/WackOps-Setup-<version>-x64.exe` exists with exact ASCII naming.
+- [ ] Confirm `WackOps-Setup-<version>-x64.exe` file size is `<= 25 MB` (`<= 26,214,400` bytes).
 - [ ] Confirm `dist/release/SHA256SUMS.txt` exists and matches `Get-FileHash -Algorithm SHA256`.
 - [ ] Confirm `dist/release/release-metadata.json` accurately records version, Git SHA, byte size, SHA-256 digest, and signing status.
 - [ ] Verify honest signing status with `Get-AuthenticodeSignature`:
@@ -46,10 +46,12 @@ Complete every section in order using real command output and attach the generat
 
 Execute all steps below under a standard (non-administrator) Windows 11 user account.
 
-- [ ] Launch `Isakoso-Setup-<version>-x64.exe` and confirm zero UAC elevation prompt appears.
+- [ ] Launch `WackOps-Setup-<version>-x64.exe` and confirm zero UAC elevation prompt appears.
 - [ ] Confirm installation completes into the per-user directory under `%LOCALAPPDATA%` and registers under `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\`.
-- [ ] Confirm installing with default options creates Start Menu shortcut `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Ìṣàkóso.lnk` with intact Unicode diacritics.
-- [ ] Launch Ìṣàkóso from the Start Menu and verify window title (`Ìṣàkóso — Management / Operations`), taskbar icon, HiDPI clarity (100% / 125% / 150%), and clean startup.
+- [ ] Confirm installing with default options creates Start Menu shortcut `%APPDATA%\Microsoft\Windows\Start Menu\Programs\WackOps.lnk`.
+- [ ] Launch WackOps from the Start Menu and verify window title (`WackOps - Kubernetes & AI Operations`), taskbar icon, HiDPI clarity (100% / 125% / 150%), and clean startup.
+- [ ] On a machine with Isakoso data, install WackOps and confirm that settings, Projects, AI profiles, Session Activity, saved API keys, theme and window layout are there, and that Isakoso still opens with its own data.
+- [ ] Uninstall Isakoso afterwards and confirm that WackOps keeps working with all of its data.
 - [ ] Confirm uninstall removes binaries, shortcuts, and registry entries cleanly while respecting user-data choice.
 
 ## 6. Performance Budget Gate Verification

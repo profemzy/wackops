@@ -110,7 +110,7 @@ impl OpenAiCompatProvider {
             let class = classify_ip(canon_ip)?;
             if class == AiEndpointClass::Loopback && guard.blocked_loopback_ports.contains(&port) {
                 return Err(AiError::PolicyBlocked(format!(
-                    "Loopback port {port} matches an active Ìṣàkóso port-forward and is blocked."
+                    "Loopback port {port} matches an active WackOps port-forward and is blocked."
                 )));
             }
             for (k_host, k_port) in &guard.blocked_k8s_servers {
@@ -917,7 +917,7 @@ pub fn build_chat_payload(
                 json!({
                     "type": "json_schema",
                     "json_schema": {
-                        "name": "isakoso_k8s_triage",
+                        "name": "wackops_k8s_triage",
                         "strict": false,
                         "schema": {
                             "type": "object",

@@ -19,10 +19,11 @@ import './styles/app.css';
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { App } from './App';
+import { readLayoutSetting } from './layoutStorage';
 
 // Synchronously initialize data-theme before first paint to prevent Dark Mode startup flash
 try {
-  const cached = window.localStorage?.getItem('isakoso.cachedTheme');
+  const cached = readLayoutSetting('cachedTheme');
   if (cached === 'dark' || cached === 'light') {
     document.documentElement.dataset.theme = cached;
   } else if (window.matchMedia?.('(prefers-color-scheme: dark)').matches) {
