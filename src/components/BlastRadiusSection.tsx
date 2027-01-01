@@ -52,9 +52,11 @@ function summaryOf({ facts, affected, unread, namespace }: BlastRadius): string 
   const where = namespace === null ? 'all namespaces' : `namespace ${namespace}`;
   const checked = `workloads, Services, routes and autoscalers in ${where}`;
   const nothing = facts.length === 0 && affected.length === 0;
-  const result = nothing ? `Found nothing among the ${checked}.` : `Checked the ${checked}.`;
-  if (unread.length === 0) return result;
-  return `${result} Could not read ${unread.join(', ')}, so more objects may be affected.`;
+  if (unread.length > 0) {
+    const result = nothing ? 'Found nothing in what' : 'Checked only what';
+    return `${result} WackOps could read in ${where}. Could not read ${unread.join(', ')}, so more objects may be affected.`;
+  }
+  return nothing ? `Found nothing among the ${checked}.` : `Checked the ${checked}.`;
 }
 
 /** Losses first. Pods come after the objects that depend on them. */

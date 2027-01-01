@@ -48,7 +48,7 @@ describe('BlastRadiusSection', () => {
     render(<BlastRadiusSection previewId="p1" />);
     expect(
       await screen.findByText(
-        'Found nothing among the workloads, Services, routes and autoscalers in namespace shop. Could not read Services, Ingresses, so more objects may be affected.',
+        'Found nothing in what WackOps could read in namespace shop. Could not read Services, Ingresses, so more objects may be affected.',
       ),
     ).toBeInTheDocument();
   });

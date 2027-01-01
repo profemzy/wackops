@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 pub struct Relations {
     /// It is being deleted already.
     pub terminating: bool,
+    /// Uid of the owner that keeps it in its state. Other owners only delete it with them.
+    pub controller: Option<String>,
     pub rollout: Rollout,
     /// Number of the first Pod of a StatefulSet.
     pub first_ordinal: i64,

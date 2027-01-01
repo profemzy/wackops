@@ -36,18 +36,24 @@ pub(crate) fn change_of(req: &MutationRequest, preview: &ActionPreview) -> Optio
         return None;
     }
     let pods = |scale_to, template| Some(Change::Pods { scale_to, template });
+    // Other kinds can count something else than Pods, or replace them in another way
+    let kind = match req.target.api_version.starts_with("apps/") {
+        true => req.target.kind.as_str(),
+        false => "",
+    };
+    let has_replicas = matches!(kind, "Deployment" | "StatefulSet" | "ReplicaSet");
+    let rolls_out = matches!(kind, "Deployment" | "StatefulSet" | "DaemonSet");
     match req.mutation_kind {
         MutationKind::Delete => Some(Change::Delete),
-        MutationKind::Restart => pods(None, Template::Changed),
-        MutationKind::Scale => pods(Some(req.desired_replicas.unwrap_or(1)), Template::Same),
-        MutationKind::PatchConfigMap => Some(Change::Edit),
+        MutationKind::Restart if rolls_out => pods(None, Template::Changed),
+        MutationKind::Scale if has_replicas => {
+            pods(Some(req.desired_replicas.unwrap_or(1)), Template::Same)
+        }
+        MutationKind::Restart | MutationKind::Scale | MutationKind::PatchConfigMap => {
+            Some(Change::Edit)
+        }
+        MutationKind::ApplyYaml if !has_replicas && !rolls_out => Some(Change::Edit),
         MutationKind::ApplyYaml => {
-            let kind = req.target.kind.as_str();
-            let has_replicas = matches!(kind, "Deployment" | "StatefulSet" | "ReplicaSet");
-            let rolls_out = matches!(kind, "Deployment" | "StatefulSet" | "DaemonSet");
-            if !req.target.api_version.starts_with("apps/") || !(has_replicas || rolls_out) {
-                return Some(Change::Edit);
-            }
             let lines = &preview.diff_lines;
             let under = |field: &str| {
                 let field = field.to_string();
@@ -70,7 +76,9 @@ pub(crate) fn change_of(req: &MutationRequest, preview: &ActionPreview) -> Optio
             } else {
                 Template::Changed
             };
-            let replicas = lines.iter().find(|d| d.path == "spec.replicas");
+            let replicas = lines
+                .iter()
+                .find(|d| has_replicas && d.path == "spec.replicas");
             let replicas = replicas.and_then(|d| d.new_value.as_ref()?.parse().ok());
             if replicas.is_none() && template == Template::Same {
                 return Some(Change::Edit);
@@ -175,10 +183,19 @@ mod tests {
     use wackops_domain::{ContextId, DiffLineKind, RbacVerdict, ResourceRef, SemanticDiffLine};
 
     fn change(kind: &str, paths: &[(&str, Option<&str>)]) -> Option<Change> {
+        change_by(MutationKind::ApplyYaml, "apps/v1", kind, paths)
+    }
+
+    fn change_by(
+        mutation_kind: MutationKind,
+        api_version: &str,
+        kind: &str,
+        paths: &[(&str, Option<&str>)],
+    ) -> Option<Change> {
         let context_id = ContextId::new("c");
         let target = ResourceRef {
             context_id: context_id.clone(),
-            api_version: "apps/v1".into(),
+            api_version: api_version.into(),
             kind: kind.into(),
             plural: String::new(),
             namespace: None,
@@ -189,8 +206,8 @@ mod tests {
         let req = MutationRequest {
             context_id: context_id.clone(),
             target: target.clone(),
-            mutation_kind: MutationKind::ApplyYaml,
-            desired_replicas: None,
+            mutation_kind,
+            desired_replicas: Some(3),
             yaml_content: None,
             config_map_data: None,
             target_revision: None,
@@ -211,7 +228,7 @@ mod tests {
             preview_id: String::new(),
             context_id,
             target,
-            mutation_kind: MutationKind::ApplyYaml,
+            mutation_kind,
             summary: String::new(),
             impact_lines: Vec::new(),
             diff_lines: paths.iter().map(line).collect(),
@@ -279,6 +296,44 @@ mod tests {
             ("Deployment", vec![], None),
         ] {
             assert_eq!(change(kind, &lines), expected, "{kind} {lines:?}");
+        }
+    }
+
+    #[test]
+    fn counts_pods_only_for_the_workloads_of_kubernetes() {
+        let lines = [("spec.replicas", Some("3"))];
+        let pods = |scale_to, template| Some(Change::Pods { scale_to, template });
+        for (mutation, api_version, kind, expected) in [
+            (
+                MutationKind::Scale,
+                "apps/v1",
+                "StatefulSet",
+                pods(Some(3), Template::Same),
+            ),
+            (
+                MutationKind::Scale,
+                "leaderworkerset.x-k8s.io/v1",
+                "LeaderWorkerSet",
+                Some(Change::Edit),
+            ),
+            (
+                MutationKind::Restart,
+                "apps/v1",
+                "DaemonSet",
+                pods(None, Template::Changed),
+            ),
+            (
+                MutationKind::Restart,
+                "serving.kserve.io/v1beta1",
+                "InferenceService",
+                Some(Change::Edit),
+            ),
+        ] {
+            assert_eq!(
+                change_by(mutation, api_version, kind, &lines),
+                expected,
+                "{kind}"
+            );
         }
     }
 }

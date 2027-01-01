@@ -4058,6 +4058,23 @@ mod tests {
         }
         assert!(radius.unread.is_empty(), "{radius:?}");
 
+        for (kind, name) in [
+            ("ConfigMap", "checkout-config"),
+            ("Secret", "checkout-signing"),
+        ] {
+            let mut delete = request.clone();
+            delete.mutation_kind = MutationKind::Delete;
+            delete.target.api_version = "v1".into();
+            delete.target.kind = kind.into();
+            delete.target.plural = format!("{}s", kind.to_lowercase());
+            delete.target.name = name.into();
+            delete.target.uid = format!("demo-{name}");
+            let preview = engine.preview_action(delete).await.unwrap();
+            let radius = engine.get_blast_radius(&preview.preview_id).await.unwrap();
+            let affected = radius.unwrap().affected;
+            assert!(affected.iter().any(|a| a.is_loss), "{kind}: {affected:?}");
+        }
+
         request.desired_replicas = Some(2);
         let preview = engine.preview_action(request).await.unwrap();
         assert!(preview.is_noop);

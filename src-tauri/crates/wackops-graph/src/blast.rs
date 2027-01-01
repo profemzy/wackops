@@ -61,19 +61,26 @@ pub fn blast_radius(target: &ResourceRef, change: Change, all: &[Object]) -> Bla
             radius.fact("The kubelet manages this Pod, so it keeps running.");
             return radius.result;
         }
-        if (group, target.kind.as_str()) == ("batch", "Job") {
-            radius.fact("Kubernetes does not delete the Pods of this Job, so they keep running.");
-            return radius.result;
-        }
     }
     radius.add_general_facts();
+    if change == Change::Delete && (group, target.kind.as_str()) == ("batch", "Job") {
+        radius.fact("Kubernetes does not delete the Pods of this Job.");
+        match radius.owned.iter().filter(|o| is_running(o)).count() {
+            0 => {}
+            1 => radius.fact("1 Pod keeps running."),
+            count => radius.fact(format!("{count} Pods keep running.")),
+        }
+        return radius.result;
+    }
     radius.add_deleted();
     radius.add_users();
     let pods = radius.add_pods();
     radius.add_services(&pods);
     radius.add_scaling();
     if change == Change::Edit && target.kind != "CronJob" {
-        for object in radius.owned.clone() {
+        let owned = radius.owned.clone().into_iter();
+        // Nothing changes a running Pod
+        for object in owned.filter(|o| o.resource_ref.kind != "Pod") {
             radius.add(
                 object,
                 "Is created from this object, so it can change too.",
@@ -146,7 +153,7 @@ impl<'a> Radius<'a> {
 
     /// The object that created the target and keeps it in its state.
     fn manager(&self) -> Option<&'a OwnerRefSummary> {
-        self.root.and_then(|root| root.owner_refs.first())
+        self.root.and_then(controller_of)
     }
 
     /// New Pods take the place of the ones that the change stops.
@@ -159,11 +166,15 @@ impl<'a> Radius<'a> {
     fn add_general_facts(&mut self) {
         let kind = &self.target.kind;
         if let Some(owner) = self.manager() {
-            let effect = match self.change {
-                Change::Delete => "can create it again",
-                _ => "manages this object and can undo the change",
+            let effect = match (self.change, owner.kind.as_str()) {
+                (Change::Delete, "CronJob") => Some("can still create new Jobs"),
+                (_, "CronJob") => None,
+                (Change::Delete, _) => Some("can create it again"),
+                _ => Some("manages this object and can undo the change"),
             };
-            self.fact(format!("{} {} {effect}.", owner.kind, owner.name));
+            if let Some(effect) = effect {
+                self.fact(format!("{} {} {effect}.", owner.kind, owner.name));
+            }
         }
         match (self.change, kind.as_str()) {
             (Change::Delete, "Namespace") => {
@@ -219,8 +230,7 @@ impl<'a> Radius<'a> {
         for object in self.all {
             let ended = match object.resource_ref.kind.as_str() {
                 "Pod" => !is_running(object),
-                // Its Pods count while they run
-                "Job" => true,
+                "Job" => matches!(object.status_label.as_str(), "Complete" | "Failed"),
                 _ => is_old_revision(object),
             };
             if ended || object.resource_ref.namespace != self.target.namespace {
@@ -333,7 +343,7 @@ impl<'a> Radius<'a> {
         // A Deployment does not tell in advance which of its Pods it stops
         if stopped == count || self.target.kind == "StatefulSet" {
             for pod in changes.stopped.clone() {
-                let owner = pod.owner_refs.first().map(|o| o.kind.as_str());
+                let owner = controller_of(pod).map(|o| o.kind.as_str());
                 let effect = match (self.target.kind.as_str(), owner) {
                     ("Node", None) => "Is lost, because no controller starts it again.",
                     ("Node", Some(kind)) if kind != "DaemonSet" => {
@@ -366,8 +376,8 @@ impl<'a> Radius<'a> {
                 .into_iter()
                 .partition(|p| ordinal(p).is_none_or(|n| n < end));
         }
-        // A ReplicaSet first stops the Pods that are not ready
-        pods.sort_by_key(|p| !is_ready(p));
+        // A ReplicaSet first stops Pods without a node, then the ones that are not ready
+        pods.sort_by_key(|p| (p.node_name.is_none(), !is_ready(p)));
         let stopped = pods.split_off(pods.len().min(wanted as usize));
         (pods, stopped)
     }
@@ -540,6 +550,12 @@ impl<'a> Radius<'a> {
     }
 }
 
+/// The owner that created the object and keeps it in its state.
+fn controller_of(object: &Object) -> Option<&OwnerRefSummary> {
+    let uid = object.relations.controller.as_ref()?;
+    object.owner_refs.iter().find(|owner| owner.uid == *uid)
+}
+
 fn uid_of(object: &Object) -> &str {
     &object.resource_ref.uid
 }
@@ -672,6 +688,7 @@ mod tests {
     }
 
     fn owned(mut object: Object, by: &Object) -> Object {
+        object.relations.controller = Some(by.resource_ref.uid.clone());
         object.owner_refs.push(OwnerRefSummary {
             api_version: by.resource_ref.api_version.clone(),
             kind: by.resource_ref.kind.clone(),
@@ -924,24 +941,84 @@ mod tests {
             ]
         );
         assert!(effect_on(&effects, "Service/web").starts_with("Can have no ready Pods"));
+
+        // An owner that is not its controller does not
+        let mut all = two_pods();
+        find(&mut all, "ReplicaSet").relations.controller = None;
+        let (facts, _) = run(&all, "ReplicaSet", "api-1", scale(0));
+        assert_eq!(facts, ["Stops 2 Pods.", "Frees 2 x nvidia.com/gpu."]);
     }
 
     #[test]
-    fn a_deleted_job_or_static_pod_keeps_running() {
-        let job = object("Job", "train");
-        let all = [owned(pod("train-x"), &job), job];
+    fn deleting_a_job_leaves_its_pods() {
+        let cron = object("CronJob", "nightly");
+        let job = owned(object("Job", "train"), &cron);
+        let mut ended = owned(pod("train-x"), &job);
+        if let Some(GpuFacts::Pod(facts)) = &mut ended.gpu {
+            facts.finished = true;
+        }
+        let mut all = vec![ended, job.clone(), cron];
+        let leaves = "Kubernetes does not delete the Pods of this Job.";
         let (facts, effects) = run(&all, "Job", "train", Change::Delete);
-        assert!(
-            facts[0].contains("keep running") && effects.is_empty(),
-            "{facts:?}"
-        );
+        let owner = "CronJob nightly can still create new Jobs.";
+        assert_eq!(facts, [owner, leaves]);
+        assert!(effects.is_empty(), "{effects:?}");
 
+        all.push(owned(pod("train-y"), &job));
+        let (facts, effects) = run(&all, "Job", "train", Change::Delete);
+        assert_eq!(facts, [owner, leaves, "1 Pod keeps running."]);
+        assert!(effects.is_empty(), "{effects:?}");
+        all.push(owned(pod("train-z"), &job));
+        let (facts, _) = run(&all, "Job", "train", Change::Delete);
+        assert_eq!(facts[2], "2 Pods keep running.");
+    }
+
+    #[test]
+    fn a_deleted_static_pod_keeps_running() {
         let node = object("Node", "n1");
         let all = [vec![owned(pod("etcd-n1"), &node)], front().into()].concat();
         let (facts, effects) = run(&all, "Pod", "etcd-n1", Change::Delete);
-        assert!(
-            facts[0].contains("keeps running") && effects.is_empty(),
-            "{facts:?}"
+        assert_eq!(
+            facts,
+            ["The kubelet manages this Pod, so it keeps running."]
+        );
+        assert!(effects.is_empty(), "{effects:?}");
+    }
+
+    #[test]
+    fn scaling_down_stops_pods_without_a_node_first() {
+        let mut waiting = not_ready(pod("a"));
+        waiting.node_name = None;
+        let all = shop(vec![waiting, not_ready(pod("b"))]);
+        let (facts, _) = run(&all, "Deployment", "api", scale(1));
+        assert_eq!(facts, ["Stops 1 of 2 Pods."]);
+    }
+
+    #[test]
+    fn a_job_that_waits_still_uses_its_secret() {
+        let job = |name, status: &str| {
+            let mut job = using(object("Job", name), "Secret", "token", UseKind::AtStart);
+            job.status_label = status.into();
+            job
+        };
+        let all = [
+            job("queued", "Suspended"),
+            job("done", "Complete"),
+            job("bad", "Failed"),
+        ];
+        let (_, effects) = run(&all, "Secret", "token", Change::Delete);
+        assert_eq!(
+            effects,
+            ["!Job/queued: Uses it. Running Pods stay, but new ones may not start."]
+        );
+    }
+
+    #[test]
+    fn an_edit_does_not_list_running_pods() {
+        let (_, effects) = run(&two_pods(), "Deployment", "api", Change::Edit);
+        assert_eq!(
+            effects,
+            ["ReplicaSet/api-1: Is created from this object, so it can change too."]
         );
     }
 

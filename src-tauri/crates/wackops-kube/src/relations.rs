@@ -26,9 +26,12 @@ pub fn relations(api_version: &str, kind: &str, object: &DynamicObject) -> Relat
         }
     }
     let scale_target = (group, kind) == ("autoscaling", "HorizontalPodAutoscaler");
+    let owners = object.metadata.owner_references.iter().flatten();
+    let mut controllers = owners.filter(|owner| owner.controller == Some(true));
     let target = |field| str_at(data, &["spec", "scaleTargetRef", field]).map(String::from);
     Relations {
         terminating: object.metadata.deletion_timestamp.is_some(),
+        controller: controllers.next().map(|owner| owner.uid.clone()),
         rollout: if group == "apps" {
             rollout(data)
         } else {
@@ -226,6 +229,18 @@ mod tests {
         ] {
             assert_eq!(read("apps/v1", "Deployment", spec).rollout, expected);
         }
+    }
+
+    #[test]
+    fn tells_the_controller_from_other_owners() {
+        let owner = |uid: &str, controller: bool| json!({ "apiVersion": "v1", "kind": "A", "name": "a", "uid": uid, "controller": controller });
+        let read = |owners: Value| {
+            let object = json!({ "metadata": { "name": "a", "ownerReferences": owners } });
+            relations("v1", "Pod", &serde_json::from_value(object).unwrap()).controller
+        };
+        let both = json!([owner("u1", false), owner("u2", true)]);
+        assert_eq!(read(both).as_deref(), Some("u2"));
+        assert_eq!(read(json!([owner("u1", false)])), None);
     }
 
     #[test]
