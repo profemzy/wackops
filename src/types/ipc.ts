@@ -392,7 +392,8 @@ export interface FindingEvidence {
 
 export interface IncidentFinding {
   id: string;
-  category: 'incident' | 'hygiene';
+  /** `past` is a Warning event about a problem that is over. */
+  category: 'incident' | 'past' | 'hygiene';
   severity: 'critical' | 'warning' | 'info';
   title: string;
   summary: string;

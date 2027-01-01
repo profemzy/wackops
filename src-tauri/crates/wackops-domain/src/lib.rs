@@ -721,6 +721,8 @@ pub struct DependencyGraph {
 #[serde(rename_all = "camelCase")]
 pub enum FindingCategory {
     Incident,
+    /// A Warning event about a problem that is over. Kubernetes keeps events for about an hour.
+    Past,
     Hygiene,
 }
 

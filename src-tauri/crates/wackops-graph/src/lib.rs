@@ -289,12 +289,57 @@ fn infer_plural_for_kind(kind: &str) -> String {
     }
 }
 
+/// Kubernetes repeats the Warning event of a lasting problem at least every 5 minutes, and regards a
+/// container as recovered after 10 minutes without a crash.
+const QUIET_MINUTES_UNTIL_OVER: i64 = 10;
+
+/// Why the problem behind a Warning event is over, or `None` if it may still last.
+fn why_over(
+    event: &EventSummary,
+    involved: Option<&ResourceSummary>,
+    kind_is_complete: bool,
+) -> Option<String> {
+    let kind = &event.involved_kind;
+    let last_seen = event
+        .last_seen
+        .as_deref()
+        .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok());
+    if let Some(r) = involved {
+        let is_pod = kind == "Pod";
+        let start_check = event.reason == "Unhealthy"
+            && ["Readiness probe", "Startup probe"]
+                .iter()
+                .any(|probe| event.message.starts_with(probe));
+        if last_seen.is_some_and(|seen| r.created_at.is_some_and(|created| created > seen)) {
+            return Some(format!("A new {kind} with this name has replaced it."));
+        }
+        if matches!(r.status_label.as_str(), "Succeeded" | "Complete") {
+            return Some(format!("The {kind} has completed."));
+        }
+        if is_pod && event.reason == "FailedScheduling" && r.node_name.is_some() {
+            return Some("The Pod has a node now.".to_string());
+        }
+        if r.health == HealthStatus::Danger || (is_pod && r.health == HealthStatus::Warning) {
+            return None;
+        }
+        if is_pod && r.health == HealthStatus::Healthy && start_check {
+            return Some("The Pod passes this check now.".to_string());
+        }
+    } else if kind_is_complete {
+        return Some(format!("The {kind} no longer exists."));
+    }
+    let quiet = (chrono::Utc::now() - last_seen?.to_utc()).num_minutes();
+    (quiet >= QUIET_MINUTES_UNTIL_OVER).then(|| format!("Not seen again for {quiet} minutes."))
+}
+
 /// Analyze real runtime incidents separately from hygiene advice.
 /// Deduplicates by (resource UID, reason key), suppresses superseded failed CronJob pods
 /// when a newer Job from the same CronJob has already succeeded, and cites exact evidence.
+/// `complete_kinds` are the kinds of which `resources` has every current object in scope.
 pub fn analyze_incidents(
     resources: &[ResourceSummary],
     events: &[EventSummary],
+    complete_kinds: &[&str],
 ) -> Vec<IncidentFinding> {
     let mut findings: Vec<IncidentFinding> = Vec::new();
     let mut dedup: HashSet<String> = HashSet::new();
@@ -645,12 +690,19 @@ pub fn analyze_incidents(
             ev.reason
         );
         if dedup.insert(key.clone()) {
-            let target = resource_by_key
+            let involved = resource_by_key
                 .get(&(
                     ev.involved_kind.as_str(),
                     ev.involved_namespace.as_deref(),
                     ev.involved_name.as_str(),
                 ))
+                .copied();
+            let over = why_over(
+                ev,
+                involved,
+                complete_kinds.contains(&ev.involved_kind.as_str()),
+            );
+            let target = involved
                 .map(|r| r.resource_ref.clone())
                 .unwrap_or_else(|| wackops_domain::ResourceRef {
                     context_id: resources
@@ -667,7 +719,11 @@ pub fn analyze_incidents(
                 });
             findings.push(IncidentFinding {
                 id: key,
-                category: FindingCategory::Incident,
+                category: if over.is_some() {
+                    FindingCategory::Past
+                } else {
+                    FindingCategory::Incident
+                },
                 severity: if ev.reason == "FailedScheduling" || ev.reason == "OOMKilling" {
                     FindingSeverity::Critical
                 } else {
@@ -682,7 +738,7 @@ pub fn analyze_incidents(
                     message: ev.message.clone(),
                     observed_at: ev.last_seen.clone().or_else(|| ev.first_seen.clone()),
                 }],
-                guidance: "Review the involved object conditions, YAML spec, and container logs for the root cause.".to_string(),
+                guidance: over.unwrap_or_else(|| "Review the involved object conditions, YAML spec, and container logs for the root cause.".to_string()),
                 is_heuristic_advice: false,
                 first_seen: ev.first_seen.clone(),
                 last_seen: ev.last_seen.clone(),
@@ -694,7 +750,8 @@ pub fn analyze_incidents(
     findings.sort_by(|a, b| {
         let cat_ord = |c: FindingCategory| match c {
             FindingCategory::Incident => 0,
-            FindingCategory::Hygiene => 1,
+            FindingCategory::Past => 1,
+            FindingCategory::Hygiene => 2,
         };
         cat_ord(a.category)
             .cmp(&cat_ord(b.category))
@@ -796,7 +853,7 @@ mod tests {
             memory_request: Some("128Mi".into()),
             memory_limit: None,
         });
-        let findings = analyze_incidents(&[pod], &[]);
+        let findings = analyze_incidents(&[pod], &[], &[]);
         let incidents: Vec<_> = findings
             .iter()
             .filter(|f| f.category == FindingCategory::Incident)
@@ -868,7 +925,7 @@ mod tests {
             memory_limit: Some("128Mi".into()),
         });
 
-        let findings = analyze_incidents(&[old_job, new_job, old_pod], &[]);
+        let findings = analyze_incidents(&[old_job, new_job, old_pod], &[], &[]);
         let active: Vec<_> = findings
             .iter()
             .filter(|f| f.category == FindingCategory::Incident)
@@ -931,7 +988,7 @@ mod tests {
             memory_limit: Some("128Mi".into()),
         });
 
-        let findings = analyze_incidents(&[prev_job, latest_job, latest_pod], &[]);
+        let findings = analyze_incidents(&[prev_job, latest_job, latest_pod], &[], &[]);
         let active: Vec<_> = findings
             .iter()
             .filter(|f| f.category == FindingCategory::Incident)
@@ -998,7 +1055,7 @@ mod tests {
             source_component: Some("kubelet".into()),
         };
 
-        let findings = analyze_incidents(&[retried_job, failed_attempt], &[warn_ev]);
+        let findings = analyze_incidents(&[retried_job, failed_attempt], &[warn_ev], &[]);
         let active: Vec<_> = findings
             .iter()
             .filter(|f| f.category == FindingCategory::Incident)
@@ -1007,6 +1064,107 @@ mod tests {
             active.is_empty(),
             "Completed CronJob retry pod and its Warning event must be suppressed, got: {active:?}"
         );
+    }
+
+    fn warning(kind: &str, name: &str, reason: &str, minutes_ago: i64) -> EventSummary {
+        let seen = chrono::Utc::now() - chrono::Duration::minutes(minutes_ago);
+        EventSummary {
+            uid: format!("ev-{name}-{reason}"),
+            event_type: "Warning".into(),
+            reason: reason.into(),
+            message: "Readiness probe failed: connection refused".into(),
+            count: 2,
+            first_seen: Some(seen.to_rfc3339()),
+            last_seen: Some(seen.to_rfc3339()),
+            involved_kind: kind.into(),
+            involved_name: name.into(),
+            involved_namespace: Some("apps".into()),
+            source_component: None,
+        }
+    }
+
+    #[test]
+    fn warnings_are_active_only_while_the_problem_lasts() {
+        let now = chrono::Utc::now();
+        let pod = |name: &str, status: &str, health, created_minutes_ago: i64| {
+            let mut pod = make_resource("Pod", Some("apps"), name, name);
+            pod.status_label = status.into();
+            pod.health = health;
+            pod.created_at = Some(now - chrono::Duration::minutes(created_minutes_ago));
+            pod
+        };
+        let mut placed = pod("placed", "Pending", HealthStatus::Warning, 50);
+        placed.node_name = Some("node-1".into());
+        let resources = [
+            pod("recovered", "Running", HealthStatus::Healthy, 18),
+            pod("flapping", "Running", HealthStatus::Healthy, 50),
+            pod("replaced", "Running", HealthStatus::Healthy, 5),
+            pod("finished", "Succeeded", HealthStatus::Info, 50),
+            pod("stuck", "Pending", HealthStatus::Warning, 50),
+            placed,
+        ];
+        let mut unknown_age = warning("HorizontalPodAutoscaler", "no-time", "Failed", 0);
+        unknown_age.last_seen = None;
+        let events = [
+            warning("Pod", "recovered", "Unhealthy", 1),
+            warning("Pod", "flapping", "BackOff", 3),
+            warning("Pod", "replaced", "BackOff", 6),
+            warning("Pod", "finished", "BackOff", 1),
+            warning("Pod", "stuck", "FailedScheduling", 40),
+            warning("Pod", "placed", "FailedScheduling", 40),
+            warning("Pod", "deleted", "Unhealthy", 1),
+            warning(
+                "HorizontalPodAutoscaler",
+                "ended",
+                "FailedGetExternalMetric",
+                34,
+            ),
+            warning(
+                "HorizontalPodAutoscaler",
+                "lasting",
+                "FailedGetExternalMetric",
+                4,
+            ),
+            unknown_age,
+        ];
+        let split = |complete_kinds: &[&str]| {
+            let findings = analyze_incidents(&resources, &events, complete_kinds);
+            let named = |category| {
+                let mut names: Vec<(String, String)> = findings
+                    .iter()
+                    .filter(|f| f.category == category)
+                    .map(|f| (f.target.name.clone(), f.guidance.clone()))
+                    .collect();
+                names.sort();
+                names
+            };
+            (
+                named(FindingCategory::Incident)
+                    .into_iter()
+                    .map(|(name, _)| name)
+                    .collect::<Vec<_>>(),
+                named(FindingCategory::Past),
+            )
+        };
+
+        let (active, past) = split(&["Pod"]);
+        assert_eq!(active, ["flapping", "lasting", "no-time", "stuck"]);
+        let past: Vec<(&str, &str)> = past.iter().map(|(n, w)| (&**n, &**w)).collect();
+        assert_eq!(
+            past,
+            [
+                ("deleted", "The Pod no longer exists."),
+                ("ended", "Not seen again for 34 minutes."),
+                ("finished", "The Pod has completed."),
+                ("placed", "The Pod has a node now."),
+                ("recovered", "The Pod passes this check now."),
+                ("replaced", "A new Pod with this name has replaced it."),
+            ]
+        );
+
+        // Without the current list of Pods, a missing one proves nothing
+        let (active, _) = split(&[]);
+        assert!(active.contains(&"deleted".to_string()));
     }
 
     #[test]

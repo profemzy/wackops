@@ -378,6 +378,9 @@ async fn list_events_for_object(
 }
 
 fn event_to_summary(ev: Event) -> EventSummary {
+    // Newer events have no first and last time. They count repeats in `series` instead.
+    let series = ev.series.unwrap_or_default();
+    let event_time = ev.event_time.map(|t| t.0.to_string());
     EventSummary {
         uid: ev
             .metadata
@@ -386,12 +389,16 @@ fn event_to_summary(ev: Event) -> EventSummary {
         event_type: ev.type_.unwrap_or_else(|| "Normal".to_string()),
         reason: ev.reason.unwrap_or_else(|| "Event".to_string()),
         message: ev.message.unwrap_or_default(),
-        count: ev.count.unwrap_or(1),
-        first_seen: ev.first_timestamp.map(|t| t.0.to_string()),
+        count: ev.count.or(series.count).unwrap_or(1),
+        first_seen: ev
+            .first_timestamp
+            .map(|t| t.0.to_string())
+            .or_else(|| event_time.clone()),
         last_seen: ev
             .last_timestamp
             .map(|t| t.0.to_string())
-            .or_else(|| ev.event_time.map(|t| t.0.to_string())),
+            .or_else(|| series.last_observed_time.map(|t| t.0.to_string()))
+            .or(event_time),
         involved_kind: ev.involved_object.kind.unwrap_or_else(|| "Object".into()),
         involved_name: ev.involved_object.name.unwrap_or_default(),
         involved_namespace: ev.involved_object.namespace,
@@ -1844,6 +1851,42 @@ pub fn _unused_caps_marker(_: &ApiCapabilities) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_events_keep_the_time_they_were_last_seen() {
+        let event = |value| event_to_summary(serde_json::from_value::<Event>(value).unwrap());
+        let object = serde_json::json!({ "kind": "Pod", "name": "a", "namespace": "b" });
+        let repeated = event(serde_json::json!({
+            "metadata": {}, "involvedObject": object, "type": "Warning", "reason": "FailedScheduling",
+            "firstTimestamp": null, "lastTimestamp": null, "eventTime": "2026-12-26T15:00:00.000000Z",
+            "series": { "count": 9, "lastObservedTime": "2026-12-26T15:40:00.000000Z" }
+        }));
+        assert_eq!(repeated.count, 9);
+        assert!(
+            repeated
+                .first_seen
+                .unwrap()
+                .starts_with("2026-12-26T15:00:00")
+        );
+        assert!(
+            repeated
+                .last_seen
+                .unwrap()
+                .starts_with("2026-12-26T15:40:00")
+        );
+
+        let classic = event(serde_json::json!({
+            "metadata": {}, "involvedObject": object, "count": 2,
+            "firstTimestamp": "2026-12-26T15:00:00Z", "lastTimestamp": "2026-12-26T15:10:00Z"
+        }));
+        assert_eq!(classic.count, 2);
+        assert!(
+            classic
+                .last_seen
+                .unwrap()
+                .starts_with("2026-12-26T15:10:00")
+        );
+    }
 
     fn sample_ref(kind: &str, api_version: &str, ns: Option<&str>, name: &str) -> ResourceRef {
         ResourceRef {
