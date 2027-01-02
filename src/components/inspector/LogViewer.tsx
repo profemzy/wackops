@@ -382,13 +382,13 @@ export function LogViewer({
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 8, height: '100%', minHeight: 240 }}>
-      {/* Row 1: Stream & Display Controls (strictly single-row) */}
+      {/* Row 1: Stream & Display Controls */}
       <div className="log-toolbar-row">
         {containers.length > 0 && (
           <select
             className="select"
             aria-label="Container"
-            style={{ flex: '1 1 110px', minWidth: 92 }}
+            style={{ flex: '1 1 92px', minWidth: 92 }}
             value={container}
             onChange={(e) => setContainer(e.target.value)}
           >
@@ -506,7 +506,7 @@ export function LogViewer({
           ref={searchInputRef}
           type="search"
           className="input"
-          style={{ flex: '1 1 130px', minWidth: 110 }}
+          style={{ flex: '1 1 110px', minWidth: 110 }}
           aria-label="Filter log lines"
           placeholder={`Search logs (${shortcut('Ctrl+F')})...`}
           value={search}
