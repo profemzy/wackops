@@ -1124,6 +1124,8 @@ export interface PrepareAiPromptRequest {
   attachments: AiAttachmentSpec[];
   disabledAttachmentIds?: string[];
   scrubNetworkAndPii?: boolean | null;
+  /** Instead of the one in the settings. */
+  maxContextTokens?: number | null;
 }
 
 export interface PreparedAttachmentPreview {
@@ -1134,6 +1136,8 @@ export interface PreparedAttachmentPreview {
   bytes: number;
   estimatedTokens: number;
   included: boolean;
+  /** There was no room for it. */
+  leftOut: boolean;
   truncated: boolean;
   redactedPreview: string;
   redactionStats: RedactionStats;
@@ -1166,9 +1170,20 @@ export interface PreparedPromptManifest {
   totalBytes: number;
   estimatedTokens: number;
   maxContextTokens: number;
+  /** If evidence was shortened: the limit that takes all of it, or as much as possible. */
+  roomierLimit: number | null;
   redactionStats: RedactionStats;
   warnings: string[];
   createdAt: string;
+}
+
+/** Names what does not fit the size limit, or fits it only in part. */
+export function missingEvidence(manifest: PreparedPromptManifest | null): string | null {
+  const labels = (of: (a: PreparedAttachmentPreview) => boolean) =>
+    manifest?.attachments?.filter(of).map((a) => a.label).join(', ');
+  const shortened = labels((a) => a.included && a.truncated);
+  const leftOut = labels((a) => a.leftOut);
+  return [shortened && `Shortened: ${shortened}.`, leftOut && `Left out: ${leftOut}.`].filter(Boolean).join(' ') || null;
 }
 
 export interface AiCitation {

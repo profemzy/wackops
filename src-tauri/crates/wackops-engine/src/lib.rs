@@ -5219,6 +5219,7 @@ mod tests {
                 attachments: Vec::new(),
                 disabled_attachment_ids: Vec::new(),
                 scrub_network_and_pii: None,
+                max_context_tokens: None,
             })
             .await
             .unwrap_err();
@@ -5269,6 +5270,7 @@ mod tests {
                 attachments: vec![AiAttachmentSpec::ResourceYaml { target: secret_ref }],
                 disabled_attachment_ids: Vec::new(),
                 scrub_network_and_pii: None,
+                max_context_tokens: None,
             })
             .await
             .unwrap();
@@ -5332,6 +5334,7 @@ mod tests {
                 ],
                 disabled_attachment_ids: Vec::new(),
                 scrub_network_and_pii: None,
+                max_context_tokens: None,
             })
             .await
             .unwrap();
@@ -5340,6 +5343,44 @@ mod tests {
                 .redacted_preview
                 .contains("Live CPU and memory usage was not read")
         );
+        // The limit of one question, which leaves the settings as they are
+        let within = async |limit: Option<u32>, without: &[String]| {
+            let request = PrepareAiPromptRequest {
+                context_id: ctx_a.clone(),
+                generation: gen1,
+                task_kind: AiTaskKind::ExplainResource,
+                profile_id: Some(prof.id.clone()),
+                user_prompt: "Explain this resource".into(),
+                attachments: vec![AiAttachmentSpec::PodLogs {
+                    namespace: "payments".into(),
+                    pod_name: "checkout-0".into(),
+                    container: None,
+                    previous: false,
+                    lines: (1..=200)
+                        .map(|seq| log_line(seq, &format!("GET /orders/{seq} 200")))
+                        .collect(),
+                }],
+                disabled_attachment_ids: without.to_vec(),
+                scrub_network_and_pii: None,
+                max_context_tokens: limit,
+            };
+            engine.prepare_ai_prompt(request).await.unwrap()
+        };
+        let tight = within(Some(2048), &[]).await;
+        assert!(tight.attachments[0].truncated);
+        let roomier = tight.roomier_limit.unwrap();
+        let whole = within(Some(roomier), &[]).await;
+        assert!(!whole.attachments[0].truncated);
+        assert_eq!(
+            (whole.max_context_tokens, whole.roomier_limit),
+            (roomier, None)
+        );
+        assert_eq!(within(None, &[]).await.max_context_tokens, 8192);
+        // What the user switched off is not missing
+        let without = within(Some(1024), &[tight.attachments[0].id.clone()]).await;
+        let off = &without.attachments[0];
+        assert!(!off.included && !off.left_out && without.roomier_limit.is_none());
+
         // It also learns how a container's previous run ended, and that logs are only a part
         assert!(
             summary.attachments[0]
@@ -5381,6 +5422,7 @@ mod tests {
                 attachments: attachments.unwrap(),
                 disabled_attachment_ids: Vec::new(),
                 scrub_network_and_pii: None,
+                max_context_tokens: None,
             })
             .await
             .unwrap();
@@ -5421,6 +5463,7 @@ mod tests {
                 attachments: vec![gpu.unwrap()],
                 disabled_attachment_ids: Vec::new(),
                 scrub_network_and_pii: None,
+                max_context_tokens: None,
             })
             .await
             .unwrap();
@@ -5463,6 +5506,7 @@ mod tests {
                 attachments: vec![conversation.unwrap()],
                 disabled_attachment_ids: Vec::new(),
                 scrub_network_and_pii: None,
+                max_context_tokens: None,
             })
             .await
             .unwrap();
@@ -5499,6 +5543,7 @@ mod tests {
                 attachments: Vec::new(),
                 disabled_attachment_ids: Vec::new(),
                 scrub_network_and_pii: None,
+                max_context_tokens: None,
             })
             .await
             .unwrap_err();
@@ -5531,6 +5576,7 @@ mod tests {
                 attachments: Vec::new(),
                 disabled_attachment_ids: Vec::new(),
                 scrub_network_and_pii: None,
+                max_context_tokens: None,
             })
             .await
             .unwrap()
@@ -5641,6 +5687,7 @@ mod tests {
                 }],
                 disabled_attachment_ids: Vec::new(),
                 scrub_network_and_pii: None,
+                max_context_tokens: None,
             })
             .await
             .unwrap();
@@ -6353,6 +6400,7 @@ mod tests {
                 attachments: vec![attachment(target.clone())],
                 disabled_attachment_ids: Vec::new(),
                 scrub_network_and_pii: None,
+                max_context_tokens: None,
             })
             .await
             .unwrap();

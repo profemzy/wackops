@@ -10,7 +10,7 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import type { PreparedPromptManifest } from '@/types/ipc';
-import { totalRedactions } from '@/types/ipc';
+import { missingEvidence, totalRedactions } from '@/types/ipc';
 
 export const PSEUDONYMIZED = 'private IPv4 addresses, internal hostnames, emails and user names in paths';
 export const STILL_VISIBLE =
@@ -22,6 +22,7 @@ interface AiContextManifestProps {
   preparing: boolean;
   onToggleAttachment: (attachmentId: string, enabled: boolean) => void;
   onToggleScrubPii: (enabled: boolean) => void;
+  onRaiseLimit: (maxContextTokens: number) => void;
   onSend: () => void;
   onCancel?: () => void;
 }
@@ -31,6 +32,7 @@ export function AiContextManifest({
   preparing,
   onToggleAttachment,
   onToggleScrubPii,
+  onRaiseLimit,
   onSend,
   onCancel,
 }: AiContextManifestProps) {
@@ -45,6 +47,7 @@ export function AiContextManifest({
     100,
     Math.round((manifest.estimatedTokens / Math.max(1, manifest.maxContextTokens)) * 100),
   );
+  const missing = missingEvidence(manifest);
   const activePreview = manifest.attachments.find((a) => a.id === previewId) ?? null;
 
   return (
@@ -148,7 +151,9 @@ export function AiContextManifest({
                   <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                     {att.label}
                   </span>
-                  {att.truncated && <span className="status-pill warning">Truncated</span>}
+                  {(att.leftOut || att.truncated) && (
+                    <span className="status-pill warning">{att.leftOut ? 'Left out' : 'Shortened'}</span>
+                  )}
                 </label>
                 <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
                   <span className="tabular" style={{ fontSize: '0.72rem', color: 'var(--wackops-ink-muted)' }}>
@@ -178,6 +183,27 @@ export function AiContextManifest({
                 {activePreview.redactedPreview}
               </pre>
             </div>
+          )}
+        </div>
+      )}
+
+      {missing && (
+        <div className="state-banner warning ai-shortened" role="status">
+          <AlertTriangle size={14} aria-hidden="true" />
+          <div>
+            <strong>The AI will not see everything within {manifest.maxContextTokens.toLocaleString()} tokens.</strong>{' '}
+            {missing}
+          </div>
+          {manifest.roomierLimit && (
+            <button
+              type="button"
+              className="btn"
+              disabled={preparing}
+              title="For this conversation only. The model must support it, and a larger context takes longer."
+              onClick={() => onRaiseLimit(manifest.roomierLimit!)}
+            >
+              Allow {manifest.roomierLimit.toLocaleString()} tokens
+            </button>
           )}
         </div>
       )}

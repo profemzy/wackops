@@ -46,6 +46,8 @@ interface AiAnalysisCardProps {
   usage: AiTokenUsage | null;
   durationMs: number | null;
   answerEnd: AiAnswerEnd | null;
+  /** The evidence that did not fit the request. */
+  missing?: string | null;
   isStaleGeneration: boolean;
   gitOpsOwner?: GitOpsOwner | null;
   onStop: () => void;
@@ -102,6 +104,7 @@ export function AiAnalysisCard({
   usage,
   durationMs,
   answerEnd,
+  missing = null,
   isStaleGeneration,
   gitOpsOwner = null,
   onStop,
@@ -494,6 +497,8 @@ export function AiAnalysisCard({
           {streaming && <span className="ai-stream-cursor" aria-hidden="true" />}
         </div>
       )}
+
+      {displayedMarkdown && missing && <p className="ai-names-note">The AI did not see everything. {missing}</p>}
 
       {answer !== answerOfAi && (
         <p className="ai-names-note">

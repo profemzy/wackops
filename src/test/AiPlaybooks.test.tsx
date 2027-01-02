@@ -1037,6 +1037,72 @@ describe('ready-made questions in the details panel', () => {
       expect(kinds(asked[1]!).filter((k) => k === 'podLogs')).toHaveLength(1);
     });
 
+    it('says what was shortened, and sends all of it for the whole conversation', async () => {
+      const asked: PrepareAiPromptRequest[] = [];
+      const of = (label: string, truncated: boolean) => ({ id: label, label, kind: 'yaml', included: true, truncated });
+      await start({
+        ...chat(completed('One.'), completed('Two.'), completed('Three.')),
+        prepareAiPrompt: async (req) => {
+          asked.push(req);
+          const fits = (req.maxContextTokens ?? 0) >= 12288;
+          return {
+            ...manifestOf(req, asked.length > 4 ? 'allow' : 'ask'),
+            attachments: [
+              of('Pod api-0 events', false),
+              of('Pod api-0 logs', !fits),
+              of('Pod api-0 YAML', !fits),
+              { ...of('Pod api-0 map', false), included: fits, leftOut: !fits },
+            ],
+            maxContextTokens: req.maxContextTokens ?? 8192,
+            roomierLimit: fits ? null : 12288,
+          } as unknown as PreparedPromptManifest;
+        },
+      });
+      fireEvent.click(await screen.findByRole('button', { name: /Why does it crash/ }));
+      expect(await screen.findByText(/Shortened: Pod api-0 logs, Pod api-0 YAML\. Left out: Pod api-0 map\./)).toBeInTheDocument();
+      expect(screen.getByText('The AI will not see everything within 8,192 tokens.')).toBeInTheDocument();
+      expect(screen.getAllByText('Left out')).toHaveLength(1);
+      expect(screen.getAllByText('Shortened')).toHaveLength(2);
+      expect(asked[0]!.maxContextTokens).toBeUndefined();
+      fireEvent.click(screen.getByRole('button', { name: 'Allow 12,288 tokens' }));
+      await waitFor(() => expect(screen.queryByText(/The AI will not see everything/)).not.toBeInTheDocument());
+      expect(asked[1]).toEqual({ ...asked[0], maxContextTokens: 12288 });
+      expect(screen.queryByText('One.')).not.toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: 'Send to ai.example' }));
+      await screen.findByText('One.');
+      expect(screen.queryByText(/The AI did not see everything/)).not.toBeInTheDocument();
+
+      type('And now?');
+      await waitFor(() => expect(asked).toHaveLength(3));
+      expect(asked[2]!.maxContextTokens).toBe(12288);
+      fireEvent.click(await screen.findByRole('button', { name: 'Dismiss' }));
+      // A new conversation has the limit of the settings again
+      ask(/Why does it crash/);
+      await waitFor(() => expect(asked).toHaveLength(4));
+      expect(asked[3]!.maxContextTokens).toBeUndefined();
+      fireEvent.click(await screen.findByRole('button', { name: 'Dismiss' }));
+      type('Back to this?');
+      await waitFor(() => expect(asked).toHaveLength(5));
+      expect(asked[4]!.maxContextTokens).toBe(12288);
+    });
+
+    it('says below the answer what the AI did not see, if nothing was reviewed', async () => {
+      await start({
+        ...chat(completed('One.')),
+        prepareAiPrompt: async (req) =>
+          ({
+            ...manifestOf(req, 'allow'),
+            attachments: [
+              { id: 'l', label: 'Pod api-0 logs', included: true, truncated: true },
+              { id: 'y', label: 'Pod api-0 YAML', included: true, truncated: false },
+            ],
+          }) as unknown as PreparedPromptManifest,
+      });
+      fireEvent.click(await screen.findByRole('button', { name: /Why does it crash/ }));
+      await screen.findByText('One.');
+      expect(screen.getByText('The AI did not see everything. Shortened: Pod api-0 logs.')).toBeInTheDocument();
+    });
+
     it('keeps names and addresses hidden for the whole conversation', async () => {
       const asked: PrepareAiPromptRequest[] = [];
       await start({

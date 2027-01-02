@@ -1453,12 +1453,13 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
       warnings: [],
       estimatedTokens: 1,
       maxContextTokens: 8192,
+      roomierLimit: null,
       redactionStats: {},
       scrubNetworkAndPii: false,
     } as unknown as PreparedPromptManifest;
     const noop = () => {};
     const view = (m: PreparedPromptManifest) => (
-      <AiContextManifest manifest={m} preparing={false} onToggleAttachment={noop} onToggleScrubPii={noop} onSend={noop} />
+      <AiContextManifest manifest={m} preparing={false} onToggleAttachment={noop} onToggleScrubPii={noop} onRaiseLimit={noop} onSend={noop} />
     );
     const { rerender, unmount } = render(view(manifest));
     expect(screen.getByText(/names and addresses are sent as they are/)).toBeInTheDocument();
@@ -1509,6 +1510,7 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
       totalBytes: 100,
       estimatedTokens: 32,
       maxContextTokens: 8192,
+      roomierLimit: null,
       redactionStats: {
         secretsBlocked: 0,
         envValues: 0,

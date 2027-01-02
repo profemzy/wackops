@@ -54,7 +54,7 @@ import type {
   ResourceDetail,
   ResourceRef,
 } from '@/types/ipc';
-import { formatAge, formatUtcTimestamp, gitOpsDriftWarning, gitOpsOwnerName } from '@/types/ipc';
+import { formatAge, formatUtcTimestamp, gitOpsDriftWarning, gitOpsOwnerName, missingEvidence } from '@/types/ipc';
 import { shortcut } from '@/platform';
 
 export type InspectorTab = 'overview' | 'yaml' | 'events' | 'logs' | 'debug' | 'actions' | 'ai';
@@ -1591,6 +1591,7 @@ export function ResourceInspector({
                     preparing={aiSession.state.preparing}
                     onToggleAttachment={(id, enabled) => void aiSession.toggleAttachment(id, enabled)}
                     onToggleScrubPii={(enabled) => void aiSession.toggleScrubPii(enabled)}
+                    onRaiseLimit={(limit) => void aiSession.raiseLimit(limit)}
                     onSend={() =>
                       aiSession.state.manifest && void aiSession.sendManifest(aiSession.state.manifest)
                     }
@@ -1607,6 +1608,7 @@ export function ResourceInspector({
                     title={`${effectiveKind}/${target.name}`}
                     question={aiSession.state.question}
                     names={aiSession.names}
+                    missing={missingEvidence(aiSession.state.manifest)}
                     modelLabel={aiSession.state.manifest?.model}
                     endpointHost={aiSession.state.manifest?.endpointHost}
                     streaming={aiSession.state.streaming}

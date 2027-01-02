@@ -1357,6 +1357,7 @@ mod tests {
             attachments: vec![serde_json::from_value(attachment).unwrap()],
             disabled_attachment_ids: Vec::new(),
             scrub_network_and_pii: None,
+            max_context_tokens: None,
         };
         let prepared = connected.engine.prepare_ai_prompt(request).await.unwrap();
         // The redaction takes nothing out, also if a name ends like the one of a credential

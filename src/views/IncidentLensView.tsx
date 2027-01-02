@@ -22,7 +22,7 @@ import type {
   RequestState,
   ResourceRef,
 } from '@/types/ipc';
-import { allowsNumericCount, formatRelativeTime, scopeLabel } from '@/types/ipc';
+import { allowsNumericCount, formatRelativeTime, scopeLabel, missingEvidence } from '@/types/ipc';
 
 interface IncidentLensViewProps {
   context: ContextInfo | null;
@@ -400,6 +400,7 @@ export function IncidentLensView({
             preparing={aiSession.state.preparing}
             onToggleAttachment={(id, enabled) => void aiSession.toggleAttachment(id, enabled)}
             onToggleScrubPii={(enabled) => void aiSession.toggleScrubPii(enabled)}
+            onRaiseLimit={(limit) => void aiSession.raiseLimit(limit)}
             onSend={() =>
               aiSession.state.manifest && void aiSession.sendManifest(aiSession.state.manifest)
             }
@@ -417,6 +418,7 @@ export function IncidentLensView({
             title={`Check-up (${scopeLabel(scope)})`}
             question={aiSession.state.turns.length > 0 ? aiSession.state.question : null}
             names={aiSession.names}
+            missing={missingEvidence(aiSession.state.manifest)}
             modelLabel={aiSession.state.manifest?.model}
             endpointHost={aiSession.state.manifest?.endpointHost}
             streaming={aiSession.state.streaming}

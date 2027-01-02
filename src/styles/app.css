@@ -3566,6 +3566,24 @@ dialog::backdrop {
   outline-offset: -2px;
 }
 
+.ai-shortened {
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px;
+  padding: 6px 10px;
+  font-size: 0.78rem;
+}
+
+.ai-shortened > div {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.ai-shortened > svg {
+  flex-shrink: 0;
+}
+
 .ai-names-note {
   margin: 0;
   font-size: 0.74rem;
