@@ -31,7 +31,11 @@ fn is_scaler(kind: &ApiResourceDescriptor) -> bool {
 }
 
 fn is_queueing(kind: &ApiResourceDescriptor) -> bool {
-    kind.group == "kueue.x-k8s.io" && matches!(kind.kind.as_str(), "ClusterQueue" | "Workload")
+    kind.group == "kueue.x-k8s.io"
+        && matches!(
+            kind.kind.as_str(),
+            "ClusterQueue" | "LocalQueue" | "Workload"
+        )
 }
 
 fn is_scaled(kind: &ApiResourceDescriptor) -> bool {
@@ -46,7 +50,7 @@ struct AiObjects {
     /// KEDA ScaledObjects, and the Deployments and StatefulSets that they can scale.
     scalers: Vec<ResourceSummary>,
     scaled: Vec<ResourceSummary>,
-    /// Kueue ClusterQueues and Workloads.
+    /// Kueue ClusterQueues, LocalQueues and Workloads.
     queues: Vec<ResourceSummary>,
     unread: Vec<UnreadSource>,
 }
@@ -396,6 +400,7 @@ mod tests {
         stateful_sets: Option<Vec<Value>>,
         scalers: Option<Vec<Value>>,
         queues: Option<Vec<Value>>,
+        local_queues: Option<Vec<Value>>,
         queued: Option<Vec<Value>>,
         denied: Vec<&'static str>,
         /// What the exporter in each of these Pods answers. It never answers if this is empty.
@@ -455,6 +460,13 @@ mod tests {
                     "clusterqueues",
                     "ClusterQueue",
                     &self.queues,
+                ),
+                (
+                    "kueue.x-k8s.io",
+                    "v1beta2",
+                    "localqueues",
+                    "LocalQueue",
+                    &self.local_queues,
                 ),
                 (
                     "kueue.x-k8s.io",
@@ -1026,12 +1038,32 @@ mod tests {
                 ] }
             })
         };
+        let local_queue = |namespace: &str, name: &str, cluster_queue: &str| {
+            json!({
+                "metadata": { "name": name, "namespace": namespace, "uid": format!("{namespace}-{name}") },
+                "spec": { "clusterQueue": cluster_queue }
+            })
+        };
+        // Kueue makes each Pod of a group an owner
+        let mut group = workload("ai", "group", Some(("Pod", "gone")), gpus("1"));
+        let second =
+            json!({ "apiVersion": "v1", "kind": "Pod", "name": "member", "uid": "pod-member" });
+        group["metadata"]["ownerReferences"]
+            .as_array_mut()
+            .unwrap()
+            .push(second);
         let mut running = workload("ai", "running", None, gpus("1"));
         running["status"] = json!({ "conditions": [{ "type": "Admitted", "status": "True" }] });
         let cluster = |denied| Cluster {
             queues: Some(vec![
                 queue("web", "cpu"),
                 queue("research", "nvidia.com/gpu"),
+                queue("art", "amd.com/gpu"),
+            ]),
+            local_queues: Some(vec![
+                local_queue("payments", "team-a", "research"),
+                local_queue("payments", "team-b", "web"),
+                local_queue("ai", "team-a", "art"),
             ]),
             queued: Some(vec![
                 workload("payments", "job-train", Some(("Job", "train")), gpus("2")),
@@ -1043,17 +1075,21 @@ mod tests {
                     json!({ "cpu": "1" }),
                 ),
                 workload("ai", "bare", None, gpus("1")),
+                group.clone(),
                 running.clone(),
             ]),
             denied,
-            ..gpu_cluster(vec![waiting("ai", "notebook", "1", "SchedulingGated")])
+            ..gpu_cluster(vec![
+                waiting("ai", "member", "1", "SchedulingGated"),
+                waiting("ai", "notebook", "1", "SchedulingGated"),
+            ])
         };
         let connected = cluster(vec![]).connect().await;
         let overview = connected.overview(&NamespaceScope::AllNamespaces).await;
         let queues: Vec<_> = overview.queues.iter().map(|q| &q.target.name).collect();
-        assert_eq!(queues, ["research"]);
+        assert_eq!(queues, ["art", "research"]);
         assert_eq!(overview.queues[0].status_label, "Active");
-        assert_eq!(overview.queues[0].facts.quotas[0].quota, 4);
+        assert_eq!(overview.queues[0].facts.quotas[0].quota, Some(4));
         let queued: Vec<_> = overview
             .queued
             .iter()
@@ -1061,20 +1097,31 @@ mod tests {
                 (
                     w.target.name.as_str(),
                     w.owner.as_deref(),
+                    w.cluster_queue.as_deref(),
                     w.requests["nvidia.com/gpu"],
                 )
             })
             .collect();
         assert_eq!(
             queued,
-            [("bare", None, 2), ("job-train", Some("Job train"), 4)]
+            [
+                ("bare", None, Some("art"), 2),
+                ("job-train", Some("Job train"), Some("research"), 4)
+            ]
         );
         assert_eq!(
             overview.queued[0].reason.as_deref(),
             Some("not enough quota")
         );
-        let notebook = overview.waiting[0].unscheduled_reason.as_deref();
-        assert_eq!(notebook, Some("Waits in queue team-a. not enough quota"));
+        for pod in &overview.waiting {
+            assert_eq!(
+                pod.unscheduled_reason.as_deref(),
+                Some("Waits in queue art (through the local queue team-a). not enough quota"),
+                "{}",
+                pod.target.name
+            );
+        }
+        assert_eq!(overview.waiting.len(), 2);
         assert!(overview.unread.is_empty());
 
         // The queues belong to no namespace, what waits in them does
@@ -1086,7 +1133,13 @@ mod tests {
         let of_kueue = requests.iter().filter(|r| r.contains("kueue"));
         let of_kueue: BTreeSet<_> = of_kueue.map(String::as_str).collect();
         let base = "/apis/kueue.x-k8s.io/v1beta2";
-        let expected = ["clusterqueues", "namespaces/ai/workloads", "workloads"];
+        let expected = [
+            "clusterqueues",
+            "localqueues",
+            "namespaces/ai/localqueues",
+            "namespaces/ai/workloads",
+            "workloads",
+        ];
         assert_eq!(
             of_kueue,
             expected
@@ -1100,13 +1153,59 @@ mod tests {
 
         for (path, kind) in [
             ("/apis/kueue.x-k8s.io/v1beta2/clusterqueues", "ClusterQueue"),
+            ("/apis/kueue.x-k8s.io/v1beta2/localqueues", "LocalQueue"),
             ("/apis/kueue.x-k8s.io/v1beta2/workloads", "Workload"),
         ] {
             let connected = cluster(vec![path]).connect().await;
             let overview = connected.overview(&NamespaceScope::AllNamespaces).await;
             let unread: Vec<_> = overview.unread.iter().map(|u| &u.resource).collect();
             assert_eq!(unread, [kind]);
+            if kind == "LocalQueue" {
+                assert_eq!(overview.queued[0].queue.as_deref(), Some("team-a"));
+                assert_eq!(overview.queued[0].cluster_queue, None);
+                let pod = overview.waiting[0].unscheduled_reason.as_deref();
+                assert_eq!(
+                    pod,
+                    Some("Waits in the local queue team-a. not enough quota")
+                );
+            }
         }
+    }
+
+    #[test]
+    fn reads_only_the_queues_of_kueue() {
+        for (group, kind, expected) in [
+            ("kueue.x-k8s.io", "ClusterQueue", true),
+            ("kueue.x-k8s.io", "ResourceFlavor", false),
+            ("example.com", "Workload", false),
+        ] {
+            let descriptor = ApiResourceDescriptor {
+                group: group.into(),
+                version: "v1".into(),
+                api_version: format!("{group}/v1"),
+                kind: kind.into(),
+                plural: String::new(),
+                namespaced: true,
+                verbs: Vec::new(),
+                is_crd: true,
+                category: String::new(),
+                printer_columns: Vec::new(),
+            };
+            assert_eq!(is_queueing(&descriptor), expected, "{group} {kind}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_demo_shows_a_job_that_waits_in_a_queue() {
+        let engine = WackOpsEngine::new_for_test();
+        let context = engine.enable_demo_mode().await[0].id.clone();
+        let all = NamespaceScope::AllNamespaces;
+        let overview = engine.get_gpu_overview(&context, Generation(0), &all).await;
+        let overview = overview.data.unwrap();
+        let queued = &overview.queued[0];
+        assert_eq!(queued.target.name, "job-evaluate-7d2f1");
+        let cluster_queue = queued.cluster_queue.as_deref();
+        assert_eq!(cluster_queue, Some(&*overview.queues[0].target.name));
     }
 
     #[tokio::test]

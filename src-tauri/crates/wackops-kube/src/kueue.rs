@@ -1,6 +1,6 @@
 //! Reads the queues of Kueue and what waits in them. Its versions v1beta1 and v1beta2 differ little.
 
-use crate::gpu::{condition, is_gpu_resource, pod_requests};
+use crate::gpu::{condition, is_gpu_resource, pod_requests, whole_number};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use wackops_domain::{GpuCounts, GpuFacts, HealthStatus, QueueFacts, QueueQuota, QueuedFacts};
@@ -13,12 +13,15 @@ fn list<'a>(value: &'a Value, pointer: &str) -> impl Iterator<Item = &'a Value> 
 }
 
 fn count(value: Option<&Value>) -> Option<i64> {
-    let value = value?;
-    value.as_i64().or_else(|| value.as_str()?.parse().ok())
+    whole_number(value?)
+}
+
+fn field<'a>(data: &'a Value, name: &str, field: &str) -> Option<&'a str> {
+    condition(data, name)?.get(field)?.as_str()
 }
 
 fn is(data: &Value, name: &str, status: &str) -> bool {
-    condition(data, name).and_then(|c| c.get("status")?.as_str()) == Some(status)
+    field(data, name, "status") == Some(status)
 }
 
 /// What a condition says, unless it is true.
@@ -32,28 +35,34 @@ fn message(data: &Value, name: &str) -> Option<String> {
 
 pub fn cluster_queue(data: &Value) -> Status {
     let text = |pointer| data.pointer(pointer).and_then(Value::as_str);
-    let mut quotas: BTreeMap<String, i64> = BTreeMap::new();
+    // One value that cannot be read makes the sum unknown
+    let mut quotas: BTreeMap<String, Option<i64>> = BTreeMap::new();
     for flavor in list(data, "/spec/resourceGroups").flat_map(|group| list(group, "/flavors")) {
         for resource in list(flavor, "/resources") {
             let name = resource.get("name").and_then(Value::as_str);
             if let Some(name) = name.filter(|name| is_gpu_resource(name)) {
-                *quotas.entry(name.into()).or_default() +=
-                    count(resource.get("nominalQuota")).unwrap_or(0);
+                let sum = quotas.entry(name.into()).or_insert(Some(0));
+                let quota = count(resource.get("nominalQuota"));
+                *sum = sum.zip(quota).map(|(sum, quota)| sum + quota);
             }
         }
     }
-    let usage = |name: &str, field: &str| {
+    let usage = |name: &str, read: fn(&Value) -> Option<i64>| -> Option<i64> {
         let flavors = list(data, "/status/flavorsUsage");
         let resources = flavors.flat_map(|flavor| list(flavor, "/resources"));
         let own = resources.filter(|r| r.get("name").and_then(Value::as_str) == Some(name));
-        let counts: Vec<i64> = own.filter_map(|r| count(r.get(field))).collect();
-        (!counts.is_empty()).then(|| counts.iter().sum())
+        let mut counts = own.map(read).peekable();
+        counts.peek()?;
+        counts.sum()
     };
     let quotas = quotas
         .into_iter()
         .map(|(resource, quota)| QueueQuota {
-            used: usage(&resource, "total"),
-            borrowed: usage(&resource, "borrowed").unwrap_or(0),
+            used: usage(&resource, |r| count(r.get("total"))),
+            borrowed: usage(&resource, |r| match r.get("borrowed") {
+                None => Some(0),
+                borrowed => count(borrowed),
+            }),
             resource,
             quota,
         })
@@ -72,8 +81,15 @@ pub fn cluster_queue(data: &Value) -> Status {
     (label, health, Some(GpuFacts::Queue(facts)))
 }
 
+pub fn local_queue(data: &Value) -> Status {
+    let (label, health) = queue_status(data);
+    let target = data.pointer("/spec/clusterQueue").and_then(Value::as_str);
+    let facts = target.map(|name| GpuFacts::LocalQueue(name.into()));
+    (label, health, facts)
+}
+
 /// Of a ClusterQueue or a LocalQueue.
-pub fn queue_status(data: &Value) -> (&'static str, HealthStatus) {
+fn queue_status(data: &Value) -> (&'static str, HealthStatus) {
     let policy = data.pointer("/spec/stopPolicy").and_then(Value::as_str);
     if matches!(policy, Some("Hold" | "HoldAndDrain")) {
         // Someone stopped it on purpose
@@ -81,16 +97,41 @@ pub fn queue_status(data: &Value) -> (&'static str, HealthStatus) {
     } else if is(data, "Active", "True") {
         ("Active", HealthStatus::Healthy)
     } else if is(data, "Active", "False") {
-        ("Not Active", HealthStatus::Danger)
+        let health = match field(data, "Active", "reason") {
+            // Perhaps someone stopped the ClusterQueue on purpose. That one tells
+            Some("ClusterQueueIsInactive") => HealthStatus::Warning,
+            _ => HealthStatus::Danger,
+        };
+        ("Not Active", health)
     } else {
         ("Unknown", HealthStatus::Unknown)
     }
 }
 
+/// Name, state and message of an admission check, unless it is ready.
+fn open_check(check: &Value) -> Option<String> {
+    let text = |field: &str| check.get(field)?.as_str().filter(|text| !text.is_empty());
+    let state = text("state").unwrap_or("Unknown");
+    if state == "Ready" {
+        return None;
+    }
+    let name = text("name")?;
+    Some(match text("message") {
+        Some(message) => format!("{name} ({state}, {})", message.trim_end_matches('.')),
+        None => format!("{name} ({state})"),
+    })
+}
+
 pub fn workload(data: &Value) -> Status {
     let is_true = |name| is(data, name, "True");
     if is_true("Finished") {
-        return ("Finished", HealthStatus::Healthy, None);
+        let (label, health) = match field(data, "Finished", "reason") {
+            Some("Succeeded") => ("Finished", HealthStatus::Healthy),
+            Some("Failed") => ("Failed", HealthStatus::Danger),
+            // It ended, but this does not say how
+            _ => ("Finished", HealthStatus::Info),
+        };
+        return (label, health, None);
     }
     if data.pointer("/spec/active") == Some(&Value::Bool(false)) {
         return ("Deactivated", HealthStatus::Info, None);
@@ -101,12 +142,15 @@ pub fn workload(data: &Value) -> Status {
     let has_quota = is_true("QuotaReserved");
     let reason = match has_quota {
         true => {
-            let checks = list(data, "/status/admissionChecks");
-            let open = checks.filter(|c| c.get("state").and_then(Value::as_str) != Some("Ready"));
-            let names: Vec<&str> = open.filter_map(|c| c.get("name")?.as_str()).collect();
-            Some(match names.is_empty() {
+            let open: Vec<String> = list(data, "/status/admissionChecks")
+                .filter_map(open_check)
+                .collect();
+            Some(match open.is_empty() {
                 true => "Its quota is reserved, but Kueue has not admitted it yet.".into(),
-                false => format!("Its quota is reserved. It waits for: {}.", names.join(", ")),
+                false => format!(
+                    "Its quota is reserved. Admission checks that are not ready: {}.",
+                    open.join("; ")
+                ),
             })
         }
         false => message(data, "QuotaReserved").or(message(data, "Admitted")),
@@ -168,11 +212,11 @@ mod tests {
         assert_eq!((label, health), ("Active", HealthStatus::Healthy));
         let quota = |used, borrowed| QueueQuota {
             resource: "nvidia.com/gpu".into(),
-            quota: 6,
+            quota: Some(6),
             used,
             borrowed,
         };
-        assert_eq!(facts.quotas, [quota(Some(6), 1)]);
+        assert_eq!(facts.quotas, [quota(Some(6), Some(1))]);
         assert_eq!(facts.cohort.as_deref(), Some("research"));
         assert_eq!((facts.waiting, facts.admitted), (Some(3), Some(2)));
         assert_eq!(facts.problem, None);
@@ -183,10 +227,50 @@ mod tests {
             json!({}),
         );
         assert_eq!(label, "Unknown");
-        assert_eq!(facts.quotas, [quota(None, 0)]);
+        assert_eq!(facts.quotas, [quota(None, None)]);
         assert_eq!(
             (facts.cohort.as_deref(), facts.waiting),
             (Some("old"), None)
+        );
+
+        // Flavors in groups of their own, and a name that is empty
+        let groups = json!([
+            { "flavors": [flavor("a100", json!("1k"))] },
+            { "flavors": [flavor("l4", json!("512"))] }
+        ]);
+        let usage = json!({ "flavorsUsage": [used("a100", "1k", "0"), used("l4", "100", "0")] });
+        let (_, _, facts) = queue(json!({ "resourceGroups": groups, "cohortName": "" }), usage);
+        assert_eq!(
+            facts.quotas,
+            [QueueQuota {
+                resource: "nvidia.com/gpu".into(),
+                quota: Some(1512),
+                used: Some(1100),
+                borrowed: Some(0),
+            }]
+        );
+        assert_eq!(facts.cohort, None);
+    }
+
+    #[test]
+    fn a_number_that_cannot_be_read_makes_the_sum_unknown() {
+        let gpus = |fields: Value| {
+            let mut resource = fields;
+            resource["name"] = json!("nvidia.com/gpu");
+            json!({ "resources": [resource] })
+        };
+        let (_, _, facts) = queue(
+            json!({ "resourceGroups": [{ "flavors": [
+                gpus(json!({ "nominalQuota": "many" })), gpus(json!({ "nominalQuota": "8" }))
+            ] }] }),
+            json!({ "flavorsUsage": [
+                gpus(json!({ "total": "3", "borrowed": "?" })), gpus(json!({ "borrowed": "1" }))
+            ] }),
+        );
+        let quota = &facts.quotas[0];
+        assert_eq!(
+            (quota.quota, quota.used, quota.borrowed),
+            (None, None, None)
         );
     }
 
@@ -201,6 +285,27 @@ mod tests {
         for policy in ["Hold", "HoldAndDrain"] {
             let (label, health, _) = queue(json!({ "stopPolicy": policy }), inactive.clone());
             assert_eq!((label, health), ("Stopped", HealthStatus::Info));
+        }
+        let (label, health, facts) = local_queue(&json!({
+            "spec": { "clusterQueue": "research" },
+            "status": { "conditions": [
+                { "type": "Active", "status": "False", "reason": "ClusterQueueIsInactive" }
+            ] }
+        }));
+        assert_eq!((label, health), ("Not Active", HealthStatus::Warning));
+        assert_eq!(facts, Some(GpuFacts::LocalQueue("research".into())));
+    }
+
+    #[test]
+    fn a_failed_workload_does_not_look_fine() {
+        for (reason, label, health) in [
+            ("Succeeded", "Finished", HealthStatus::Healthy),
+            ("Failed", "Failed", HealthStatus::Danger),
+            ("OutOfSync", "Finished", HealthStatus::Info),
+        ] {
+            let finished = json!({ "type": "Finished", "status": "True", "reason": reason });
+            let read = workload(&json!({ "status": { "conditions": [finished] } }));
+            assert_eq!(read, (label, health, None), "{reason}");
         }
     }
 
@@ -254,13 +359,20 @@ mod tests {
             ("Admitted", "False"),
         ]);
         assert_eq!(waits(evicted), ("Pending", about("QuotaReserved")));
+        let not_admitted = conditions(&[("Admitted", "False")]);
+        assert_eq!(waits(not_admitted), ("Pending", about("Admitted")));
         let mut checked = conditions(&[("QuotaReserved", "True")]);
         let (label, reason) = waits(checked.clone());
         assert_eq!(label, "Quota Reserved");
         assert!(reason.contains("has not admitted it yet"), "{reason}");
         checked["admissionChecks"] = json!([
-            { "name": "budget", "state": "Ready" }, { "name": "provisioning", "state": "Pending" }
+            { "name": "budget", "state": "Ready" }, { "name": "provisioning", "state": "Pending" },
+            { "name": "zone", "state": "Rejected", "message": "no nodes." }
         ]);
-        assert!(waits(checked).1.ends_with("It waits for: provisioning."));
+        let reason = waits(checked).1;
+        assert!(
+            reason.ends_with("not ready: provisioning (Pending); zone (Rejected, no nodes)."),
+            "{reason}"
+        );
     }
 }

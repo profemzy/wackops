@@ -1,4 +1,14 @@
-import type { GpuNode, GpuQueue, GpuSharing, GpuSlots, GpuTotals, GpuUnit, QueueQuota, WorkloadScaler } from '@/types/ipc';
+import type {
+  GpuNode,
+  GpuQueue,
+  GpuSharing,
+  GpuSlots,
+  GpuTotals,
+  GpuUnit,
+  QueuedWorkload,
+  QueueQuota,
+  WorkloadScaler,
+} from '@/types/ipc';
 
 export const UNIT_NOUN: Record<GpuUnit, string> = { gpu: 'GPU', share: 'share', partition: 'partition' };
 
@@ -17,8 +27,13 @@ export function plural(count: number, noun: string): string {
 }
 
 export function describeQuota({ resource, quota, used, borrowed }: QueueQuota): string {
-  const extra = borrowed > 0 ? `, ${borrowed} borrowed` : '';
-  return `${used ?? 'unknown'} of ${quota} × ${resource} in use${extra}`;
+  const extra = borrowed ? `, ${borrowed} borrowed` : '';
+  return `${used ?? 'unknown'} of ${quota ?? 'unknown'} × ${resource} in use${extra}`;
+}
+
+export function describePlace({ queue, clusterQueue }: QueuedWorkload): string {
+  if (!queue) return '';
+  return clusterQueue ? ` in queue ${clusterQueue} (through the local queue ${queue})` : ` in the local queue ${queue}`;
 }
 
 /** The workloads of a queue, which need not all ask for GPUs. */

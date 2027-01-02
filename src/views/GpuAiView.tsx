@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Boxes, CircleDashed, Cpu, GitBranch, Hourglass, ListOrdered, MemoryStick, RefreshCw, Rocket } from 'lucide-react';
 import { getApi } from '@/api/client';
 import { DataTable, type ColumnDef } from '@/components/DataTable';
@@ -11,6 +11,7 @@ import { useGpuLive, type GpuLiveState } from '@/components/useGpuLive';
 import {
   describeFree,
   describeNode,
+  describePlace,
   describeQueue,
   describeQuota,
   describeScaler,
@@ -55,6 +56,7 @@ const MAX_VISIBLE_ROWS = 10;
 /** Table header and borders. */
 const TABLE_FRAME_HEIGHT = 37;
 const NODES_SHOWN_FIRST = 12;
+const WAITING_SHOWN_FIRST = 5;
 
 /** Why a number is missing. */
 function missingReason(state: RequestState): string {
@@ -72,6 +74,40 @@ function needsAttention(node: GpuNode): boolean {
     node.slots.some((s) => s.allocatable < s.capacity) ||
     node.pods.some((p) => !p.ready) ||
     node.platform.some((p) => p.health !== 'healthy')
+  );
+}
+
+/** Hundreds of jobs can wait, and the rest of the page comes after them. */
+function WaitingList<T>({
+  label,
+  noun,
+  items,
+  renderItem,
+}: {
+  label: string;
+  noun: string;
+  items: T[];
+  renderItem: (item: T) => ReactNode;
+}) {
+  const [allShown, setAllShown] = useState(false);
+  if (items.length === 0) return null;
+  return (
+    <>
+      <ul className="gpu-waiting" aria-label={label}>
+        {(allShown ? items : items.slice(0, WAITING_SHOWN_FIRST)).map(renderItem)}
+      </ul>
+      {items.length > WAITING_SHOWN_FIRST && (
+        <button
+          type="button"
+          className="btn"
+          style={{ alignSelf: 'flex-start' }}
+          aria-expanded={allShown}
+          onClick={() => setAllShown(!allShown)}
+        >
+          {allShown ? 'Show fewer' : `Show all ${items.length}`} {noun}
+        </button>
+      )}
+    </>
   );
 }
 
@@ -439,26 +475,23 @@ export function GpuAiView({
                   </li>
                 ))}
               </ul>
-              {queued.length > 0 && (
-                <ul className="gpu-waiting" aria-label="Waiting in a queue">
-                  {queued.map((workload) => (
-                    <li key={workload.target.uid} className="card">
-                      <button
-                        type="button"
-                        className="card-link-btn mono"
-                        onClick={() => onSelectResource(workload.target)}
-                      >
-                        {workload.target.namespace}/{workload.target.name}
-                      </button>
-                      <span className="tabular">
-                        waits{workload.queue ? ` in queue ${workload.queue}` : ''} for {listRequests(workload.requests)}
-                        {workload.owner ? ` (${workload.owner})` : ''}
-                      </span>
-                      <p>{workload.reason ?? 'Kueue has not given a reason yet.'}</p>
-                    </li>
-                  ))}
-                </ul>
-              )}
+              <WaitingList
+                label="Waiting in a queue"
+                noun="waiting workloads"
+                items={queued}
+                renderItem={(workload) => (
+                  <li key={workload.target.uid} className="card">
+                    <button type="button" className="card-link-btn mono" onClick={() => onSelectResource(workload.target)}>
+                      {workload.target.namespace}/{workload.target.name}
+                    </button>
+                    <span className="tabular">
+                      {workload.owner && `${workload.owner} `}waits{describePlace(workload)} for{' '}
+                      {listRequests(workload.requests)}
+                    </span>
+                    <p>{workload.reason ?? 'Kueue has not given a reason yet.'}</p>
+                  </li>
+                )}
+              />
             </>
           )}
 
@@ -470,23 +503,20 @@ export function GpuAiView({
                   Waiting for a GPU
                 </h2>
               </div>
-              <ul className="gpu-waiting">
-                {waiting.map((pod) => (
+              <WaitingList
+                label="Waiting for a GPU"
+                noun="waiting Pods"
+                items={waiting}
+                renderItem={(pod) => (
                   <li key={pod.target.uid} className="card">
-                    <button
-                      type="button"
-                      className="card-link-btn mono"
-                      onClick={() => onSelectResource(pod.target)}
-                    >
+                    <button type="button" className="card-link-btn mono" onClick={() => onSelectResource(pod.target)}>
                       {pod.target.namespace}/{pod.target.name}
                     </button>
-                    <span className="tabular">
-                      asks for {listRequests(pod.requests)}
-                    </span>
+                    <span className="tabular">asks for {listRequests(pod.requests)}</span>
                     <p>{pod.unscheduledReason ?? 'The scheduler has not given a reason yet.'}</p>
                   </li>
-                ))}
-              </ul>
+                )}
+              />
             </>
           )}
 

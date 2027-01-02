@@ -33,6 +33,8 @@ pub enum GpuFacts {
     },
     Scaler(ScalerFacts),
     Queue(QueueFacts),
+    /// A Kueue LocalQueue, with the name of its ClusterQueue.
+    LocalQueue(String),
     Queued(QueuedFacts),
 }
 
@@ -95,11 +97,11 @@ impl ScalerFacts {
 #[serde(rename_all = "camelCase")]
 pub struct QueueQuota {
     pub resource: String,
-    pub quota: i64,
+    pub quota: Option<i64>,
     /// `None` until Kueue reports it.
     pub used: Option<i64>,
     /// The part of `used` that belongs to other queues of its cohort.
-    pub borrowed: i64,
+    pub borrowed: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,6 +120,7 @@ pub struct QueueFacts {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueuedFacts {
     pub requests: GpuCounts,
+    /// The LocalQueue.
     pub queue: Option<String>,
     pub reason: Option<String>,
 }
@@ -140,7 +143,10 @@ pub struct QueuedWorkload {
     /// What the workload stands for, such as `Job train`.
     pub owner: Option<String>,
     pub requests: GpuCounts,
+    /// The LocalQueue.
     pub queue: Option<String>,
+    /// The queue that `queue` leads to, if it is known.
+    pub cluster_queue: Option<String>,
     pub reason: Option<String>,
 }
 

@@ -669,11 +669,11 @@ export interface GpuWorkload {
 
 export interface QueueQuota {
   resource: string;
-  quota: number;
+  quota: number | null;
   /** `null` until Kueue reports it. */
   used: number | null;
   /** The part of `used` that belongs to other queues of its cohort. */
-  borrowed: number;
+  borrowed: number | null;
 }
 
 export interface GpuQueue {
@@ -694,7 +694,10 @@ export interface QueuedWorkload {
   /** What the workload stands for, such as `Job train`. */
   owner: string | null;
   requests: Record<string, number>;
+  /** The LocalQueue. */
   queue: string | null;
+  /** The queue that `queue` leads to, if it is known. */
+  clusterQueue: string | null;
   reason: string | null;
 }
 

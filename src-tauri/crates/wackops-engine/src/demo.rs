@@ -107,6 +107,7 @@ impl DemoCluster {
 
         for (kind, plural, namespaced) in [
             ("ClusterQueue", "clusterqueues", false),
+            ("LocalQueue", "localqueues", true),
             ("Workload", "workloads", true),
         ] {
             descriptors.push(ApiResourceDescriptor {
@@ -1062,6 +1063,17 @@ fn gpu_resources(ctx_id: &ContextId, now: DateTime<Utc>) -> Vec<ResourceSummary>
             }),
         ),
         (
+            "LocalQueue",
+            json!({
+                "metadata": meta("research", json!({})),
+                "spec": { "clusterQueue": "training" },
+                "status": {
+                    "pendingWorkloads": 1, "admittedWorkloads": 0,
+                    "conditions": [{ "type": "Active", "status": "True", "reason": "Ready", "message": "Can submit new workloads to localQueue" }]
+                }
+            }),
+        ),
+        (
             "Workload",
             json!({
                 "metadata": meta("job-evaluate-7d2f1", json!({})),
@@ -1180,6 +1192,7 @@ fn gpu_resources(ctx_id: &ContextId, now: DateTime<Utc>) -> Vec<ResourceSummary>
                 "Deployment" => ("apps/v1", "deployments"),
                 "ScaledObject" => ("keda.sh/v1alpha1", "scaledobjects"),
                 "ClusterQueue" => ("kueue.x-k8s.io/v1beta2", "clusterqueues"),
+                "LocalQueue" => ("kueue.x-k8s.io/v1beta2", "localqueues"),
                 "Workload" => ("kueue.x-k8s.io/v1beta2", "workloads"),
                 _ => ("serving.kserve.io/v1beta1", "inferenceservices"),
             };

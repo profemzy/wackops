@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { act, fireEvent, render, screen, within } from '@testing-library/react';
+import { cleanup, act, fireEvent, render, screen, within } from '@testing-library/react';
 import { resetApiClient, setApiClientForTesting, type WackOpsApi } from '@/api/client';
 import { describeStart } from '@/components/GpuStartTimeline';
 import { GpuAiView } from '@/views/GpuAiView';
@@ -180,24 +180,54 @@ describe('GPU & AI view', () => {
     const held = {
       ...queue,
       target: ref('ClusterQueue', 'held'),
-      quotas: [{ resource: 'nvidia.com/gpu', quota: 4, used: null, borrowed: 0 }],
+      health: 'info' as const,
+      statusLabel: 'Stopped',
+      quotas: [
+        { resource: 'nvidia.com/gpu', quota: 4, used: null, borrowed: null },
+        { resource: 'amd.com/gpu', quota: null, used: 2, borrowed: 0 },
+      ],
       cohort: null,
       waiting: null,
       admitted: null,
       problem: 'It is stopped.',
     };
-    const train = { target: ref('Workload', 'job-train'), owner: 'Job train', requests: { 'nvidia.com/gpu': 4 }, queue: 'team-a', reason: 'not enough quota' };
-    const bare = { target: ref('Workload', 'bare'), owner: null, requests: { 'nvidia.com/gpu': 1 }, queue: null, reason: null };
-    const { onSelectResource } = show({ ...empty, queues: [queue, held], queued: [train, bare] });
+    const train = { target: ref('Workload', 'job-train'), owner: 'Job train', requests: { 'nvidia.com/gpu': 4 }, queue: 'team-a', clusterQueue: 'research', reason: 'not enough quota' };
+    const other = { ...train, target: ref('Workload', 'other'), clusterQueue: null };
+    const bare = { target: ref('Workload', 'bare'), owner: null, requests: { 'nvidia.com/gpu': 1 }, queue: null, clusterQueue: null, reason: null };
+    const { onSelectResource } = show({ ...empty, queues: [queue, held], queued: [train, bare, other] });
     const queues = within(await screen.findByRole('list', { name: 'GPU queues' })).getAllByRole('listitem');
     expect(queues[0]).toHaveTextContent('researchActive9 of 8 × nvidia.com/gpu in use, 1 borrowed2 waiting, 3 admitted. Shares quota in cohort lab.');
-    expect(queues[1]).toHaveTextContent('heldActiveunknown of 4 × nvidia.com/gpu in useIt is stopped. Unknown waiting, unknown admitted.');
+    expect(queues[1]).toHaveTextContent('heldStoppedunknown of 4 × nvidia.com/gpu in use2 of unknown × amd.com/gpu in useIt is stopped. Unknown waiting, unknown admitted.');
     const waiting = within(screen.getByRole('list', { name: 'Waiting in a queue' })).getAllByRole('listitem');
-    expect(waiting[0]).toHaveTextContent('ai/job-trainwaits in queue team-a for 4 × nvidia.com/gpu (Job train)not enough quota');
+    expect(waiting[0]).toHaveTextContent('ai/job-trainJob train waits in queue research (through the local queue team-a) for 4 × nvidia.com/gpunot enough quota');
+    expect(waiting[2]).toHaveTextContent('waits in the local queue team-a for 4');
+    expect(screen.queryByRole('button', { name: /^Show all/ })).not.toBeInTheDocument();
+    expect(within(queues[0]!).getByText('Active').closest('.status-pill')).toHaveClass('healthy');
+    expect(within(queues[1]!).getByText('Stopped').closest('.status-pill')).not.toHaveClass('healthy');
     expect(waiting[1]).toHaveTextContent('ai/barewaits for 1 × nvidia.com/gpuKueue has not given a reason yet.');
     fireEvent.click(screen.getByRole('button', { name: 'research' }));
     fireEvent.click(screen.getByRole('button', { name: 'ai/job-train' }));
     expect(onSelectResource.mock.calls.map(([target]) => target.name)).toEqual(['research', 'job-train']);
+  });
+
+  it('shows queues without waiting workloads, and waiting workloads without queues', async () => {
+    const target = ref('ClusterQueue', 'research');
+    const queue = { target, health: 'healthy' as const, statusLabel: 'Active', quotas: [], cohort: null, waiting: 0, admitted: 0, problem: null };
+    show({ ...empty, queues: [queue] });
+    expect(await screen.findByRole('list', { name: 'GPU queues' })).toBeInTheDocument();
+    expect(screen.queryByRole('list', { name: 'Waiting in a queue' })).not.toBeInTheDocument();
+    cleanup();
+
+    const queued = Array.from({ length: 30 }, (_, i) => ({
+      target: ref('Workload', `job-${i}`), owner: null, requests: { 'nvidia.com/gpu': 1 }, queue: 'team-a', clusterQueue: null, reason: null,
+    }));
+    show({ ...empty, queued });
+    const list = await screen.findByRole('list', { name: 'Waiting in a queue' });
+    expect(within(list).getAllByRole('listitem')).toHaveLength(5);
+    fireEvent.click(screen.getByRole('button', { name: 'Show all 30 waiting workloads' }));
+    expect(within(list).getAllByRole('listitem')).toHaveLength(30);
+    fireEvent.click(screen.getByRole('button', { name: 'Show fewer waiting workloads' }));
+    expect(within(list).getAllByRole('listitem')).toHaveLength(5);
   });
 
   it('shows what KEDA does with a workload', async () => {

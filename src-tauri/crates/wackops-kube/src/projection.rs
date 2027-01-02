@@ -1,6 +1,6 @@
 use crate::gpu::{condition, node_facts, pod_facts, service_facts, template_facts};
 use crate::keda::{scaler_facts, scaler_status};
-use crate::kueue::{cluster_queue, queue_status, workload};
+use crate::kueue::{cluster_queue, local_queue, workload};
 use chrono::{DateTime, Utc};
 use kube::api::DynamicObject;
 use serde_json::{Value, json};
@@ -1029,10 +1029,7 @@ pub fn project_dynamic_object(
             let (label, state_health, facts) = match kind.as_str() {
                 "ClusterQueue" => cluster_queue(data),
                 "Workload" => workload(data),
-                _ => {
-                    let (label, state_health) = queue_status(data);
-                    (label, state_health, None)
-                }
+                _ => local_queue(data),
             };
             (status_label, health, gpu) = (label.to_string(), state_health, facts);
         }
@@ -1987,6 +1984,10 @@ mod tests {
                 (label, health),
                 "{kind}"
             );
+            // Another product can have kinds with these names
+            let other = project_dynamic_object(&context, "example.com/v1", kind, "", &object);
+            assert_ne!(other.status_label, label, "{kind}");
+            assert_eq!(other.gpu, None);
         }
     }
 
