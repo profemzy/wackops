@@ -45,6 +45,16 @@ function restartedLately(c: ContainerSummary): boolean {
   return c.state === 'Running' && c.restarts > 0 && Date.now() - end < DAY_MS;
 }
 
+/** It is being stopped, or Kubernetes stopped it, so it no longer stands for its workload. */
+export function wasStopped(detail: ResourceDetail): boolean {
+  const { containers, statusLabel } = detail.summary;
+  return (
+    statusLabel === 'Terminating' ||
+    detail.conditions.some((c) => c.conditionType === 'DisruptionTarget' && c.status === 'True') ||
+    containers.some((c) => c.reason === LOST)
+  );
+}
+
 /** The work is done. Kubernetes then stops the sidecars, which may end with an error. */
 function isDone({ summary: { containers } }: ResourceDetail): boolean {
   const main = containers.filter((c) => !c.isInit);
