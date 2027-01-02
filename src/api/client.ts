@@ -42,6 +42,7 @@ import type {
   ResourceSummary,
   ScopedResponse,
   SearchResultItem,
+  SimulatedChange,
   StorageProblem,
   UserPreferences,
   WriteModeState,
@@ -140,6 +141,8 @@ export interface WackOpsApi {
   previewMutation(request: MutationRequest): Promise<ActionPreview>;
   /** Null if the change only affects the object itself. */
   getBlastRadius(previewId: string): Promise<BlastRadius | null>;
+  /** `null` if the object is already like this. */
+  simulateChange(target: ResourceRef, change: SimulatedChange): Promise<BlastRadius | null>;
   executeMutation(
     request: MutationRequest,
     confirmationText: string | null,
@@ -279,6 +282,7 @@ const tauriApi: WackOpsApi = {
   getWriteMode: (contextId) => invoke<WriteModeState>('get_write_mode', { contextId }),
   previewMutation: (request) => invoke<ActionPreview>('preview_mutation', { request }),
   getBlastRadius: (previewId) => invoke<BlastRadius | null>('get_blast_radius', { previewId }),
+  simulateChange: (target, change) => invoke<BlastRadius | null>('simulate_change', { target, change }),
   executeMutation: (request, confirmationText) =>
     invoke<ActionExecutionResult>('execute_mutation', { request, confirmationText }),
   fetchPodLogs: (contextId, namespace, podName, container, previous, timestamps, tailLines) =>

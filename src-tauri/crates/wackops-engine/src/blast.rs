@@ -4,7 +4,8 @@ use crate::{WackOpsEngine, unreadable_error};
 use futures::future::join_all;
 use wackops_domain::{
     ActionPreview, ApiResourceDescriptor, BlastRadius, ContextId, DiffLineKind, ErrorDetail,
-    Generation, MutationKind, MutationRequest, NamespaceScope, RequestState, ResourceSummary,
+    Generation, MutationKind, MutationRequest, NamespaceScope, RequestState, ResourceRef,
+    ResourceSummary, SimulatedChange,
 };
 use wackops_graph::{Change, Template, blast_radius, gpu_need, gpu_warning};
 use wackops_kube::client::list_dynamic_resources;
@@ -30,19 +31,26 @@ const KINDS: [(&str, &str, &str); 13] = [
     ("batch", "cronjobs", "CronJobs"),
 ];
 
+/// Whether the object counts Pods, and whether it replaces them for a new template.
+fn pods_of(target: &ResourceRef) -> (bool, bool) {
+    // Other kinds can count something else than Pods, or replace them in another way
+    let kind = match target.api_version.starts_with("apps/") {
+        true => target.kind.as_str(),
+        false => "",
+    };
+    (
+        matches!(kind, "Deployment" | "StatefulSet" | "ReplicaSet"),
+        matches!(kind, "Deployment" | "StatefulSet" | "DaemonSet"),
+    )
+}
+
 /// What the change does to the object, or `None` if it cannot affect anything else.
 pub(crate) fn change_of(req: &MutationRequest, preview: &ActionPreview) -> Option<Change> {
     if preview.is_noop {
         return None;
     }
     let pods = |scale_to, template| Some(Change::Pods { scale_to, template });
-    // Other kinds can count something else than Pods, or replace them in another way
-    let kind = match req.target.api_version.starts_with("apps/") {
-        true => req.target.kind.as_str(),
-        false => "",
-    };
-    let has_replicas = matches!(kind, "Deployment" | "StatefulSet" | "ReplicaSet");
-    let rolls_out = matches!(kind, "Deployment" | "StatefulSet" | "DaemonSet");
+    let (has_replicas, rolls_out) = pods_of(&req.target);
     match preview.mutation_kind {
         MutationKind::Delete => Some(Change::Delete),
         MutationKind::Restart if rolls_out => pods(None, Template::Changed),
@@ -116,7 +124,7 @@ impl WackOpsEngine {
         &self,
         preview_id: &str,
     ) -> Result<Option<BlastRadius>, ErrorDetail> {
-        let (context_id, target, change, keeps_gpus) = {
+        let (target, change, keeps_gpus) = {
             let previews = self.pending_previews.read().await;
             let Some(entry) = previews.get(preview_id) else {
                 return Err(ErrorDetail::new(
@@ -130,13 +138,57 @@ impl WackOpsEngine {
             let Some(change) = entry.change else {
                 return Ok(None);
             };
-            (
-                entry.context_id.clone(),
-                entry.target.clone(),
-                change,
-                entry.keeps_gpus,
-            )
+            (entry.target.clone(), change, entry.keeps_gpus)
         };
+        let radius = self.radius_of(&target, change, keeps_gpus).await;
+        Ok(Some(radius))
+    }
+
+    /// What a change would affect. Only reads. `None` if the object is already like this.
+    pub async fn simulate_change(
+        &self,
+        target: &ResourceRef,
+        change: SimulatedChange,
+    ) -> Result<Option<BlastRadius>, ErrorDetail> {
+        let (has_replicas, rolls_out) = pods_of(target);
+        let scales_to_zero = change == SimulatedChange::ScaleToZero;
+        let pods = |scale_to, template| Some(Change::Pods { scale_to, template });
+        let change = match change {
+            SimulatedChange::Delete => Some(Change::Delete),
+            SimulatedChange::Restart if rolls_out => pods(None, Template::Changed),
+            SimulatedChange::ScaleToZero if has_replicas => pods(Some(0), Template::Same),
+            _ => None,
+        };
+        let Some(change) = change else {
+            return Err(ErrorDetail::new(
+                "INVALID_INPUT",
+                "This kind of object cannot be changed like this.",
+                None,
+                false,
+                None,
+            ));
+        };
+        // The map can be older than the object
+        match self.read_summary(target).await {
+            Err(e) if e.to_request_state() == RequestState::NotFound => Err(ErrorDetail::new(
+                "NOT_FOUND",
+                "This object no longer exists. Refresh the map.",
+                None,
+                false,
+                None,
+            )),
+            Ok(object) if scales_to_zero && object.replicas_desired == Some(0) => Ok(None),
+            _ => Ok(Some(self.radius_of(target, change, true).await)),
+        }
+    }
+
+    async fn radius_of(
+        &self,
+        target: &ResourceRef,
+        change: Change,
+        keeps_gpus: bool,
+    ) -> BlastRadius {
+        let context_id = &target.context_id;
         let namespace = match target.kind.as_str() {
             "Namespace" => Some(target.name.clone()),
             _ => target.namespace.clone(),
@@ -148,7 +200,7 @@ impl WackOpsEngine {
             None => NamespaceScope::AllNamespaces,
         };
         let reads = KINDS.iter().map(|(group, plural, name)| {
-            let (context_id, scope) = (&context_id, &scope);
+            let scope = &scope;
             async move {
                 (
                     *name,
@@ -164,13 +216,13 @@ impl WackOpsEngine {
                 None => unread.push(name.to_string()),
             }
         }
-        let mut result = blast_radius(&target, change, &all);
-        if keeps_gpus && let Some(need) = gpu_need(&target, change, &all) {
+        let mut result = blast_radius(target, change, &all);
+        if keeps_gpus && let Some(need) = gpu_need(target, change, &all) {
             // A GPU can be held from any namespace
             let scopes = (NamespaceScope::ClusterScoped, NamespaceScope::AllNamespaces);
             let (nodes, pods) = tokio::join!(
-                self.list_related(&context_id, "", "nodes", &scopes.0),
-                self.list_related(&context_id, "", "pods", &scopes.1),
+                self.list_related(context_id, "", "nodes", &scopes.0),
+                self.list_related(context_id, "", "pods", &scopes.1),
             );
             result.warnings = gpu_warning(&need, nodes.as_deref(), pods.as_deref())
                 .into_iter()
@@ -178,7 +230,7 @@ impl WackOpsEngine {
         }
         result.unread = unread;
         result.namespace = namespace;
-        Ok(Some(result))
+        result
     }
 
     /// `None` if the list could not be read, and empty if the cluster does not have this kind.

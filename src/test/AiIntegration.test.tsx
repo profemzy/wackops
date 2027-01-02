@@ -295,6 +295,7 @@ function buildMinimalMockApi(overrides: Partial<WackOpsApi> = {}): WackOpsApi {
       reason: null,
     }),
     getBlastRadius: async () => null,
+    simulateChange: async () => ({ facts: [], warnings: [], affected: [], unread: [], namespace: null }),
     previewMutation: async () => {
       throw new Error('unused');
     },

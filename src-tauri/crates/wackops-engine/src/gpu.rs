@@ -194,7 +194,10 @@ impl WackOpsEngine {
         Ok(details)
     }
 
-    async fn read_summary(&self, target: &ResourceRef) -> Result<ResourceSummary, KubeError> {
+    pub(crate) async fn read_summary(
+        &self,
+        target: &ResourceRef,
+    ) -> Result<ResourceSummary, KubeError> {
         if let Some(demo) = self.demo_clusters.read().await.get(&target.context_id) {
             if demo.simulated_offline {
                 return Err(KubeError::Offline("simulated".into()));
@@ -307,7 +310,7 @@ mod tests {
     use wackops_domain::{
         AiServiceCount, FindingCategory, FindingSeverity, GpuLive, GpuNode, GpuSharing, GpuSummary,
         GpuTotals, GpuUnit, GpuWorkload, HealthStatus, IncidentFinding, MutationKind,
-        MutationRequest, StartStep, StartStepKind, StartStepState, WaitingGpuPods,
+        MutationRequest, SimulatedChange, StartStep, StartStepKind, StartStepState, WaitingGpuPods,
     };
 
     /// An API server with these objects. Any other path is not found, except that `denied` ones
@@ -2032,18 +2035,19 @@ mod tests {
             }
             .connect()
             .await;
-            let request = MutationRequest {
+            let target = ResourceRef {
                 context_id: context.clone(),
-                target: ResourceRef {
-                    context_id: context,
-                    api_version: "apps/v1".into(),
-                    kind: "Deployment".into(),
-                    plural: "deployments".into(),
-                    namespace: Some("ai".into()),
-                    name: "chat".into(),
-                    uid: "chat".into(),
-                    resource_version: None,
-                },
+                api_version: "apps/v1".into(),
+                kind: "Deployment".into(),
+                plural: "deployments".into(),
+                namespace: Some("ai".into()),
+                name: "chat".into(),
+                uid: "chat".into(),
+                resource_version: None,
+            };
+            let request = MutationRequest {
+                context_id: context,
+                target: target.clone(),
                 mutation_kind: kind,
                 desired_replicas: Some(2),
                 yaml_content: yaml.map(|y| y.to_string()),
@@ -2054,7 +2058,12 @@ mod tests {
             };
             let preview = engine.preview_action(request).await.unwrap();
             let radius = engine.get_blast_radius(&preview.preview_id).await.unwrap();
-            radius.unwrap().warnings.join(" ")
+            let warnings = radius.unwrap().warnings;
+            if kind == MutationKind::Restart {
+                let simulated = engine.simulate_change(&target, SimulatedChange::Restart);
+                assert_eq!(simulated.await.unwrap().unwrap().warnings, warnings);
+            }
+            warnings.join(" ")
         };
         let waits = warnings(MutationKind::Restart, None, vec![]).await;
         assert!(waits.starts_with("The update will wait"), "{waits}");
@@ -2073,6 +2082,45 @@ mod tests {
         let resources = json!({ "limits": { "cpu": "1" } });
         let fewer = edited(json!({ "name": "main", "image": "app:2", "resources": resources }));
         assert_eq!(fewer.await, "");
+    }
+
+    #[tokio::test]
+    async fn a_simulation_reads_the_object_first() {
+        let deployment = |name: &str, replicas: i64| {
+            json!({
+                "metadata": { "name": name, "namespace": "ai", "uid": name },
+                "spec": { "replicas": replicas }
+            })
+        };
+        let cluster = |denied| Cluster {
+            deployments: Some(vec![deployment("chat", 1), deployment("asleep", 0)]),
+            denied,
+            ..gpu_cluster(vec![of_deployment(
+                pod("ai", "chat-old", "gpu-1", gpus("1")),
+                "chat",
+                "v1",
+            )])
+        };
+        let simulate = async |denied, name: &str, change| {
+            let connected = cluster(denied).connect().await;
+            let mut target = connected.target("Deployment", Some("ai"), name);
+            (target.api_version, target.uid) = ("apps/v1".into(), name.into());
+            connected.engine.simulate_change(&target, change).await
+        };
+        for change in [
+            SimulatedChange::Delete,
+            SimulatedChange::Restart,
+            SimulatedChange::ScaleToZero,
+        ] {
+            let gone = simulate(vec![], "gone", change).await.unwrap_err();
+            assert!(gone.message.contains("no longer exists"), "{gone:?}");
+            // Without the right to read it, the lists still tell something
+            let path = "/apis/apps/v1/namespaces/ai/deployments/chat";
+            let found = simulate(vec![path], "chat", change).await.unwrap();
+            assert!(found.is_some(), "{change:?}");
+            let asleep = simulate(vec![], "asleep", change).await.unwrap();
+            assert_eq!(asleep.is_none(), change == SimulatedChange::ScaleToZero);
+        }
     }
 
     #[tokio::test]
