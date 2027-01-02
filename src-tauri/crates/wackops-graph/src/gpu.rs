@@ -408,13 +408,6 @@ pub fn add_queues(overview: &mut GpuOverview, objects: &[ResourceSummary]) {
             _ => {}
         }
     }
-    overview
-        .queues
-        .sort_by(|a, b| a.target.name.cmp(&b.target.name));
-    overview.queued.sort_by(|a, b| {
-        let key = |w: &QueuedWorkload| (w.target.namespace.clone(), w.target.name.clone());
-        key(a).cmp(&key(b))
-    });
 }
 
 fn workload_scaler(scaler: &ResourceSummary) -> Option<WorkloadScaler> {

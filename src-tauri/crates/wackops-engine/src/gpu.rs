@@ -1063,6 +1063,7 @@ mod tests {
                 queue("art", "amd.com/gpu"),
             ]),
             local_queues: Some(vec![
+                local_queue("payments", "before-a", "web"),
                 local_queue("payments", "team-a", "research"),
                 local_queue("payments", "team-b", "web"),
                 local_queue("ai", "team-a", "art"),

@@ -272,6 +272,14 @@ mod tests {
             (quota.quota, quota.used, quota.borrowed),
             (None, None, None)
         );
+
+        // Kueue may leave the field out if nothing is borrowed
+        let (_, _, facts) = queue(
+            json!({ "resourceGroups": [{ "flavors": [gpus(json!({ "nominalQuota": "8" }))] }] }),
+            json!({ "flavorsUsage": [gpus(json!({ "total": "3" }))] }),
+        );
+        let quota = &facts.quotas[0];
+        assert_eq!((quota.used, quota.borrowed), (Some(3), Some(0)));
     }
 
     #[test]
