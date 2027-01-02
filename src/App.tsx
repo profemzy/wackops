@@ -247,9 +247,10 @@ export function App() {
   const [clusterCheckRequested, setClusterCheckRequested] = useState(false);
   const [externalRbacDenial, setExternalRbacDenial] = useState<ExternalRbacDenialTrigger | null>(null);
   const aiTriggerSeqRef = useRef(0);
-  const aiStreamCtrlRef = useRef<{ streaming: boolean; stop: () => void }>({
+  const aiStreamCtrlRef = useRef<{ streaming: boolean; stop: () => void; inUse: boolean }>({
     streaming: false,
     stop: () => {},
+    inUse: false,
   });
 
   const aiAvailability: AiAvailability = useMemo(() => {
@@ -725,6 +726,12 @@ export function App() {
         selectedResource.namespace !== null &&
         selectedResource.namespace !== nextScope.namespace
       ) {
+        if (aiStreamCtrlRef.current.inUse) {
+          setLiveAnnouncement(
+            `The details stay open to keep the AI answer, but the resource is outside namespace ${nextScope.namespace}.`,
+          );
+          return;
+        }
         setSelectedResource(null);
         setInspectorMaximized(false);
         setLiveAnnouncement(`Inspector cleared: resource is outside namespace ${nextScope.namespace}.`);
@@ -1077,8 +1084,8 @@ export function App() {
     [],
   );
 
-  const handleAiStreamController = useCallback((streaming: boolean, stop: () => void) => {
-    aiStreamCtrlRef.current = { streaming, stop };
+  const handleAiStreamController = useCallback((streaming: boolean, stop: () => void, inUse: boolean) => {
+    aiStreamCtrlRef.current = { streaming, stop, inUse };
   }, []);
 
   const isResourceSection = (r: AppRoute): r is Exclude<ResourceSection, 'access'> =>

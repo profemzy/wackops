@@ -4,12 +4,15 @@ import { App } from '@/App';
 import { resetApiClient, setApiClientForTesting, type WackOpsApi } from '@/api/client';
 import { HomeView } from '@/views/HomeView';
 import type {
+  AiProviderProfile,
+  AiStreamEnvelope,
   ContextInfo,
   HomeOverview,
   IncidentFinding,
   LogLine,
   NamespaceScope,
   PrepareAiPromptRequest,
+  PreparedPromptManifest,
   ResourceDetail,
   ResourceSummary,
   ScopedResponse,
@@ -1204,6 +1207,106 @@ describe('WackOps UI truthfulness and safety invariants', () => {
     });
     expect(screen.getByRole('table', { name: 'Deployments in All namespaces' })).toBeInTheDocument();
     expect(screen.queryByRole('table', { name: 'Pods in All namespaces' })).not.toBeInTheDocument();
+  });
+
+  const switchNamespace = async (name: string) => {
+    fireEvent.click(document.querySelector('.command-ns-label')!.closest('button')!);
+    fireEvent.click(await screen.findByRole('option', { name }));
+  };
+  const openPods = async () => {
+    await waitFor(() => expect(screen.getAllByText(/Test Cluster A/).length).toBeGreaterThan(0));
+    const nav = within(screen.getByRole('navigation', { name: 'Primary' }));
+    fireEvent.click(nav.getByRole('button', { name: /^Pods\b/i }));
+    await screen.findByText('checkout-api-0');
+  };
+
+  it('does not call a namespace empty if the filter hides its Pods', async () => {
+    setApiClientForTesting(buildMockApi({ offline: false }));
+    render(<App />);
+    await openPods();
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Filter Pods' }), { target: { value: 'checkout' } });
+    await switchNamespace('monitoring');
+    expect(await screen.findByRole('heading', { name: 'No Pods match the filter' })).toBeInTheDocument();
+    expect(screen.getByText('The filter hides all Pods in monitoring (1).')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Clear filters' }));
+    expect(await screen.findByText('prom-0')).toBeInTheDocument();
+
+    await switchNamespace('empty-ns');
+    expect(await screen.findByRole('heading', { name: 'No Pods in empty-ns' })).toBeInTheDocument();
+  });
+
+  it.each([true, false])('keeps the details on a change of the namespace only for an AI answer (%s)', async (asks) => {
+    const base = buildMockApi({ offline: false });
+    const { getAiSettings } = base;
+    const now = new Date().toISOString();
+    base.getAiSettings = async () => ({ ...(await getAiSettings()), enabled: true });
+    base.listAiProfiles = async () => [
+      {
+        id: 'p-1',
+        name: 'Local',
+        preset: 'custom',
+        baseUrl: 'http://127.0.0.1:1/v1',
+        endpointClass: 'loopback',
+        model: 'm',
+        authMode: { mode: 'none' },
+        proxyMode: { mode: 'direct' },
+        structuredOutputMode: 'auto',
+        caCertPath: null,
+        allowInsecureLanHttp: false,
+        firstByteTimeoutSecs: 30,
+        maxOutputTokens: 1000,
+        temperature: 0,
+        isDefault: true,
+        hasApiKey: false,
+        keyLast4: null,
+        keyUpdatedAt: null,
+        createdAt: now,
+        updatedAt: now,
+      } as AiProviderProfile,
+    ];
+    base.prepareAiPrompt = async (req) =>
+      ({
+        manifestId: 'man',
+        contextId: req.contextId,
+        generation: req.generation,
+        egressPolicy: 'allow',
+        hiddenNames: [],
+      }) as unknown as PreparedPromptManifest;
+    let emit: (payload: unknown) => void = () => {};
+    base.sendAiPrompt = async (_id, onEvent) => {
+      emit = (payload) => onEvent({ streamId: 's', contextId: 'test-ctx-a', generation: sentWith, payload } as AiStreamEnvelope);
+      return 's';
+    };
+    let sentWith = 0;
+    const { prepareAiPrompt } = base;
+    base.prepareAiPrompt = (req) => {
+      sentWith = req.generation;
+      return prepareAiPrompt(req);
+    };
+    setApiClientForTesting(base);
+    render(<App />);
+    await openPods();
+    fireEvent.click(screen.getByText('checkout-api-0'));
+    fireEvent.click(await screen.findByRole('tab', { name: 'AI' }));
+    if (asks) {
+      fireEvent.change(await screen.findByLabelText('Ask AI about this resource'), { target: { value: 'Healthy?' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Prepare' }));
+      await screen.findByRole('button', { name: 'Stop generating' });
+      act(() => emit({ type: 'delta', text: 'The Pod is heal' }));
+      await screen.findByText('The Pod is heal');
+    }
+
+    await switchNamespace('monitoring');
+    await screen.findByText('prom-0');
+    if (!asks) {
+      await waitFor(() => expect(screen.queryByRole('tab', { name: 'AI' })).not.toBeInTheDocument());
+      return;
+    }
+    // The engine cancels what is running
+    act(() => emit({ type: 'cancelled', partialText: '' }));
+    expect(await screen.findByText('This answer is incomplete.')).toBeInTheDocument();
+    expect(screen.getByText('The Pod is heal')).toBeInTheDocument();
+    expect(screen.getByText(/stay open to keep the AI answer, but the resource is outside namespace monitoring/)).toBeInTheDocument();
   });
 
   it('clears previous context counts and shows Offline when switching to an unreachable context', async () => {

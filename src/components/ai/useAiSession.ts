@@ -35,6 +35,8 @@ export interface AiSessionState {
   manifest: PreparedPromptManifest | null;
   manifestConsumed: boolean;
   streaming: boolean;
+  /** The answer ended early, because the user or a change of the namespace stopped it. */
+  stopped: boolean;
   streamText: string;
   result: AiAnalysisStructuredResult | null;
   errorState: RequestState | null;
@@ -56,6 +58,7 @@ const INITIAL_STATE: AiSessionState = {
   manifest: null,
   manifestConsumed: false,
   streaming: false,
+  stopped: false,
   streamText: '',
   result: null,
   errorState: null,
@@ -135,7 +138,7 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
     if (sid) {
       await getApi().cancelAiAnalysis(sid).catch(() => {});
     }
-    setState((prev) => (prev.streaming ? { ...prev, streaming: false } : prev));
+    setState((prev) => (prev.streaming ? { ...prev, streaming: false, stopped: true } : prev));
   }, []);
 
   const clear = useCallback(async () => {
@@ -179,6 +182,7 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
       manifestConsumed: true,
       preparing: false,
       streaming: true,
+      stopped: false,
       streamText: '',
       result: null,
       errorState: null,
@@ -222,6 +226,7 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
           setState((prev) => ({
             ...prev,
             streaming: false,
+            stopped: true,
             streamText: prev.streamText || p.partialText,
           }));
         } else if (p.type === 'error') {
@@ -272,7 +277,7 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
       const before = stateRef.current;
       // Without a request, another question has already replaced the one of this answer
       if (answerOf(before) && lastRequestRef.current) {
-        answeredRef.current = { state: { ...before, streaming: false }, request: lastRequestRef.current };
+        answeredRef.current = { state: { ...before, streaming: false, stopped: before.stopped || before.streaming }, request: lastRequestRef.current };
       }
       const kept = mode === 'new' ? [] : conversationOf(before);
       const turns = mode === 'same' ? before.turns : kept;
@@ -288,6 +293,7 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
         kept,
         // The manifest of an earlier question must not be sent in place of this one
         ...(mode === 'same' ? {} : { manifest: null, gaps: [], question: null, asked: null }),
+        stopped: false,
         result: null,
         streamText: '',
         errorState: null,

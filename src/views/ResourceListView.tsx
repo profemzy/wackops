@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Check, ChevronDown, FileCode2, Plus, RefreshCw, ScrollText, Terminal } from 'lucide-react';
 import { getApi } from '@/api/client';
 import { DataTable, type ColumnDef } from '@/components/DataTable';
+import { EmptyList } from '@/components/EmptyList';
 import { HealthBadge } from '@/components/StatusBadge';
 import { RequestStateBanner } from '@/components/RequestStateBanner';
 import type { InspectorTab } from '@/components/inspector/ResourceInspector';
@@ -1457,28 +1458,17 @@ export function ResourceListView({
           rowHeight={density === 'compact' ? 34 : 40}
           tableLayout="fixed"
           emptyContent={
-            <div className="empty-state">
-              <h2>
-                No {activeSpec?.label ?? 'resources'} in {scopeLabel(effectiveScope)}
-              </h2>
-              <p>
-                {search.trim() || podFacet !== 'all'
-                  ? 'No resources match your active filter.'
-                  : `The Kubernetes API returned 0 ${activeSpec?.label ?? 'resources'} for this scope.`}
-              </p>
-              {(search.trim() || podFacet !== 'all') && (
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() => {
-                    setSearch('');
-                    setPodFacet('all');
-                  }}
-                >
-                  Clear filters
-                </button>
-              )}
-            </div>
+            <EmptyList
+              items={activeSpec?.label ?? 'resources'}
+              scope={scopeLabel(effectiveScope)}
+              total={rows.length}
+              onClearFilters={() => {
+                setSearch('');
+                setPodFacet('all');
+              }}
+            >
+              {`The Kubernetes API returned 0 ${activeSpec?.label ?? 'resources'} for this scope.`}
+            </EmptyList>
           }
         />
       )}

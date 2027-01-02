@@ -1325,8 +1325,14 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
     expect(sendSpy).toHaveBeenCalledTimes(1);
 
     await act(async () => {
+      await result.current.stopStream();
+    });
+    expect(result.current.state.stopped).toBe(true);
+
+    await act(async () => {
       await result.current.regenerate();
     });
+    expect(result.current.state.stopped).toBe(false);
     expect(prepareSpy).toHaveBeenCalledTimes(2);
     expect(sendSpy).toHaveBeenCalledTimes(1);
     expect(result.current.state.manifestConsumed).toBe(false);
@@ -1339,6 +1345,12 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
       await result.current.regenerate();
     });
     expect(sendSpy).toHaveBeenCalledTimes(2);
+
+    // Sending it once more replaces the running answer
+    await act(async () => {
+      await result.current.sendManifest(result.current.state.manifest!);
+    });
+    expect(result.current.state).toMatchObject({ streaming: true, stopped: false });
   });
 
   it('keeps the conversation on a retry, and asks the shown question after a cancelled one', async () => {

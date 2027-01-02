@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { RefreshCw, X } from 'lucide-react';
 import { getApi } from '@/api/client';
 import { DataTable, type ColumnDef } from '@/components/DataTable';
+import { EmptyList } from '@/components/EmptyList';
 import { HealthBadge } from '@/components/StatusBadge';
 import { RequestStateBanner } from '@/components/RequestStateBanner';
 import type {
@@ -288,10 +289,15 @@ export function EventsView({
           rowHeight={density === 'compact' ? 34 : 40}
           tableLayout="fixed"
           emptyContent={
-            <div className="empty-state">
-              <h2>No events in {scopeLabel(scope)}</h2>
-              <p>No Kubernetes events matched the active filter.</p>
-            </div>
+            <EmptyList
+              items="events"
+              scope={scopeLabel(scope)}
+              total={events.length}
+              onClearFilters={() => {
+                setSearch('');
+                setTypeFilter('all');
+              }}
+            />
           }
         />
       )}

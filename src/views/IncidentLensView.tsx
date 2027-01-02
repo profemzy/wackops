@@ -422,6 +422,7 @@ export function IncidentLensView({
         (aiSession.state.streaming ||
           aiSession.state.result ||
           aiSession.state.streamText ||
+          aiSession.state.stopped ||
           aiSession.state.errorDetail) && (
           <AiAnalysisCard
             title={`Check-up (${scopeLabel(scope)})`}
@@ -430,6 +431,7 @@ export function IncidentLensView({
             modelLabel={aiSession.state.manifest?.model}
             endpointHost={aiSession.state.manifest?.endpointHost}
             streaming={aiSession.state.streaming}
+            stopped={aiSession.state.stopped}
             streamText={aiSession.state.streamText}
             result={aiSession.state.result}
             errorState={aiSession.state.errorState}
