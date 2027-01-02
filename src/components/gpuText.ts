@@ -1,4 +1,14 @@
-import type { GpuNode, GpuSharing, GpuSlots, GpuTotals, GpuUnit, WorkloadScaler } from '@/types/ipc';
+import type {
+  GpuNode,
+  GpuQueue,
+  GpuSharing,
+  GpuSlots,
+  GpuTotals,
+  GpuUnit,
+  QueuedWorkload,
+  QueueQuota,
+  WorkloadScaler,
+} from '@/types/ipc';
 
 export const UNIT_NOUN: Record<GpuUnit, string> = { gpu: 'GPU', share: 'share', partition: 'partition' };
 
@@ -14,6 +24,22 @@ export const SHARING: Record<GpuSharing, { label: string; detail: string }> = {
 
 export function plural(count: number, noun: string): string {
   return `${count} ${noun}${count === 1 ? '' : 's'}`;
+}
+
+export function describeQuota({ resource, quota, used, borrowed }: QueueQuota): string {
+  const extra = borrowed ? `, ${borrowed} borrowed` : '';
+  return `${used ?? 'unknown'} of ${quota ?? 'unknown'} × ${resource} in use${extra}`;
+}
+
+export function describePlace({ queue, clusterQueue }: QueuedWorkload): string {
+  if (!queue) return '';
+  return clusterQueue ? ` in queue ${clusterQueue} (through the local queue ${queue})` : ` in the local queue ${queue}`;
+}
+
+/** The workloads of a queue, which need not all ask for GPUs. */
+export function describeQueue({ waiting, admitted, cohort }: GpuQueue): string {
+  const counts = `${waiting ?? 'Unknown'} waiting, ${admitted ?? 'unknown'} admitted.`;
+  return cohort ? `${counts} Shares quota in cohort ${cohort}.` : counts;
 }
 
 const SCALER_STATE: Record<WorkloadScaler['state'], { label: string; detail: string }> = {

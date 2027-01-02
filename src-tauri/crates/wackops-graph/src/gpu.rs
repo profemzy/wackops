@@ -5,10 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use wackops_domain::{
     AI_SERVICE_KINDS, AiServiceCount, AiServiceKind, ContextId, FindingCategory, FindingEvidence,
     FindingSeverity, GpuCounts, GpuFacts, GpuLive, GpuNode, GpuNodeReadings, GpuOverview,
-    GpuPlatformPod, GpuPod, GpuPodDetails, GpuSharing, GpuSlots, GpuSummary, GpuTotals, GpuUnit,
-    GpuWorkload, HealthStatus, IncidentFinding, LONGEST_PLAUSIBLE_LOAD_SECONDS, PodGpuFacts,
-    ResourceRef, ResourceSummary, StartStep, StartStepState, WaitingGpuPods, WorkloadPods,
-    WorkloadScaler,
+    GpuPlatformPod, GpuPod, GpuPodDetails, GpuQueue, GpuSharing, GpuSlots, GpuSummary, GpuTotals,
+    GpuUnit, GpuWorkload, HealthStatus, IncidentFinding, LONGEST_PLAUSIBLE_LOAD_SECONDS,
+    PodGpuFacts, QueuedWorkload, ResourceRef, ResourceSummary, StartStep, StartStepState,
+    WaitingGpuPods, WorkloadPods, WorkloadScaler,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -254,6 +254,8 @@ pub fn build_gpu_overview(
             .cloned()
             .collect(),
         workloads,
+        queues: Vec::new(),
+        queued: Vec::new(),
         pods_complete: pods.all().is_some(),
         services_complete: true,
         unread: Vec::new(),
@@ -343,6 +345,69 @@ fn scaled_owner_of(pod: &ResourceSummary) -> Option<(&str, &str)> {
     }
     let set = pod.owner_refs.iter().find(|o| o.kind == "StatefulSet")?;
     Some(("StatefulSet", set.name.as_str()))
+}
+
+/// Adds the Kueue queues with GPUs, and what waits in them. `objects` are ClusterQueues, LocalQueues
+/// and Workloads.
+pub fn add_queues(overview: &mut GpuOverview, objects: &[ResourceSummary]) {
+    let cluster_queue_of = |namespace: &Option<String>, local_queue: &str| {
+        objects.iter().find_map(|object| match &object.gpu {
+            Some(GpuFacts::LocalQueue(cluster_queue))
+                if object.resource_ref.name == local_queue
+                    && object.resource_ref.namespace == *namespace =>
+            {
+                Some(cluster_queue.clone())
+            }
+            _ => None,
+        })
+    };
+    for object in objects {
+        match &object.gpu {
+            Some(GpuFacts::Queue(facts)) if !facts.quotas.is_empty() => {
+                overview.queues.push(GpuQueue {
+                    target: object.resource_ref.clone(),
+                    health: object.health,
+                    status_label: object.status_label.clone(),
+                    facts: facts.clone(),
+                });
+            }
+            Some(GpuFacts::Queued(facts)) if !facts.requests.is_empty() => {
+                let queue = facts.queue.as_deref();
+                let cluster_queue =
+                    queue.and_then(|queue| cluster_queue_of(&object.resource_ref.namespace, queue));
+                let owners = &object.owner_refs;
+                let is_own = |pod: &&mut GpuPod| owners.iter().any(|o| o.uid == pod.target.uid);
+                let mut own_pods = overview.waiting.iter_mut().filter(is_own).peekable();
+                if own_pods.peek().is_none() {
+                    overview.queued.push(QueuedWorkload {
+                        target: object.resource_ref.clone(),
+                        owner: owners.first().map(|o| format!("{} {}", o.kind, o.name)),
+                        requests: facts.requests.clone(),
+                        queue: facts.queue.clone(),
+                        cluster_queue,
+                        reason: facts.reason.clone(),
+                    });
+                    continue;
+                }
+                // Kubernetes only says that something holds these Pods back
+                let place = match (cluster_queue, queue) {
+                    (Some(cluster_queue), Some(queue)) => {
+                        format!("queue {cluster_queue} (through the local queue {queue})")
+                    }
+                    (_, Some(queue)) => format!("the local queue {queue}"),
+                    _ => "a queue without a name".to_string(),
+                };
+                for pod in own_pods {
+                    let reason = facts
+                        .reason
+                        .as_deref()
+                        .unwrap_or("Kueue gives no reason yet.");
+                    pod.unscheduled_reason = Some(format!("Waits in {place}. {reason}"));
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn workload_scaler(scaler: &ResourceSummary) -> Option<WorkloadScaler> {

@@ -4,7 +4,7 @@ mod gpu_incidents;
 mod gpu_room;
 pub use blast::{Change, Template, blast_radius, gpu_need};
 pub use gpu::{
-    PodsRead, add_scaling, build_gpu_overview, describe_gpu_node, describe_gpu_pod,
+    PodsRead, add_queues, add_scaling, build_gpu_overview, describe_gpu_node, describe_gpu_pod,
     gpu_repair_findings, gpu_summary, uses_gpu,
 };
 pub use gpu_incidents::add_gpu_incidents;

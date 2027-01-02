@@ -1,5 +1,6 @@
 use crate::gpu::{condition, node_facts, pod_facts, service_facts, template_facts};
 use crate::keda::{scaler_facts, scaler_status};
+use crate::kueue::{cluster_queue, local_queue, workload};
 use chrono::{DateTime, Utc};
 use kube::api::DynamicObject;
 use serde_json::{Value, json};
@@ -1029,6 +1030,16 @@ pub fn project_dynamic_object(
                 HealthStatus::Warning
             };
         }
+        "ClusterQueue" | "LocalQueue" | "Workload"
+            if api_version.starts_with("kueue.x-k8s.io/") =>
+        {
+            let (label, state_health, facts) = match kind.as_str() {
+                "ClusterQueue" => cluster_queue(data),
+                "Workload" => workload(data),
+                _ => local_queue(data),
+            };
+            (status_label, health, gpu) = (label.to_string(), state_health, facts);
+        }
         "ScaledObject" if api_version.starts_with("keda.sh/") => {
             let facts = scaler_facts(data, &annotations);
             let (label, state_health) = scaler_status(facts.state);
@@ -1982,6 +1993,48 @@ mod tests {
         // The app never checks for metrics-server, so it must not say anything about it
         for detail in [node_detail, pod_detail, dep_detail] {
             assert!(!detail.metrics_note.contains("metrics-server"));
+        }
+    }
+
+    #[test]
+    fn queues_and_their_workloads_show_their_state() {
+        let active =
+            |status: &str| json!({ "conditions": [{ "type": "Active", "status": status }] });
+        for (kind, status, label, health) in [
+            (
+                "ClusterQueue",
+                active("True"),
+                "Active",
+                HealthStatus::Healthy,
+            ),
+            (
+                "LocalQueue",
+                active("True"),
+                "Active",
+                HealthStatus::Healthy,
+            ),
+            (
+                "LocalQueue",
+                active("False"),
+                "Not Active",
+                HealthStatus::Danger,
+            ),
+            ("Workload", json!({}), "Pending", HealthStatus::Warning),
+        ] {
+            let object = dyn_obj_without_types(json!({
+                "metadata": { "name": "research" }, "spec": {}, "status": status
+            }));
+            let (context, version) = (ContextId::new("live"), "kueue.x-k8s.io/v1beta2");
+            let row = project_dynamic_object(&context, version, kind, "", &object);
+            assert_eq!(
+                (row.status_label.as_str(), row.health),
+                (label, health),
+                "{kind}"
+            );
+            // Another product can have kinds with these names
+            let other = project_dynamic_object(&context, "example.com/v1", kind, "", &object);
+            assert_ne!(other.status_label, label, "{kind}");
+            assert_eq!(other.gpu, None);
         }
     }
 

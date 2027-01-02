@@ -357,6 +357,8 @@ function buildMockApi(options?: { offline?: boolean }): WackOpsApi {
         nodes: [],
         waiting: [],
         workloads: [],
+        queues: [],
+        queued: [],
         podsComplete: true,
         servicesComplete: true,
         unread: [],
