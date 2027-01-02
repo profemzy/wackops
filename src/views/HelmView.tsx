@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { BrainCircuit, GitCompare, RefreshCw, X } from 'lucide-react';
 import { getApi } from '@/api/client';
 import { DataTable, type ColumnDef } from '@/components/DataTable';
+import { EmptyList } from '@/components/EmptyList';
 import { HealthBadge } from '@/components/StatusBadge';
 import { RequestStateBanner } from '@/components/RequestStateBanner';
 import { AiContextManifest } from '@/components/ai/AiContextManifest';
@@ -359,14 +360,14 @@ export function HelmView({
           rowHeight={density === 'compact' ? 34 : 40}
           tableLayout="fixed"
           emptyContent={
-            <div className="empty-state">
-              <h2>No Helm v3 releases in {scopeLabel(scope)}</h2>
-              <p>
-                {search.trim()
-                  ? 'No Helm releases matched the active filter.'
-                  : 'Verified against the API server: zero Secrets with label owner=helm exist in this scope.'}
-              </p>
-            </div>
+            <EmptyList
+              items="Helm v3 releases"
+              scope={scopeLabel(scope)}
+              total={releases.length}
+              onClearFilters={() => setSearch('')}
+            >
+              Verified against the API server: zero Secrets with label owner=helm exist in this scope.
+            </EmptyList>
           }
         />
       )}
@@ -530,6 +531,7 @@ export function HelmView({
             (aiSession.state.streaming ||
               aiSession.state.result ||
               aiSession.state.streamText ||
+              aiSession.state.stopped ||
               aiSession.state.errorDetail) && (
               <AiAnalysisCard
                 title={`Helm Upgrade Risk (${selected.name})`}
@@ -538,6 +540,7 @@ export function HelmView({
                 modelLabel={aiSession.state.manifest?.model}
                 endpointHost={aiSession.state.manifest?.endpointHost}
                 streaming={aiSession.state.streaming}
+                stopped={aiSession.state.stopped}
                 streamText={aiSession.state.streamText}
                 result={aiSession.state.result}
                 errorState={aiSession.state.errorState}

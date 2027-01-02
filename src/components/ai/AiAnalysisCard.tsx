@@ -37,6 +37,8 @@ interface AiAnalysisCardProps {
   modelLabel?: string | null;
   endpointHost?: string | null;
   streaming: boolean;
+  /** The answer ended early, because the user or a change of the namespace stopped it. */
+  stopped?: boolean;
   streamText: string;
   result: AiAnalysisStructuredResult | null;
   errorState: RequestState | null;
@@ -91,6 +93,7 @@ export function AiAnalysisCard({
   modelLabel,
   endpointHost,
   streaming,
+  stopped = false,
   streamText,
   result,
   names,
@@ -139,7 +142,7 @@ export function AiAnalysisCard({
         setLiveStatus(`AI analysis failed: ${errorDetail.message}`);
       } else if (incomplete) {
         setLiveStatus(`AI analysis for ${title} is incomplete. ${incomplete.reason}`);
-      } else if (result) {
+      } else if (result && !stopped) {
         setLiveStatus(`AI analysis complete for ${title}.`);
       } else {
         setLiveStatus('AI analysis stopped.');
@@ -152,7 +155,7 @@ export function AiAnalysisCard({
         stillGeneratingTimerRef.current = null;
       }
     };
-  }, [streaming, title, result, errorDetail, incomplete]);
+  }, [streaming, stopped, title, result, errorDetail, incomplete]);
 
   const answerOfAi = result?.rawMarkdown || withoutSuggestedQuestions(streamText);
   const answer = withRealNames(answerOfAi, names);
@@ -370,11 +373,11 @@ export function AiAnalysisCard({
                     type="button"
                     className="btn btn-quiet"
                     style={{ padding: '3px 7px' }}
-                    title="Regenerate analysis"
+                    title="Ask the same question again"
                     onClick={onRegenerate}
                   >
                     <RotateCw size={13} aria-hidden="true" />
-                    Regenerate
+                    Ask again
                   </button>
                   <button
                     type="button"
@@ -437,6 +440,18 @@ export function AiAnalysisCard({
                 AI Settings
               </button>
             )}
+          </div>
+        </div>
+      )}
+
+      {!streaming && stopped && !errorDetail && (
+        <div className="state-banner warning">
+          <div style={{ display: 'flex', alignItems: 'flex-start', gap: 8 }}>
+            <AlertTriangle size={15} aria-hidden="true" style={{ flexShrink: 0, marginTop: 2 }} />
+            <div>
+              <strong>{displayedMarkdown ? 'This answer is incomplete.' : 'There is no answer.'}</strong> It was stopped
+              before it was done.
+            </div>
           </div>
         </div>
       )}

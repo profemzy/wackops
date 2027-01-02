@@ -1327,8 +1327,14 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
     expect(sendSpy).toHaveBeenCalledTimes(1);
 
     await act(async () => {
+      await result.current.stopStream();
+    });
+    expect(result.current.state.stopped).toBe(true);
+
+    await act(async () => {
       await result.current.regenerate();
     });
+    expect(result.current.state.stopped).toBe(false);
     expect(prepareSpy).toHaveBeenCalledTimes(2);
     expect(sendSpy).toHaveBeenCalledTimes(1);
     expect(result.current.state.manifestConsumed).toBe(false);
@@ -1341,6 +1347,51 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
       await result.current.regenerate();
     });
     expect(sendSpy).toHaveBeenCalledTimes(2);
+
+    // Sending it once more replaces the running answer
+    await act(async () => {
+      await result.current.sendManifest(result.current.state.manifest!);
+    });
+    expect(result.current.state).toMatchObject({ streaming: true, stopped: false });
+  });
+
+  it('stops an answer that has no stream id yet, and does not call a complete answer incomplete', async () => {
+    let emit: (payload: unknown) => void = () => {};
+    let started: (id: string) => void = () => {};
+    const cancelAiAnalysis = vi.fn(async (_id: string) => {});
+    setApiClientForTesting(
+      buildMinimalMockApi({
+        cancelAiAnalysis,
+        sendAiPrompt: (_id: string, onEvent: (event: AiStreamEnvelope) => void) => {
+          emit = (payload) => onEvent({ streamId: 's', contextId: 'ctx-a', generation: 5, payload } as AiStreamEnvelope);
+          return new Promise<string>((resolve) => (started = resolve));
+        },
+      }),
+    );
+    const { result } = renderHook(() => useAiSession('ctx-a', 5));
+    const manifest = { manifestId: 'm', contextId: 'ctx-a', generation: 5 } as PreparedPromptManifest;
+    const send = () => act(async () => void result.current.sendManifest(manifest));
+    const stop = () => act(async () => void (await result.current.stopStream()));
+
+    await send();
+    await stop();
+    await act(async () => {
+      emit({ type: 'started' });
+      started('early');
+    });
+    expect(cancelAiAnalysis).toHaveBeenCalledExactlyOnceWith('early');
+    expect(result.current.state).toMatchObject({ streaming: false, stopped: true });
+
+    // The next one is not stopped by that
+    await send();
+    await act(async () => started('next'));
+    expect(cancelAiAnalysis).toHaveBeenCalledTimes(1);
+    expect(result.current.state).toMatchObject({ streaming: true, stopped: false });
+    await stop();
+    expect(cancelAiAnalysis).toHaveBeenLastCalledWith('next');
+    const answer = { summary: '', citations: [], drafts: [], followUps: [], rawMarkdown: 'Done.' };
+    act(() => emit({ type: 'completed', result: answer, usage: null, durationMs: 1, end: 'finished' }));
+    expect(result.current.state).toMatchObject({ streaming: false, stopped: false, answerEnd: 'finished' });
   });
 
   it('keeps the conversation on a retry, and asks the shown question after a cancelled one', async () => {

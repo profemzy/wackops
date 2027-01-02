@@ -93,7 +93,8 @@ interface ResourceInspectorProps {
   onResizeHeight: (nextHeight: number, commit?: boolean) => void;
   onClose: () => void;
   onPreviewMutation: (req: MutationRequest) => void;
-  onAiStreamController?: (streaming: boolean, stop: () => void) => void;
+  /** `inUse` if there is a question or an answer that closing the inspector would lose. */
+  onAiStreamController?: (streaming: boolean, stop: () => void, inUse: boolean) => void;
   onOpenAiSettings?: () => void;
   onExplainRbacDenial?: (reason: string) => void;
 }
@@ -174,11 +175,16 @@ export function ResourceInspector({
 
   const { stopStream: stopAiStream, clear: clearAiSession } = aiSession;
   const aiStreaming = aiSession.state.streaming;
+  const aiInUse = aiStreaming || aiSession.state.preparing || aiSession.state.question !== null;
   useEffect(() => {
-    onAiStreamController?.(aiStreaming, () => {
-      void stopAiStream();
-    });
-  }, [aiStreaming, stopAiStream, onAiStreamController]);
+    onAiStreamController?.(
+      aiStreaming,
+      () => {
+        void stopAiStream();
+      },
+      aiInUse,
+    );
+  }, [aiStreaming, aiInUse, stopAiStream, onAiStreamController]);
 
   useEffect(() => {
     if (!aiReady && tab === 'ai') {
@@ -1595,6 +1601,7 @@ export function ResourceInspector({
                 {(aiSession.state.streaming ||
                   aiSession.state.result ||
                   aiSession.state.streamText ||
+                  aiSession.state.stopped ||
                   aiSession.state.errorDetail) && (
                   <AiAnalysisCard
                     title={`${effectiveKind}/${target.name}`}
@@ -1603,6 +1610,7 @@ export function ResourceInspector({
                     modelLabel={aiSession.state.manifest?.model}
                     endpointHost={aiSession.state.manifest?.endpointHost}
                     streaming={aiSession.state.streaming}
+                    stopped={aiSession.state.stopped}
                     streamText={aiSession.state.streamText}
                     result={aiSession.state.result}
                     errorState={aiSession.state.errorState}

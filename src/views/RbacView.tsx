@@ -339,6 +339,7 @@ export function RbacView({
               (aiSession.state.streaming ||
                 aiSession.state.result ||
                 aiSession.state.streamText ||
+                aiSession.state.stopped ||
                 aiSession.state.errorDetail) && (
                 <AiAnalysisCard
                   title={aiTitle}
@@ -347,6 +348,7 @@ export function RbacView({
                   modelLabel={aiSession.state.manifest?.model}
                   endpointHost={aiSession.state.manifest?.endpointHost}
                   streaming={aiSession.state.streaming}
+                  stopped={aiSession.state.stopped}
                   streamText={aiSession.state.streamText}
                   result={aiSession.state.result}
                   errorState={aiSession.state.errorState}

@@ -884,7 +884,7 @@ describe('ready-made questions in the details panel', () => {
       expect(turnsOf(asked[2])).toEqual([...turns, { question: 'Is the Service up?', answer: 'It is not.', hiddenNames: [] }]);
 
       // The same request again, without its own answer
-      fireEvent.click(screen.getByRole('button', { name: 'Regenerate' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Ask again' }));
       await waitFor(() => expect(asked).toHaveLength(4));
       expect(asked[3]).toEqual(asked[2]);
       await screen.findByText('Started.');
@@ -930,7 +930,7 @@ describe('ready-made questions in the details panel', () => {
       expect(screen.getByText('One.')).toBeInTheDocument();
       expect(box()).toHaveFocus();
       expect(earlier()).not.toBeInTheDocument();
-      ask('Regenerate');
+      ask('Ask again');
       await waitFor(() => expect(asked).toHaveLength(3));
       expect(screen.queryByText('One.')).not.toBeInTheDocument();
       ask('Cancel');
@@ -952,12 +952,38 @@ describe('ready-made questions in the details panel', () => {
       expect(turnsOf(asked[4])).toEqual([]);
     });
 
+    it.each([
+      ['in the middle', 'The Pod is heal', 'This answer is incomplete.'],
+      ['before the first word', '', 'There is no answer.'],
+    ])('shows that an answer was stopped %s', async (_when, text, note) => {
+      const { asked } = await start(chat({ type: 'delta', text } as unknown as Payload, completed('It is healthy.')));
+      fireEvent.click(await screen.findByRole('button', { name: /Why does it crash/ }));
+      fireEvent.click(await screen.findByRole('button', { name: 'Stop generating' }));
+      expect(await screen.findByText(note)).toBeVisible();
+      if (text) expect(screen.getByText(text)).toBeInTheDocument();
+      ask('Ask again');
+      await screen.findByText('It is healthy.');
+      expect(screen.queryByText(note)).not.toBeInTheDocument();
+      expect(asked[1]).toEqual(asked[0]);
+    });
+
+    it('shows that the app stopped an answer, and marks it in the conversation', async () => {
+      const cancelled = { type: 'cancelled', partialText: 'The Pod is heal' } as unknown as Payload;
+      const { asked } = await start(chat(cancelled, completed('Yes.')));
+      fireEvent.click(await screen.findByRole('button', { name: /Why does it crash/ }));
+      expect(await screen.findByText('This answer is incomplete.')).toBeVisible();
+      type('Go on');
+      await screen.findByText('Yes.');
+      expect(turnsOf(asked[1])![0]!.answer).toContain('(This answer is incomplete.)');
+      expect(screen.queryByText('This answer is incomplete.')).not.toBeInTheDocument();
+    });
+
     it('keeps the conversation if an answer could not be replaced', async () => {
       const failed = { type: 'error', state: 'error', error: { code: 'X', message: 'gone' }, partialText: '' };
       const { asked } = await start(chat(completed('One.'), failed as unknown as Payload, completed('Three.')));
       fireEvent.click(await screen.findByRole('button', { name: /Why does it crash/ }));
       await screen.findByText('One.');
-      ask('Regenerate');
+      ask('Ask again');
       await screen.findByText(/gone/);
       type('And now?');
       await screen.findByText('Three.');
