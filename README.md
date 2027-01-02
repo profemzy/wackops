@@ -167,8 +167,11 @@ powershell -ExecutionPolicy Bypass -File scripts/build-windows.ps1
 
 ## Release Artifacts and Signing
 
-There are no automated builds.
-Build each installer on a computer that runs that system.
+`.github/workflows/release.yml` builds the Windows and macOS installers on GitHub and puts them into a draft release with one `SHA256SUMS.txt`.
+It runs only when someone starts it under Actions > Release > Run workflow, never on a push or a pull request.
+Install and try the files from the draft before you publish it.
+
+You can also build each installer on a computer that runs that system.
 The scripts put it into `dist/release/`, together with a checksum file.
 
 | System | Files |
