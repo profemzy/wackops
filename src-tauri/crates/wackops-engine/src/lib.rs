@@ -3891,6 +3891,11 @@ mod tests {
                 Some(ready.count() as i32),
                 "{name}"
             );
+            let label = match deployment.replicas_ready {
+                Some(0) => "Unavailable",
+                _ => "Healthy",
+            };
+            assert_eq!(deployment.status_label, label, "{name}");
         }
     }
 

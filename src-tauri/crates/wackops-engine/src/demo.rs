@@ -249,8 +249,8 @@ impl DemoCluster {
             Some("payments"),
             "ledger-worker",
             "demo-dep-ledger",
-            "Progressing",
-            HealthStatus::Warning,
+            "Unavailable",
+            HealthStatus::Danger,
             now - Duration::days(6),
         );
         dep_ledger.replicas_desired = Some(1);
