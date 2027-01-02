@@ -14,6 +14,7 @@ import { MutationPreviewDialog } from '@/components/MutationPreviewDialog';
 import { resetApiClient, setApiClientForTesting, type WackOpsApi } from '@/api/client';
 import { ActivityView } from '@/views/ActivityView';
 import { HelmView } from '@/views/HelmView';
+import { RbacView } from '@/views/RbacView';
 import { IncidentLensView } from '@/views/IncidentLensView';
 import type {
   ActionPreview,
@@ -1233,21 +1234,8 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
     expect(sent).toHaveLength(3);
   });
 
-  it('keeps the Helm answer when the namespace changes, but not a release that is gone', async () => {
-    const release = (namespace: string, revision = 3) =>
-      ({ name: 'web', namespace, revision, status: 'deployed', chartName: 'c', chartVersion: '1' }) as HelmReleaseSummary;
-    let releases = [release('shop')];
+  it.each(['Access', 'Incident Lens'])('says on the button of %s that a review comes first', async (page) => {
     const base = buildMinimalMockApi({});
-    const { listHelmReleases } = base;
-    base.listHelmReleases = async (contextId, generation, scope) => ({
-      ...(await listHelmReleases(contextId, generation, scope)),
-      data: {
-        releases: releases.filter((r) => scope.kind !== 'single' || scope.namespace === r.namespace),
-        decodeWarnings: [],
-        modeLabel: 'View-only',
-      },
-    });
-    base.listHelmRevisions = async () => [3, 2].map((n) => release('shop', n));
     base.prepareAiPrompt = async (req) =>
       ({
         ...req,
@@ -1261,6 +1249,75 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
         maxContextTokens: 8192,
       }) as never;
     base.sendAiPrompt = async (_id, onEvent) => {
+      const result = { summary: '', citations: [], drafts: [], followUps: [], rawMarkdown: 'All good.' };
+      const payload = { type: 'completed', result, usage: null, durationMs: 1, end: 'finished' };
+      onEvent({ streamId: 's', contextId: 'ctx-a', generation: 1, payload } as never);
+      return 's';
+    };
+    setApiClientForTesting(base);
+    const shared = {
+      context: { ...(await base.listContexts())[0]!, id: 'ctx-a' },
+      generation: 1,
+      aiAvailability: 'ready' as const,
+      onSelectResource: () => {},
+    };
+    if (page === 'Access') {
+      render(
+        <RbacView
+          {...shared}
+          scope={{ kind: 'single', namespace: 'shop' }}
+          writeModeActive={false}
+          selectedUid={null}
+          density="comfortable"
+          onPreviewMutation={() => {}}
+          onOpenDiagnostics={() => {}}
+        />,
+      );
+    } else {
+      render(<IncidentLensView {...shared} scope={{ kind: 'allNamespaces' }} />);
+    }
+    fireEvent.click(await screen.findByRole('button', { name: /^(Who can do what in shop\?|Check Cluster)$/ }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Send to h' }));
+    await screen.findByText('All good.');
+    expect(screen.getByRole('button', { name: 'Review and ask again' })).toBeInTheDocument();
+  });
+
+  it('keeps the Helm answer when the namespace changes, but not a release that is gone', async () => {
+    const release = (namespace: string, revision = 3) =>
+      ({ name: 'web', namespace, revision, status: 'deployed', chartName: 'c', chartVersion: '1' }) as HelmReleaseSummary;
+    let releases = [release('billing', 7), release('shop')];
+    let allowed = true;
+    const base = buildMinimalMockApi({});
+    const { listHelmReleases } = base;
+    const list = vi.fn(async (...args: Parameters<WackOpsApi['listHelmReleases']>) => ({
+      ...(await listHelmReleases(...args)),
+      state: allowed ? ('live' as const) : ('unauthorized' as const),
+      data: allowed
+        ? {
+            releases: releases.filter((r) => args[2].kind !== 'single' || args[2].namespace === r.namespace),
+            decodeWarnings: [],
+            modeLabel: 'View-only',
+          }
+        : null,
+    }));
+    base.listHelmReleases = list;
+    base.listHelmRevisions = async () => [3, 2].map((n) => release('shop', n));
+    let prepared: (() => void) | null = null;
+    base.prepareAiPrompt = async (req) => {
+      await new Promise<void>((resolve) => (prepared = resolve));
+      return ({
+        ...req,
+        manifestId: 'm',
+        egressPolicy: 'ask',
+        endpointHost: 'h',
+        attachments: [],
+        warnings: [],
+        redactionStats: {},
+        estimatedTokens: 1,
+        maxContextTokens: 8192,
+      }) as never;
+    };
+    base.sendAiPrompt = async (_id, onEvent) => {
       const payload = { type: 'delta', text: 'It changes the image.' };
       onEvent({ streamId: 's', contextId: 'ctx-a', generation: 1, payload } as never);
       return 's';
@@ -1273,15 +1330,34 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
       <HelmView context={context} generation={generation} scope={scope} aiAvailability="ready" onOpenRbac={() => {}} />
     );
     const { rerender } = render(view(1, { kind: 'allNamespaces' }));
-    fireEvent.click(await screen.findByText('web'));
+    const choose = async () => fireEvent.click((await screen.findByText('shop')).closest('tr')!);
+    await choose();
+    expect(await screen.findByText(/\(rev 3\)/)).toHaveTextContent('shop/web');
+    // Without a question, a release outside of the namespace closes
+    rerender(view(1, { kind: 'single', namespace: 'payments' }));
+    await waitFor(() => expect(screen.queryByText(/\(rev 3\)/)).not.toBeInTheDocument());
+    rerender(view(1, { kind: 'allNamespaces' }));
+    await choose();
     const button = await screen.findByRole('button', { name: 'Explain Upgrade Risk' });
     await waitFor(() => expect(button).toBeEnabled());
     fireEvent.click(button);
+    // Also while the question is still being prepared
+    await waitFor(() => expect(prepared).not.toBeNull());
+    rerender(view(1, { kind: 'single', namespace: 'payments' }));
+    await waitFor(() => expect(screen.queryByText('billing')).not.toBeInTheDocument());
+    await act(async () => prepared!());
     fireEvent.click(await screen.findByRole('button', { name: 'Send to h' }));
     await screen.findByText('It changes the image.');
 
     rerender(view(2, { kind: 'single', namespace: 'shop' }));
-    await screen.findByText('web');
+    await waitFor(() => expect(screen.queryByText('billing')).not.toBeInTheDocument());
+    allowed = false;
+    list.mockClear();
+    rerender(view(2, { kind: 'allNamespaces' }));
+    await waitFor(() => expect(list).toHaveBeenCalled());
+    await act(async () => {});
+    expect(screen.getByText('It changes the image.')).toBeInTheDocument();
+    allowed = true;
     rerender(view(3, { kind: 'single', namespace: 'payments' }));
     await waitFor(() => expect(screen.queryByRole('cell', { name: 'web' })).not.toBeInTheDocument());
     expect(screen.getByText('It changes the image.')).toBeInTheDocument();
@@ -1290,9 +1366,18 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Stop generating' }));
     expect(await screen.findByRole('button', { name: 'Review and ask again' })).toBeInTheDocument();
 
-    releases = [];
+    // Back in scope, but uninstalled
+    releases = [release('billing', 7)];
     rerender(view(4, { kind: 'allNamespaces' }));
     await waitFor(() => expect(screen.queryByText('It changes the image.')).not.toBeInTheDocument());
+    expect(screen.queryByText(/\(rev \d\)/)).not.toBeInTheDocument();
+    // An upgrade shows in the open release
+    releases = [release('billing', 7), release('shop')];
+    rerender(view(5, { kind: 'allNamespaces' }));
+    await choose();
+    releases = [release('billing', 7), release('shop', 4)];
+    rerender(view(6, { kind: 'allNamespaces' }));
+    expect(await screen.findByText(/\(rev 4\)/)).toHaveTextContent('shop/web');
   });
 
   it('keeps a Helm conversation to the release and the revisions that are shown', async () => {
