@@ -64,6 +64,17 @@ pub fn pod_facts(data: &Value) -> GpuFacts {
     })
 }
 
+pub fn template_facts(data: &Value) -> GpuFacts {
+    let template = data.pointer("/spec/template").unwrap_or(&Value::Null);
+    let server = containers(template, "containers")
+        .iter()
+        .find_map(server_of);
+    GpuFacts::Template {
+        requests: pod_requests(template),
+        server: server.map(String::from),
+    }
+}
+
 /// KServe keeps the last failure after the model recovered, so it only counts while it blocks.
 pub fn service_facts(data: &Value) -> GpuFacts {
     let status = data.pointer("/status/modelStatus");

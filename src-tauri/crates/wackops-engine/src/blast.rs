@@ -11,7 +11,7 @@ use wackops_graph::{Change, Template, blast_radius, gpu_need, gpu_warning};
 use wackops_kube::client::list_dynamic_resources;
 
 /// API group, plural and shown name of what is read.
-const KINDS: [(&str, &str, &str); 13] = [
+const KINDS: [(&str, &str, &str); 14] = [
     ("", "pods", "Pods"),
     ("", "services", "Services"),
     ("", "persistentvolumeclaims", "PersistentVolumeClaims"),
@@ -23,6 +23,7 @@ const KINDS: [(&str, &str, &str); 13] = [
         "horizontalpodautoscalers",
         "HorizontalPodAutoscalers",
     ),
+    ("keda.sh", "scaledobjects", "ScaledObjects"),
     ("apps", "deployments", "Deployments"),
     ("apps", "replicasets", "ReplicaSets"),
     ("apps", "statefulsets", "StatefulSets"),

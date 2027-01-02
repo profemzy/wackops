@@ -2034,6 +2034,31 @@ textarea {
   white-space: normal;
 }
 
+.gpu-cell-link {
+  position: relative;
+  max-width: calc(100% + 8px);
+  /* A target of 24 px that takes no more room than its text */
+  min-height: 24px;
+  margin: -4px -4px -6px;
+  padding: 6px 4px;
+  border: 0;
+  background: none;
+  font-family: inherit;
+  line-height: 1;
+  text-align: left;
+  text-decoration: underline dotted;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.gpu-cell-link:hover {
+  text-decoration-style: solid;
+}
+
+.gpu-cell-link:focus-visible {
+  outline-offset: -3px;
+}
+
 .gpu-cell-sub.danger {
   color: var(--wackops-danger-text);
 }

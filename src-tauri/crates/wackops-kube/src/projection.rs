@@ -1,4 +1,5 @@
-use crate::gpu::{condition, node_facts, pod_facts, service_facts};
+use crate::gpu::{condition, node_facts, pod_facts, service_facts, template_facts};
+use crate::keda::{scaler_facts, scaler_status};
 use chrono::{DateTime, Utc};
 use kube::api::DynamicObject;
 use serde_json::{Value, json};
@@ -503,6 +504,7 @@ pub fn project_dynamic_object(
             }
         }
         "Deployment" | "ReplicaSet" | "StatefulSet" => {
+            gpu = Some(template_facts(data));
             let desired = i32_at(data, &["spec", "replicas"]).unwrap_or(1);
             let ready = i32_at(data, &["status", "readyReplicas"]).unwrap_or(0);
             // Kubernetes JSON uses omitempty for 0 values on Deployment status fields
@@ -1026,6 +1028,12 @@ pub fn project_dynamic_object(
             } else {
                 HealthStatus::Warning
             };
+        }
+        "ScaledObject" if api_version.starts_with("keda.sh/") => {
+            let facts = scaler_facts(data, &annotations);
+            let (label, state_health) = scaler_status(facts.state);
+            (status_label, health) = (label.to_string(), state_health);
+            gpu = Some(GpuFacts::Scaler(facts));
         }
         _ => {
             // For CRDs and unmapped kinds, derive status truthfully from status fields/conditions;
@@ -1974,6 +1982,25 @@ mod tests {
         // The app never checks for metrics-server, so it must not say anything about it
         for detail in [node_detail, pod_detail, dep_detail] {
             assert!(!detail.metrics_note.contains("metrics-server"));
+        }
+    }
+
+    #[test]
+    fn a_scaled_object_shows_what_it_does() {
+        for (active, label, health) in [
+            ("True", "Active", HealthStatus::Healthy),
+            ("False", "Idle", HealthStatus::Info),
+        ] {
+            let scaler = dyn_obj_without_types(json!({
+                "metadata": { "name": "chat", "namespace": "ai" },
+                "status": { "conditions": [
+                    { "type": "Ready", "status": "True" }, { "type": "Active", "status": active }
+                ] }
+            }));
+            let (version, kind) = ("keda.sh/v1alpha1", "ScaledObject");
+            let context = ContextId::new("live");
+            let row = project_dynamic_object(&context, version, kind, "scaledobjects", &scaler);
+            assert_eq!((row.status_label.as_str(), row.health), (label, health));
         }
     }
 

@@ -26,6 +26,74 @@ pub enum GpuFacts {
         /// It works on a change, so it does not say yet whether it is ready.
         is_undecided: bool,
     },
+    /// What the Pods of a Deployment or StatefulSet will ask for.
+    Template {
+        requests: GpuCounts,
+        server: Option<String>,
+    },
+    Scaler(ScalerFacts),
+}
+
+/// What a KEDA ScaledObject does now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ScalerState {
+    Active,
+    Idle,
+    /// Someone stopped it on purpose.
+    Paused,
+    /// At least one trigger cannot be read, so it uses what is set for that case.
+    Fallback,
+    NotReady,
+    Unknown,
+}
+
+/// The direction in which a scaler is paused. It still keeps the number of Pods within its limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ScaleDirection {
+    /// It removes no Pods.
+    In,
+    /// It adds no Pods.
+    Out,
+    Both,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScalerFacts {
+    pub min: i64,
+    /// The number of Pods while no trigger is active, if it is another one than `min`.
+    pub idle: Option<i64>,
+    pub max: i64,
+    pub state: ScalerState,
+    /// The number of Pods that it keeps while it is paused, if someone set one.
+    pub paused_at: Option<i64>,
+    /// Not set if it is paused completely.
+    pub paused_direction: Option<ScaleDirection>,
+    /// Why it is not ready or only partly works, as KEDA reports it.
+    pub problem: Option<String>,
+    /// Types of its triggers, such as `prometheus`.
+    pub triggers: Vec<String>,
+}
+
+impl ScalerFacts {
+    /// Whether it accepts this number of Pods, and does not correct it even while it is paused in
+    /// a direction.
+    pub fn allows(&self, pods: i64) -> bool {
+        match pods {
+            0 => self.min == 0 || self.idle.is_some(),
+            _ => (self.min..=self.max).contains(&pods),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkloadScaler {
+    pub target: ResourceRef,
+    #[serde(flatten)]
+    pub facts: ScalerFacts,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -187,7 +255,8 @@ pub struct WorkloadPods {
     pub start: Vec<StartStep>,
 }
 
-/// An AI service, or a Pod without one that uses GPUs or runs an AI server.
+/// An AI service, a Pod without one that uses GPUs or runs an AI server, or a Deployment or
+/// StatefulSet for such Pods that KEDA scaled to 0.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GpuWorkload {
@@ -197,6 +266,8 @@ pub struct GpuWorkload {
     pub server: Option<String>,
     pub load_failure: Option<String>,
     pub gitops_owner: Option<GitOpsOwner>,
+    /// The KEDA object that sets its number of Pods.
+    pub scaler: Option<WorkloadScaler>,
     /// `None` if the Pods could not be read.
     pub pods: Option<WorkloadPods>,
 }

@@ -944,6 +944,22 @@ describe('WackOps UI truthfulness and safety invariants', () => {
     expect(executed).toEqual(['p1', 'p3']);
   });
 
+  it('does not say that there are no log lines before it has read them', async () => {
+    const api = buildMockApi({ offline: false });
+    api.fetchPodLogs = () => new Promise(() => {});
+    setApiClientForTesting(api);
+    render(<App />);
+    const seen: string[] = [];
+    const observer = new MutationObserver(() => seen.push(document.body.textContent ?? ''));
+    observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+    const nav = within(screen.getByRole('navigation', { name: 'Primary' }));
+    fireEvent.click(nav.getByRole('button', { name: /^Pods\b/i }));
+    fireEvent.click(await screen.findByRole('button', { name: /Open logs for checkout-api-0/i }));
+    await screen.findByText(/Loading container logs/);
+    observer.disconnect();
+    expect(seen.filter((text) => /No log lines/.test(text))).toEqual([]);
+  });
+
   it('shows why a log stream could not open instead of pretending to follow it', async () => {
     const api = buildMockApi({ offline: false });
     api.startLogStream = async (contextId, generation, _ns, podName, _c, _p, _t, _tail, onBatch) => {

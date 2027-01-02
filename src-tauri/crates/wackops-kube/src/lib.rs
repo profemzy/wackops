@@ -3,6 +3,7 @@ pub mod gitops;
 mod gpu;
 pub mod gpu_live;
 pub mod helm;
+mod keda;
 pub mod kubeconfig;
 pub mod projection;
 mod relations;
