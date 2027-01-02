@@ -15,7 +15,7 @@ pub struct Relations {
     pub new_first_up_to: i64,
     /// Number of the first Pod of a StatefulSet.
     pub first_ordinal: i64,
-    /// Kind and name of the object that a HorizontalPodAutoscaler scales.
+    /// Kind and name of the object that a HorizontalPodAutoscaler or a KEDA ScaledObject scales.
     pub scale_target: Option<(String, String)>,
     /// What a Pod, the Pod template of a workload or an Ingress uses.
     pub uses: Vec<Use>,

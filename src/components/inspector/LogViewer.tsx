@@ -124,7 +124,7 @@ export function LogViewer({
   const [levelFilter, setLevelFilter] = useState<LogLevelFilter>('all');
   const [search, setSearch] = useState('');
   const [lines, setLines] = useState<LogLine[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [streamEnded, setStreamEnded] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [autoScrollLocked, setAutoScrollLocked] = useState(true);

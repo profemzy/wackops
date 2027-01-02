@@ -4243,7 +4243,12 @@ mod tests {
         assert_eq!(radius.facts, ["Stops 1 Pod."]);
         assert_eq!(radius.namespace.as_deref(), Some("default"));
         // This server does not tell which APIs it has
-        let unknown = ["HTTPRoutes", "GRPCRoutes", "HorizontalPodAutoscalers"];
+        let unknown = [
+            "HTTPRoutes",
+            "GRPCRoutes",
+            "HorizontalPodAutoscalers",
+            "ScaledObjects",
+        ];
         assert_eq!(radius.unread, [&["Services"], &unknown[..]].concat());
         let contexts = engine.contexts.read().await;
         assert!(contexts.values().all(|c| c.cached_resources.is_empty()));

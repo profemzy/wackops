@@ -25,7 +25,12 @@ pub fn relations(api_version: &str, kind: &str, object: &DynamicObject) -> Relat
             );
         }
     }
-    let scale_target = (group, kind) == ("autoscaling", "HorizontalPodAutoscaler");
+    // KEDA scales a Deployment if no kind is set
+    let (is_scaler, default_kind) = match (group, kind) {
+        ("autoscaling", "HorizontalPodAutoscaler") => (true, None),
+        ("keda.sh", "ScaledObject") => (true, Some("Deployment".to_string())),
+        _ => (false, None),
+    };
     let owners = object.metadata.owner_references.iter().flatten();
     let mut controllers = owners.filter(|owner| owner.controller == Some(true));
     let target = |field| str_at(data, &["spec", "scaleTargetRef", field]).map(String::from);
@@ -45,7 +50,10 @@ pub fn relations(api_version: &str, kind: &str, object: &DynamicObject) -> Relat
             .pointer("/spec/ordinals/start")
             .and_then(Value::as_i64)
             .unwrap_or(0),
-        scale_target: target("kind").zip(target("name")).filter(|_| scale_target),
+        scale_target: target("kind")
+            .or(default_kind)
+            .zip(target("name"))
+            .filter(|_| is_scaler),
         uses,
     }
 }
@@ -310,5 +318,13 @@ mod tests {
         let found = read("autoscaling/v2", "HorizontalPodAutoscaler", spec.clone());
         assert_eq!(found.scale_target, expected);
         assert_eq!(read("example.com/v1", "Other", spec).scale_target, None);
+        let short = json!({ "scaleTargetRef": { "name": "api" } });
+        for (api_version, kind, target) in [
+            ("keda.sh/v1alpha1", "ScaledObject", expected),
+            ("keda.sh/v1alpha1", "ScaledJob", None),
+            ("autoscaling/v2", "HorizontalPodAutoscaler", None),
+        ] {
+            assert_eq!(read(api_version, kind, short.clone()).scale_target, target);
+        }
     }
 }

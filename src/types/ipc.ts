@@ -634,7 +634,26 @@ export interface WorkloadPods {
   start: StartStep[];
 }
 
-/** An AI service, or a Pod without one that uses GPUs or runs an AI server. */
+export interface WorkloadScaler {
+  target: ResourceRef;
+  min: number;
+  /** The number of Pods while no trigger is active, if it is another one than `min`. */
+  idle: number | null;
+  max: number;
+  state: 'active' | 'idle' | 'paused' | 'fallback' | 'notReady' | 'unknown';
+  /** The number of Pods that it keeps while it is paused, if someone set one. */
+  pausedAt: number | null;
+  /** Paused only for this direction. It still keeps the number of Pods within its limits. */
+  pausedDirection: 'in' | 'out' | 'both' | null;
+  /** Why it is not ready or only partly works. */
+  problem: string | null;
+  triggers: string[];
+}
+
+/**
+ * An AI service, or a Pod without one that uses GPUs or runs an AI server. Also a Deployment or
+ * StatefulSet with such Pods that KEDA scaled to 0.
+ */
 export interface GpuWorkload {
   target: ResourceRef;
   health: HealthStatus;
@@ -642,6 +661,8 @@ export interface GpuWorkload {
   server: string | null;
   loadFailure: string | null;
   gitopsOwner: GitOpsOwner | null;
+  /** The KEDA object that sets its number of Pods. */
+  scaler: WorkloadScaler | null;
   /** `null` if the Pods could not be read. */
   pods: WorkloadPods | null;
 }

@@ -34,6 +34,7 @@ function workload(name: string, changes: Partial<GpuWorkload> = {}): GpuWorkload
     server: 'vLLM',
     loadFailure: null,
     gitopsOwner: null,
+    scaler: null,
     pods: { total: 1, ready: 1, gpus: 1, nodes: ['gpu-1'], runtimeClass: null, start: [] },
     ...changes,
   };
@@ -161,6 +162,81 @@ describe('GPU & AI view', () => {
     expect(owned).toHaveTextContent('Managed by Argo CD: models');
     expect(within(owned).getByTitle(/^Managed by Argo CD: models\. Argo CD can undo a live change/)).toBeInTheDocument();
     expect(screen.getByText('embeddings').closest('tr')).not.toHaveTextContent('Managed by');
+  });
+
+  it('shows what KEDA does with a workload', async () => {
+    const scaler = {
+      target: ref('ScaledObject', 'chat-scaler'),
+      min: 0,
+      idle: null,
+      max: 4,
+      pausedAt: null,
+      pausedDirection: null,
+      problem: null,
+      triggers: ['prometheus', 'cron'],
+    };
+    const none = { total: 0, ready: 0, gpus: 0, nodes: [], runtimeClass: null, start: [] };
+    const { onSelectResource } = show({
+      ...empty,
+      workloads: [
+        workload('chat', { scaler: { ...scaler, state: 'idle' }, pods: none }),
+        workload('asleep', {
+          target: ref('Deployment', 'asleep'),
+          health: 'info',
+          scaler: { ...scaler, state: 'idle', pausedDirection: 'out' },
+          pods: none,
+        }),
+        workload('busy', { scaler: { ...scaler, state: 'active', pausedDirection: 'in', problem: 'one trigger fails' } }),
+        workload('still', { scaler: { ...scaler, state: 'paused', min: 2, idle: 1, pausedDirection: 'both' } }),
+        workload('working', { scaler: { ...scaler, state: 'active' } }),
+        workload('no-metric', {
+          scaler: { ...scaler, state: 'notReady', min: 2, idle: 0, pausedDirection: 'out', problem: 'no such metric' },
+        }),
+        workload('guess', { scaler: { ...scaler, state: 'fallback', pausedDirection: 'in' } }),
+        workload('spare', { scaler: { ...scaler, state: 'fallback' } }),
+        workload('new', { scaler: { ...scaler, state: 'unknown' } }),
+        workload('held', { scaler: { ...scaler, state: 'paused', pausedAt: 1 } }),
+        workload('broken', { scaler: { ...scaler, state: 'notReady', problem: 'no such target' }, pods: null }),
+        workload('by-hand'),
+      ],
+    });
+    const row = async (name: string) => (await screen.findByText(name)).closest('tr')!;
+    expect(await row('chat')).toHaveTextContent('0 / 0Idle, 0-4 (KEDA)No Pods');
+    const detail = 'ScaledObject chat-scaler can set 0 to 4 Pods, with prometheus, cron. No trigger asks for Pods now.';
+    expect(screen.getByTitle(detail)).toBeInTheDocument();
+    expect(await row('held')).toHaveTextContent('Paused, 0-4 (KEDA)');
+    expect(screen.getByTitle(/It is paused and keeps 1 Pod\.$/)).toBeInTheDocument();
+    expect(await row('broken')).toHaveTextContent('Not ready, 0-4 (KEDA)');
+    expect(screen.getByTitle(/It is not ready, so it may not scale\. no such target$/)).toBeInTheDocument();
+    expect(await row('by-hand')).not.toHaveTextContent('KEDA');
+    const described = async (name: string) => within(await row(name)).getByRole('button', { name: /KEDA/ });
+    for (const [name, text, title] of [
+      ['asleep', 'No scale-out, 0-4 (KEDA)', /asks for Pods now\. Scaling out is paused, so it adds no Pods\.$/],
+      ['busy', 'No scale-in, 0-4 (KEDA)', /as active\. Scaling in is paused, so it removes no Pods, except above 4\. one trigger fails$/],
+      ['still', 'Paused, 1-4 (KEDA)', /cron\. Scaling in and out is paused, except to stay within 2 to 4 Pods\.$/],
+      ['guess', 'Fallback, 0-4 (KEDA)', /removes no Pods, except above 4\.$/],
+      ['working', 'Active, 0-4 (KEDA)', /as active\.$/],
+      ['spare', 'Fallback, 0-4 (KEDA)', /KEDA uses its fallback\.$/],
+      ['new', 'Unknown, 0-4 (KEDA)', /does not report yet/],
+    ] as const) {
+      expect(await described(name)).toHaveTextContent(text);
+      expect(await described(name)).toHaveAttribute('title', expect.stringMatching(title));
+      expect(await described(name)).not.toHaveClass('danger');
+    }
+    expect(await described('broken')).toHaveClass('danger');
+    // A failure shows also if somebody paused a direction
+    const failing = await described('no-metric');
+    expect(failing).toHaveClass('danger');
+    expect(failing).toHaveTextContent('Not ready, 0-4 (KEDA)');
+    expect(failing).toHaveAttribute('title', expect.stringMatching(/adds no Pods, except below 2\. no such metric$/));
+
+    // A Deployment at 0 is no AI service that is not ready
+    expect(await card('AI services ready')).toHaveTextContent('11 / 11');
+
+    fireEvent.keyDown(await described('chat'), { key: 'Enter' });
+    expect(onSelectResource).not.toHaveBeenCalled();
+    fireEvent.click(await described('chat'));
+    expect(onSelectResource).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ name: 'chat-scaler' }));
   });
 
   it('does not offer free GPUs of a node that takes no new Pods', async () => {
