@@ -19,6 +19,7 @@ import { incidentGapNote } from '@/types/ipc';
 import { crashLogs, evidenceFor, wasStopped, type AiPlaybook, type LogSource } from './playbooks';
 
 const LOG_TAIL_LINES = 200;
+const ACCESS_KINDS = ['Role', 'RoleBinding', 'ServiceAccount'];
 const HEALTH_ORDER = ['danger', 'warning', 'unknown'];
 const MAX_PODS_READ = 5;
 /** A Job tries 7 times by default, and only its Pods tell which try is the newest. */
@@ -371,6 +372,10 @@ export async function buildResourceQuestion({
         { kind: 'resourceEvents', target },
         ...(includeYaml && target.kind !== 'Secret' ? [{ kind: 'resourceYaml' as const, target }] : []),
         ...read.flatMap((r) => r.attachment ?? []),
+        // What a role allows says little without the bindings that give it to somebody
+        ...(ACCESS_KINDS.includes(target.kind) && target.namespace && !has('namespaceAccess')
+          ? [{ kind: 'namespaceAccess' as const, namespace: target.namespace }]
+          : []),
         ...extraAttachments,
       ],
     },

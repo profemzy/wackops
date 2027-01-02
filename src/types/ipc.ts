@@ -1102,6 +1102,7 @@ export type AiAttachmentSpec =
       toRevision: number;
       diff: HelmRevisionDiff;
     }
+  | { kind: 'namespaceAccess'; namespace: string }
   | { kind: 'clusterOverview'; scope: NamespaceScope; overview: HomeOverview }
   | { kind: 'gpu'; pod: GpuPodDetails | null; nodes: GpuNode[]; cluster: GpuClusterUse | null; live: GpuLive | null }
   | { kind: 'conversation'; turns: AiConversationTurn[] };

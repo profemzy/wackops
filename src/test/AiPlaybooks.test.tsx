@@ -1067,6 +1067,27 @@ describe('ready-made questions in the details panel', () => {
     expect(getDependencyGraph.mock.calls.map((call) => call[2])).toEqual(scope ? [scope] : []);
   });
 
+  it.each([
+    ['Role', true],
+    ['RoleBinding', true],
+    ['ServiceAccount', true],
+    ['ClusterRole', false],
+    ['ConfigMap', false],
+  ])('adds who can do what in the namespace to a question about a %s: %s', async (kind, expected) => {
+    setApiClientForTesting({} as WackOpsApi);
+    const detail = detailOf(kind);
+    const target = { ...detail.summary.resourceRef, namespace: kind === 'ClusterRole' ? null : 'shop' };
+    const access = playbooksFor(kind, detail).templates.find((t) => t.id === 'access');
+    expect(Boolean(access)).toBe(expected);
+    const question = access ?? { taskKind: 'askQuestion' as const, prompt: 'Who uses it?' };
+    const { request } = await buildResourceQuestion({ target, detail, generation: 1, question });
+    const added = request.attachments.filter((a) => a.kind === 'namespaceAccess');
+    expect(added).toEqual(expected ? [{ kind: 'namespaceAccess', namespace: 'shop' }] : []);
+    const own = [{ kind: 'namespaceAccess' as const, namespace: 'other' }];
+    const again = await buildResourceQuestion({ target, detail, generation: 1, question, extraAttachments: own });
+    expect(again.request.attachments.filter((a) => a.kind === 'namespaceAccess')).toEqual(own);
+  });
+
   describe('logs for a question about a workload', () => {
     const named = (detail: ResourceDetail, name: string): ResourceDetail => ({
       ...detail,

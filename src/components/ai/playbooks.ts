@@ -20,6 +20,9 @@ export interface AiPlaybook {
   withoutLogs?: boolean;
 }
 
+export const whoCanDoWhat = (namespace: string) =>
+  `Who can do what in the namespace '${namespace}'? Group the answer by user, group and ServiceAccount, the most powerful first. Name the binding and role behind each right, which rights are wider than they look or than their name suggests, and what to tighten first. Say what this evidence does not show.`;
+
 const WORKLOADS = ['Deployment', 'StatefulSet', 'DaemonSet', 'ReplicaSet'];
 const IMAGE_REASONS = ['ImagePullBackOff', 'ErrImagePull', 'InvalidImageName'];
 const START_REASONS = ['CreateContainerConfigError', 'CreateContainerError', 'RunContainerError', 'StartError'];
@@ -307,6 +310,13 @@ const SECURITY: AiPlaybook = {
   withoutLogs: true,
 };
 
+const ACCESS: AiPlaybook = {
+  id: 'access',
+  label: 'Who can do what?',
+  taskKind: 'askQuestion',
+  prompt: 'Who gets which rights through this resource? Name the bindings and roles behind them, other bindings that give the same subjects more, which rights are wider than they look, and what to tighten first. Say what this evidence does not show.',
+};
+
 const TRAFFIC: AiPlaybook = {
   id: 'traffic',
   label: 'Does traffic arrive?',
@@ -376,10 +386,11 @@ function templatesFor(kind: string): AiPlaybook[] {
     case 'PersistentVolumeClaim':
       return [DEPENDENTS, EXPLAIN, HANDOVER];
     case 'Role':
-    case 'ClusterRole':
     case 'RoleBinding':
-    case 'ClusterRoleBinding':
     case 'ServiceAccount':
+      return [ACCESS, SECURITY, EXPLAIN];
+    case 'ClusterRole':
+    case 'ClusterRoleBinding':
     case 'NetworkPolicy':
       return [SECURITY, EXPLAIN];
     default:
