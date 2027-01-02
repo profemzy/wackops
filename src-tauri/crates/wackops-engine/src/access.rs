@@ -388,12 +388,15 @@ fn is_of_kubernetes(binding: &Binding, rules: Option<&[AccessRule]>) -> bool {
     // What everybody may do: read the version and the API, and ask for their own rights
     let is_harmless = rules.is_some_and(|rules| {
         rules.iter().all(|rule| {
-            let asks = |group: &String| {
-                group == "authorization.k8s.io" || group == "authentication.k8s.io"
-            };
-            !rule.urls.is_empty()
-                || rule.groups.iter().all(asks)
-                || rule.resources == ["clustertrustbundles"]
+            let only = |allowed: &[&str]| rule.verbs.iter().all(|v| allowed.contains(&v.as_str()));
+            let asks_about_itself =
+                || only(&["create"]) && rule.resources.iter().all(|r| r.starts_with("selfsubject"));
+            let reads_bundles =
+                || only(&["get", "list", "watch"]) && rule.resources == ["clustertrustbundles"];
+            match rule.urls.as_slice() {
+                [] => asks_about_itself() || reads_bundles(),
+                urls => only(&["get"]) && urls.iter().all(|url| url != "*" && url != "/*"),
+            }
         })
     });
     let controller = name.strip_prefix("system:controller:");
@@ -949,6 +952,40 @@ mod tests {
             assert!(text.contains(&format!("{name} to {shown}\n")), "{text}");
             assert!(!text.contains("Not listed"), "{text}");
         }
+        // Rules that somebody added for everybody
+        let discovery = "system:discovery";
+        for rule in [
+            rights(
+                &["get", "update"],
+                "certificates.k8s.io",
+                &["clustertrustbundles"],
+            ),
+            rights(&["*"], "authentication.k8s.io", &["*"]),
+            rights(&["create"], "authentication.k8s.io", &["tokenreviews"]),
+            rights(
+                &["create", "delete"],
+                "authorization.k8s.io",
+                &["selfsubjectaccessreviews"],
+            ),
+            json!({ "verbs": ["get"], "nonResourceURLs": ["/version", "*"] }),
+            json!({ "verbs": ["get"], "nonResourceURLs": ["/*"] }),
+            json!({ "verbs": ["get", "post"], "nonResourceURLs": ["/version"] }),
+        ] {
+            let found = binding(
+                discovery,
+                ("ClusterRole", discovery),
+                group("system:authenticated"),
+            );
+            let text = with_cluster_binding(of_kubernetes(found), json!([rule])).await;
+            assert!(!text.contains("Not listed"), "{rule}: {text}");
+        }
+        // A real one with one more subject
+        let mut subjects = account("kube-system", "job-controller");
+        let more = user("mallory")[0].clone();
+        subjects.as_array_mut().unwrap().push(more);
+        let found = of_kubernetes(binding(job, ("ClusterRole", job), subjects));
+        let text = with_cluster_binding(found, secrets()).await;
+        assert!(text.contains("User mallory"), "{text}");
         let scheduler = "system:kube-scheduler";
         let bundles = json!([rights(
             &["list"],
