@@ -171,7 +171,10 @@ async fn fetch_crd_printer_columns(
                 })
                 .unwrap_or_default();
             if !cols.is_empty() {
-                map.insert((group.to_string(), vname.to_string(), plural.to_string()), cols);
+                map.insert(
+                    (group.to_string(), vname.to_string(), plural.to_string()),
+                    cols,
+                );
             }
         }
     }
@@ -936,7 +939,7 @@ pub async fn preview_mutation(
             create_object(client, &api, &parsed, true)
                 .await
                 .map(|_| "Server-side dry-run create passed.".to_string())
-            .map_err(KubeError::from_kube)
+                .map_err(KubeError::from_kube)
         }
         MutationKind::ApplyYaml | MutationKind::PatchYaml => {
             let parsed = parse_yaml_of(req, namespaced)?;
@@ -981,16 +984,14 @@ pub async fn preview_mutation(
                     diff_lines = diff_json_values("", &current, &result);
                     let mut kept = Vec::new();
                     match &partial_changes {
-                        Some(changes) => find_kept_nulls("", changes, &current, &result, &mut kept),
+                        Some(changes) => {
+                            find_kept_nulls("", "", changes, &current, &result, &mut kept)
+                        }
                         None => find_kept_fields("", &current, &asked, &result, &mut kept),
                     }
                     impact_lines.extend(kept_fields_note(&kept));
                     is_noop = diff_lines.is_empty();
-                    let asks_for_more = match partial {
-                        true => !kept.is_empty(),
-                        false => !asked_lines.is_empty(),
-                    };
-                    keeps_all = is_noop && asks_for_more;
+                    keeps_all = is_noop && !asked_lines.is_empty();
                     let verb = if partial { "change" } else { "apply" };
                     (result, Ok(format!("Server-side dry-run {verb} passed.")))
                 }
@@ -1258,11 +1259,16 @@ pub async fn execute_mutation(
             )
         }
         MutationKind::CreateYaml => {
-            format!("Created {} '{}' from YAML", req.target.kind, req.target.name)
+            format!(
+                "Created {} '{}' from YAML",
+                req.target.kind, req.target.name
+            )
         }
         MutationKind::SuspendCronJob => format!("Suspended CronJob '{}'", req.target.name),
         MutationKind::ResumeCronJob => format!("Resumed CronJob '{}'", req.target.name),
-        MutationKind::RolloutUndo => format!("Rolled back {} '{}'", req.target.kind, req.target.name),
+        MutationKind::RolloutUndo => {
+            format!("Rolled back {} '{}'", req.target.kind, req.target.name)
+        }
     };
 
     Ok(ActionExecutionResult {
@@ -1368,9 +1374,28 @@ async fn patch_fields(
     }
 }
 
+/// What tells the entries of a list apart when the cluster merges a partial change. Without it, the
+/// new list replaces the old one.
+fn merge_key(field: &str, old: &[Value], new: &[Value]) -> Option<&'static str> {
+    let keys: &[&str] = match field {
+        "ports" => &["containerPort", "port"],
+        "volumeMounts" => &["mountPath"],
+        "volumeDevices" => &["devicePath"],
+        "hostAliases" => &["ip"],
+        "topologySpreadConstraints" => &["topologyKey"],
+        "subjects" => &[],
+        _ => &["name"],
+    };
+    let in_all = |key: &&&str| old.iter().chain(new).all(|entry| !entry[**key].is_null());
+    keys.iter().find(in_all).copied()
+}
+
 /// About what `patch_fields` makes of the object, for when the cluster does not say.
 pub fn merge_partial(live: &Value, changes: &Value) -> Value {
-    let name_of = |entry: &Value| entry["name"].as_str().map(String::from);
+    merge_field("", live, changes)
+}
+
+fn merge_field(field: &str, live: &Value, changes: &Value) -> Value {
     match (live, changes) {
         (_, Value::Object(changes)) => {
             let mut merged = live.as_object().cloned().unwrap_or_default();
@@ -1379,19 +1404,20 @@ pub fn merge_partial(live: &Value, changes: &Value) -> Value {
                     merged.remove(key);
                 } else {
                     let old = merged.get(key).unwrap_or(&Value::Null);
-                    merged.insert(key.clone(), merge_partial(old, change));
+                    merged.insert(key.clone(), merge_field(key, old, change));
                 }
             }
             Value::Object(merged)
         }
-        (Value::Array(old), Value::Array(new))
-            if old.iter().chain(new).all(|entry| name_of(entry).is_some()) =>
-        {
+        (Value::Array(old), Value::Array(new)) => {
+            let Some(key) = merge_key(field, old, new) else {
+                return changes.clone();
+            };
             let mut merged = old.clone();
             for entry in new {
-                match merged.iter_mut().find(|o| name_of(o) == name_of(entry)) {
-                    Some(old) => *old = merge_partial(old, entry),
-                    None => merged.push(merge_partial(&Value::Null, entry)),
+                match merged.iter_mut().find(|old| old[key] == entry[key]) {
+                    Some(old) => *old = merge_field("", old, entry),
+                    None => merged.push(merge_field("", &Value::Null, entry)),
                 }
             }
             Value::Array(merged)
@@ -1415,9 +1441,9 @@ fn kept_fields_note(kept: &[String]) -> Option<String> {
     })
 }
 
-/// The entry of a list with this name, if there is only one.
-fn entry_named<'a>(list: &'a Value, name: &str) -> Option<&'a Value> {
-    let mut same = list.as_array()?.iter().filter(|e| e["name"] == name);
+/// The entry of a list that has this value, if there is only one.
+fn only_entry<'a>(list: &'a Value, key: &str, value: &Value) -> Option<&'a Value> {
+    let mut same = list.as_array()?.iter().filter(|e| e[key] == *value);
     same.next().filter(|_| same.next().is_none())
 }
 
@@ -1425,6 +1451,7 @@ fn entry_named<'a>(list: &'a Value, name: &str) -> Option<&'a Value> {
 /// is not meant to change.
 fn find_kept_nulls(
     path: &str,
+    field: &str,
     changes: &Value,
     live: &Value,
     result: &Value,
@@ -1436,20 +1463,24 @@ fn find_kept_nulls(
                 let path = join_path(path, key);
                 let (live, result) = (&live[key], &result[key]);
                 if !change.is_null() {
-                    find_kept_nulls(&path, change, live, result, kept);
+                    find_kept_nulls(&path, key, change, live, result, kept);
                 } else if !live.is_null() && live == result {
                     kept.push(path);
                 }
             }
         }
         Value::Array(entries) => {
+            let old = live.as_array().map_or(&[][..], Vec::as_slice);
+            let Some(key) = merge_key(field, old, entries) else {
+                return;
+            };
             for entry in entries {
-                let Some(name) = entry["name"].as_str() else {
-                    continue;
-                };
-                if let Some((live, result)) = entry_named(live, name).zip(entry_named(result, name))
-                {
-                    find_kept_nulls(&format!("{path}[{name}]"), entry, live, result, kept);
+                let value = &entry[key];
+                let find = |list| only_entry(list, key, value);
+                if let Some((live, result)) = find(live).zip(find(result)) {
+                    let name = value.as_str().map_or(value.to_string(), String::from);
+                    let path = format!("{path}[{name}]");
+                    find_kept_nulls(&path, "", entry, live, result, kept);
                 }
             }
         }
@@ -1465,18 +1496,18 @@ fn find_kept_fields(
     result: &Value,
     kept: &mut Vec<String>,
 ) {
-    let mut compare =
-        |path: String, live: &Value, asked: Option<&Value>, result: Option<&Value>| match (
-            asked, result,
-        ) {
-            _ if is_ignored_k8s_diff_field(&path) => {}
-            (None, Some(result)) if result == live => kept.push(path),
-            (asked, Some(result)) => {
-                let asked = asked.unwrap_or(&Value::Null);
-                find_kept_fields(&path, live, asked, result, kept);
-            }
-            (_, None) => {}
-        };
+    let mut compare = |path: String,
+                       live: &Value,
+                       asked: Option<&Value>,
+                       result: Option<&Value>| match (asked, result) {
+        _ if is_ignored_k8s_diff_field(&path) => {}
+        (None, Some(result)) if result == live => kept.push(path),
+        (asked, Some(result)) => {
+            let asked = asked.unwrap_or(&Value::Null);
+            find_kept_fields(&path, live, asked, result, kept);
+        }
+        (_, None) => {}
+    };
     match live {
         Value::Object(fields) => {
             for (key, field) in fields {
@@ -1487,7 +1518,12 @@ fn find_kept_fields(
             for (i, entry) in entries.iter().enumerate() {
                 // A volume can be mounted twice, and then its name does not tell which one it is
                 let name = entry["name"].as_str();
-                let name = name.filter(|name| entry_named(live, name).is_some());
+                let is_unique = |list: &Value, name: &str| {
+                    let same =
+                        |list: &Vec<Value>| list.iter().filter(|e| e["name"] == name).count();
+                    list.as_array().map_or(0, same) < 2
+                };
+                let name = name.filter(|n| [live, asked, result].iter().all(|l| is_unique(l, n)));
                 let same = |list: &Value| -> Option<Value> {
                     let mut list = list.as_array()?.iter();
                     list.find(|other| match name {
@@ -2393,7 +2429,8 @@ mod tests {
                     let query = parts.uri.query().unwrap_or_default().to_string();
                     let write = (parts.method.to_string(), query, content_type, body);
                     seen.lock().unwrap().push(write);
-                    (200, result)
+                    let code = result["code"].as_u64().unwrap_or(200);
+                    (code as u16, result)
                 };
                 let body = kube::client::Body::from(answer.to_string().into_bytes());
                 let response = http::Response::builder().status(code).body(body).unwrap();
@@ -2663,6 +2700,99 @@ mod tests {
         assert!(reason.contains("leave the object as it is"), "{reason}");
     }
 
+    #[tokio::test]
+    async fn a_partial_yaml_never_removes_what_it_leaves_out() {
+        let live = || {
+            let mut live = live_deployment();
+            let api = &mut live["spec"]["template"]["spec"]["containers"][0];
+            api["ports"] = json!([
+                { "containerPort": 80, "protocol": "TCP" },
+                { "containerPort": 443, "hostPort": 443 }
+            ]);
+            api["volumeMounts"] = json!([
+                { "name": "data", "mountPath": "/a" },
+                { "name": "data", "mountPath": "/b" }
+            ]);
+            live
+        };
+        let draft = |replicas: Value, image: &str, port: Value| {
+            let mounts = json!([{ "name": "data", "mountPath": "/b" }]);
+            let api =
+                json!({ "name": "api", "image": image, "ports": [port], "volumeMounts": mounts });
+            yaml_change(
+                MutationKind::PatchYaml,
+                &json!({
+                    "apiVersion": "apps/v1", "kind": "Deployment",
+                    "metadata": { "name": "app", "namespace": "default" },
+                    "spec": { "replicas": replicas, "template": { "spec": { "containers": [api] } } }
+                }),
+            )
+        };
+        let preview = async |req: &MutationRequest, result: Value| {
+            let (client, _) = server_with(Some(live()), true, result);
+            preview_mutation(&client, req, true, true).await.unwrap()
+        };
+        let port = || json!({ "containerPort": 80 });
+        let loses_nothing = |text: &str| {
+            assert!(!text.contains("443") && !text.contains("/a"), "{text}");
+            assert!(
+                !text.contains("ports") && !text.contains("volumeMounts"),
+                "{text}"
+            );
+        };
+
+        // The cluster keeps the replicas: Git can still remove them, and only them
+        let kept = preview(&draft(Value::Null, "api:1", port()), live()).await;
+        assert!(!kept.can_execute);
+        let patch = kept.git_patch.unwrap().json_patch;
+        assert!(patch.contains("/spec/replicas"), "{patch}");
+        loses_nothing(&patch);
+
+        // The same with a change that the cluster makes
+        let mut changed = live();
+        changed["spec"]["template"]["spec"]["containers"][0]["image"] = json!("api:2");
+        let part = preview(&draft(Value::Null, "api:2", port()), changed).await;
+        assert!(part.can_execute, "{:?}", part.blocked_reason);
+
+        // The cluster undoes the change, as an admission webhook can
+        let undone = preview(&draft(json!(2), "api:2", port()), live()).await;
+        let reason = undone.blocked_reason.unwrap();
+        assert!(reason.contains("leave the object as it is"), "{reason}");
+        let patch = undone.git_patch.unwrap().json_patch;
+        assert!(patch.contains("api:2"), "{patch}");
+        loses_nothing(&patch);
+
+        // A null in an entry without a name
+        let no_host_port = json!({ "containerPort": 443, "hostPort": null });
+        let kept = preview(&draft(json!(2), "api:1", no_host_port), live()).await;
+        let note = kept.impact_lines.last().unwrap();
+        assert!(
+            note.ends_with("containers[api].ports[443].hostPort."),
+            "{note}"
+        );
+
+        // The cluster rejects the change, so the preview shows what was asked for
+        let refusal = json!({ "kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Failure", "code": 422, "reason": "Invalid", "message": "no" });
+        let (client, _) = server_with(Some(live()), true, refusal);
+        let req = draft(json!(2), "api:2", port());
+        let rejected = preview_mutation(&client, &req, true, true).await.unwrap();
+        assert!(!rejected.dry_run_passed);
+        let lines = serde_json::to_string(&rejected.diff_lines).unwrap();
+        assert!(lines.contains("api:2"), "{lines}");
+        loses_nothing(&lines);
+    }
+
+    #[tokio::test]
+    async fn says_if_the_cluster_undoes_a_change_of_the_whole_yaml() {
+        let mut edited = live_deployment();
+        edited["spec"]["template"]["spec"]["containers"][0]["image"] = json!("api:2");
+        let (client, _) = server_with(Some(live_deployment()), true, live_deployment());
+        let req = yaml_change(MutationKind::ApplyYaml, &edited);
+        let preview = preview_mutation(&client, &req, true, true).await.unwrap();
+        let reason = preview.blocked_reason.unwrap();
+        assert!(reason.contains("leave the object as it is"), "{reason}");
+    }
+
     #[test]
     fn list_entries_with_the_same_name_are_not_mixed_up() {
         let mounts = |second: Value| json!([{ "name": "data", "mountPath": "/a" }, second]);
@@ -2670,6 +2800,24 @@ mod tests {
         let asked = mounts(json!({ "name": "data", "mountPath": "/b" }));
         let mut kept = Vec::new();
         find_kept_fields("mounts", &live, &asked, &live, &mut kept);
+        assert_eq!(kept, ["mounts[1]"]);
+
+        // The YAML adds the second one, and the cluster lists it last
+        let live = json!([{ "name": "data", "mountPath": "/a", "readOnly": true }]);
+        let added = json!({ "name": "data", "mountPath": "/b" });
+        let asked = json!([added, live[0]]);
+        let result = json!([live[0], added]);
+        let mut kept = Vec::new();
+        find_kept_fields("mounts", &live, &asked, &result, &mut kept);
+        assert!(kept.is_empty(), "{kept:?}");
+
+        // One of two is removed, and the cluster keeps a field of the other one
+        let mount = |path: &str| json!({ "name": "data", "mountPath": path, "readOnly": true });
+        let live = json!([mount("/a"), mount("/b")]);
+        let asked = json!([{ "name": "data", "mountPath": "/b" }]);
+        let result = json!([mount("/b")]);
+        let mut kept = Vec::new();
+        find_kept_fields("mounts", &live, &asked, &result, &mut kept);
         assert_eq!(kept, ["mounts[1]"]);
     }
 
@@ -2813,13 +2961,21 @@ mod tests {
 
         let warnings = lint_k8s_security_risks("Deployment", Some(&old), &new);
         assert!(warnings.iter().any(|w| w.contains("privileged")));
-        assert!(warnings.iter().any(|w| w.contains("allowPrivilegeEscalation")));
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("allowPrivilegeEscalation"))
+        );
         assert!(warnings.iter().any(|w| w.contains("runAsUser: 0")));
         assert!(warnings.iter().any(|w| w.contains("SYS_ADMIN")));
         assert!(warnings.iter().any(|w| w.contains("hostNetwork")));
         assert!(warnings.iter().any(|w| w.contains("hostPath")));
         assert!(warnings.iter().any(|w| w.contains("changes image")));
-        assert!(warnings.iter().any(|w| w.contains("modifies command or args")));
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("modifies command or args"))
+        );
 
         let netpol = json!({
             "apiVersion": "networking.k8s.io/v1",
@@ -2828,7 +2984,11 @@ mod tests {
             "spec": { "ingress": [{}] }
         });
         let np_warnings = lint_k8s_security_risks("NetworkPolicy", None, &netpol);
-        assert!(np_warnings.iter().any(|w| w.contains("unrestricted ingress")));
+        assert!(
+            np_warnings
+                .iter()
+                .any(|w| w.contains("unrestricted ingress"))
+        );
     }
 
     #[test]
