@@ -1048,6 +1048,35 @@ describe('WackOps UI truthfulness and safety invariants', () => {
     expect(screen.queryByText(/Loading container logs/i)).not.toBeInTheDocument();
   });
 
+  it('follows the logs also if Follow is clicked in the moment it appears', async () => {
+    const api = buildMockApi({ offline: false });
+    api.startLogStream = async () => 's1';
+    const stopLogStream = vi.fn(async () => {});
+    api.stopLogStream = stopLogStream;
+    const { getResourceDetail } = api;
+    api.getResourceDetail = async (...args) => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      return getResourceDetail(...args);
+    };
+    setApiClientForTesting(api);
+    render(<App />);
+    const nav = within(await screen.findByRole('navigation', { name: 'Primary' }));
+    fireEvent.click(nav.getByRole('button', { name: /^Pods\b/i }));
+    const openLogs = await screen.findByRole('button', { name: /Open logs for checkout-api-0/i });
+    const observer = new MutationObserver(() => {
+      const follow = [...document.querySelectorAll('button')].find((b) => b.textContent === 'Follow');
+      if (!follow) return;
+      observer.disconnect();
+      follow.click();
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+    fireEvent.click(openLogs);
+    await screen.findByRole('button', { name: 'Pause' });
+    await act(async () => {});
+    expect(screen.getByRole('button', { name: 'Pause' })).toBeInTheDocument();
+    expect(stopLogStream).not.toHaveBeenCalled();
+  });
+
   it('starts one stream when Follow is clicked twice', async () => {
     const api = buildMockApi({ offline: false });
     const open = new Set<string>();

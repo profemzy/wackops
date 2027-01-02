@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   ArrowDown,
   BrainCircuit,
@@ -235,7 +235,8 @@ export function LogViewer({
     }
   };
 
-  useEffect(() => {
+  // Before the buttons can be used, because a load that starts after Follow would end it
+  useLayoutEffect(() => {
     void loadLogs();
     return () => {
       loadSeqRef.current += 1;
