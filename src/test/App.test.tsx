@@ -686,6 +686,10 @@ describe('WackOps UI truthfulness and safety invariants', () => {
     await waitFor(() => expect(late.length).toBeGreaterThan(0));
     await choose(/All namespaces/);
     await nav.findByRole('button', { name: 'Pods, 7' });
+    // All newer reads are done, so none of them can repair the numbers later
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
     await act(async () => late.forEach((answer) => answer()));
     expect(nav.getByRole('button', { name: 'Pods, 7' })).toBeInTheDocument();
   });
@@ -704,6 +708,17 @@ describe('WackOps UI truthfulness and safety invariants', () => {
     api.syncContext = async (id) => ({ ...(await syncContext(id)), data: id === 'second' ? second : first! });
     const overview = vi.fn(getHomeOverview);
     api.getHomeOverview = overview;
+    api.listProjects = async () => [
+      {
+        id: 'shop',
+        name: 'Shop',
+        description: '',
+        contextIds: [first!.id],
+        namespaces: ['payments'],
+        labelSelector: null,
+        createdAt: '2026-01-01T00:00:00Z',
+      },
+    ];
     setApiClientForTesting(api);
     render(<App />);
     const nav = within(await screen.findByRole('navigation', { name: 'Primary' }));
@@ -718,6 +733,15 @@ describe('WackOps UI truthfulness and safety invariants', () => {
     fireEvent.click(await screen.findByRole('option', { name: /second/ }));
     await nav.findByRole('button', { name: /^Pods, / });
     expect(overview.mock.calls.map(([id]) => id)).not.toContain(first!.id);
+
+    // A project of another cluster opens its namespace, also if that is the one from before
+    fireEvent.click(screen.getByRole('button', { name: /^ns:/ }));
+    fireEvent.click((await screen.findAllByRole('option', { name: /payments/ }))[0]!);
+    fireEvent.click(nav.getByRole('button', { name: /^Projects/ }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Open ns: payments' }));
+    await screen.findByTitle(`Context: ${first!.name}`);
+    await waitFor(() => expect(nav.getByRole('button', { name: /^Pods, / })).toHaveAttribute('aria-current', 'page'));
+    expect(screen.getByTitle(/^Namespace scope: /)).toHaveTextContent('payments');
   });
 
   it('says on the map which kinds could not be read', async () => {

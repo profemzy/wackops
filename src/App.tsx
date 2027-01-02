@@ -128,6 +128,8 @@ function errorText(err: unknown): string {
 
 interface NavLiveCounts {
   contextId: string;
+  /** Empty for all namespaces. */
+  namespace: string;
   nodesTotal: number | null;
   podsTotal: number | null;
   podsFailing: number | null;
@@ -216,9 +218,12 @@ export function App() {
   const [writeConfirmOpen, setWriteConfirmOpen] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [navCounts, setNavCounts] = useState<NavLiveCounts | null>(null);
-  const countsKey = `${activeContextId}|${generation}|${scope.kind === 'single' ? scope.namespace : ''}`;
+  const countsNamespace = scope.kind === 'single' ? scope.namespace : '';
+  const countsKey = `${activeContextId}|${generation}|${countsNamespace}`;
   const countsKeyRef = useRef(countsKey);
   countsKeyRef.current = countsKey;
+  const countsNamespaceRef = useRef(countsNamespace);
+  countsNamespaceRef.current = countsNamespace;
   /** The key that the numbers belong to, or the one that is being read. */
   const countsReadForRef = useRef<string | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
@@ -353,6 +358,9 @@ export function App() {
     [],
   );
 
+  const shownCounts =
+    navCounts?.contextId === activeContextId && navCounts?.namespace === countsNamespace ? navCounts : null;
+
   const handleOverviewLoaded = useCallback((overview: HomeOverview) => {
     if (overview.contextId !== activeContextIdRef.current) return;
     countsReadForRef.current = countsKeyRef.current;
@@ -362,6 +370,7 @@ export function App() {
     }
     setNavCounts({
       contextId: overview.contextId,
+      namespace: countsNamespaceRef.current,
       nodesTotal: allowsNumericCount(overview.nodesState) ? overview.nodesTotal : null,
       podsTotal: allowsNumericCount(overview.podsState) ? overview.podsTotal : null,
       podsFailing: allowsNumericCount(overview.podsState) ? overview.podsFailing : null,
@@ -735,9 +744,7 @@ export function App() {
   const handleChangeScope = useCallback(
     async (nextScope: NamespaceScope) => {
       setNsMenuOpen(false);
-      if (scopeLabel(nextScope) === scopeLabel(scope)) return;
       setScope(nextScope);
-      setNavCounts(null);
       const nextGen = await getApi().setNamespaceScope(nextScope);
       setGeneration(nextGen);
       setEngineGeneration(nextGen);
@@ -762,7 +769,7 @@ export function App() {
         setLiveAnnouncement(`Inspector cleared: resource is outside namespace ${nextScope.namespace}.`);
       }
     },
-    [scope, selectedResource],
+    [selectedResource],
   );
 
   const handleNavigate = useCallback(
@@ -1230,12 +1237,7 @@ export function App() {
                 <div className="rail-section-label">{group.title}</div>
                 {group.items.map(({ route: itemRoute, label, Icon }) => {
                   const activeCounts =
-                    navCounts &&
-                    activeContext &&
-                    navCounts.contextId === activeContext.id &&
-                    allowsNumericCount(activeContext.connectionState)
-                      ? navCounts
-                      : null;
+                    activeContext && allowsNumericCount(activeContext.connectionState) ? shownCounts : null;
                   let badgeText: string | null = null;
                   let badgeAlert = false;
                   if (activeCounts) {
@@ -1599,9 +1601,7 @@ export function App() {
                 inspectorOpen={Boolean(selectedResource)}
                 density={preferences.density}
                 workloadsCounts={
-                  navCounts && activeContext && navCounts.contextId === activeContext.id
-                    ? navCounts.workloadsBreakdown
-                    : null
+                  shownCounts?.workloadsBreakdown ?? null
                 }
                 onSelectResource={handleOpenResource}
                 onVisibleResourcesChange={setSiblingRefs}
