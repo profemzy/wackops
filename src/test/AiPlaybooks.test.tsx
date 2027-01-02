@@ -1177,6 +1177,8 @@ describe('ready-made questions in the details panel', () => {
         if (name !== 'z') throw new Error('gone');
         return { data: healthy('z') } as never;
       };
+      const none = await ask([[healthy('y'), 'healthy']], { getResourceDetail });
+      expect(none.gaps).toEqual(['Pod y could not be read, so its logs may be missing. gone']);
       const partly = await ask([[healthy('y'), 'danger'], [healthy('z'), 'healthy']], { getResourceDetail });
       expect(partly.added.at(-1)).toEqual(['podLogs', 'z']);
       expect(partly.gaps[0]).toBe('Pod y could not be read, so its logs may be missing. gone');
@@ -1189,7 +1191,7 @@ describe('ready-made questions in the details panel', () => {
       expect((await ask([...lost, [healthy('y'), 'healthy']])).added.at(-1)).toEqual(['podLogs', 'y']);
       const only = await ask(lost);
       expect(only.added.map(([kind]) => kind)).toEqual(['resourceSummary', 'resourceEvents']);
-      expect(only.gaps[0]).toBe('The 5 of its 6 Pods that were read have no useful logs.');
+      expect(only.gaps[0]).toBe('The Pods that were read (5 of 6) have no useful logs.');
 
       const six = [1, 2, 3, 4, 5, 6];
       const fine = six.map((n): [ResourceDetail, string] => [healthy(`a${n}`), 'healthy']);
@@ -1219,15 +1221,17 @@ describe('ready-made questions in the details panel', () => {
         const pod = named(podOf('Error', [container({ state: 'Terminated', reason: 'Error', ready: false })]), name);
         return { ...pod, summary: { ...pod.summary, createdAt } };
       };
-      const job = await ask(
-        [
-          [tried('a', '2027-01-01T10:00:00Z'), 'danger'],
-          [tried('b', '2027-01-01T12:00:00Z'), 'danger'],
-          [tried('c', '2027-01-01T11:00:00Z'), 'danger'],
-        ],
-        { detail: detailOf('Job') },
-      );
-      expect(job.added.map(([, name]) => name)).toEqual(['b', 'b', 'b']);
+      // By default a Job gives up after 7 tries
+      const tries = [1, 2, 3, 4, 5, 7, 6].map((hour, i): [ResourceDetail, string] => [
+        tried(`try-${i}`, `2027-01-01T0${hour}:00:00Z`),
+        'danger',
+      ]);
+      const job = await ask(tries, { detail: detailOf('Job') });
+      expect(job.added.map(([, name]) => name)).toEqual(['try-5', 'try-5', 'try-5']);
+      // Other workloads have no newest try, and a Pod that is still broken counts more than one that works again
+      const replicas = await ask([[tried('a', '2027-01-01T01:00:00Z'), 'danger'], [tried('b', '2027-01-01T02:00:00Z'), 'danger']]);
+      expect(replicas.added.at(-1)).toEqual(['podLogs', 'a']);
+      expect((await ask([[noImage, 'danger'], [broken, 'danger'], [crashedOnce, 'healthy']])).added[0]).toEqual(['resourceSummary', 'api-broken']);
     });
 
     it('says why there are no logs', async () => {

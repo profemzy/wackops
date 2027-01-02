@@ -21,6 +21,8 @@ import { crashLogs, evidenceFor, wasStopped, type AiPlaybook, type LogSource } f
 const LOG_TAIL_LINES = 200;
 const HEALTH_ORDER = ['danger', 'warning', 'unknown'];
 const MAX_PODS_READ = 5;
+/** A Job tries 7 times by default, and only its Pods tell which try is the newest. */
+const MAX_TRIES_READ = 10;
 
 /** Broken things come first. */
 const rank = (health: HealthStatus | '') =>
@@ -149,9 +151,9 @@ function neighborsIn(data: DependencyGraph, target: ResourceRef): Evidence {
 }
 
 /** Reads the first of these Pods. */
-function readDetails(pods: ResourceRef[], generation: Generation) {
+function readDetails(pods: ResourceRef[], generation: Generation, limit = MAX_PODS_READ) {
   return Promise.all(
-    pods.slice(0, MAX_PODS_READ).map((pod) =>
+    pods.slice(0, limit).map((pod) =>
       getApi()
         .getResourceDetail(pod, generation)
         .then(({ data, error }) => ({ pod, detail: data, error: error?.message }))
@@ -201,10 +203,10 @@ async function readPodsOf(graph: DependencyGraph, target: ResourceRef, generatio
     const what = unread ? 'Its Pods are not known, so their logs are missing.' : 'It has no Pods now, so there are no logs.';
     return [{ gaps: [{ what, detail: unread?.error.message }] }];
   }
-  const read = await readDetails(pods, generation);
+  const isJob = target.kind === 'Job';
+  const read = await readDetails(pods, generation, isJob ? MAX_TRIES_READ : MAX_PODS_READ);
   const gaps = read.flatMap(({ pod, detail, error }) => (detail ? [] : [unreadPod(pod, error)]));
   const details = read.flatMap(({ pod, detail }) => (detail ? [{ pod, detail }] : []));
-  const isJob = target.kind === 'Job';
   const order = (detail: ResourceDetail) => {
     const { health } = detail.summary;
     const stopped = isJob ? detail.summary.statusLabel === 'Terminating' : wasStopped(detail);
@@ -221,9 +223,9 @@ async function readPodsOf(graph: DependencyGraph, target: ResourceRef, generatio
   const source = candidates.find((c) => c.logs);
   const notes: Gap[] = [];
   if (!source) {
-    const some = `The ${details.length} of its ${total} Pods that were read have`;
-    const all = total === 1 ? 'Its Pod has' : 'Its Pods have';
-    notes.push({ what: `${total > details.length ? some : all} no useful logs.` });
+    const all = total === 1 ? 'Its Pod has no useful logs.' : 'Its Pods have no useful logs.';
+    const some = `The Pods that were read (${details.length} of ${total}) have no useful logs.`;
+    notes.push({ what: total > details.length ? some : all });
   } else if (source.pod !== worst.pod) {
     notes.push({ what: `Pod ${worst.pod.name} has no useful logs, so the logs are those of Pod ${source.pod.name}.` });
   }
