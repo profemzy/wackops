@@ -72,6 +72,9 @@ export function HelmView({
     effectiveAiGen,
     `${selected?.namespace}/${selected?.name} ${selected?.revision} ${fromRev} ${toRev}`,
   );
+  const { streaming, streamText, result: answer, manifest } = aiSession.state;
+  const aiInUseRef = useRef(false);
+  aiInUseRef.current = streaming || Boolean(streamText || answer || manifest);
   const [loadingDiff, setLoadingDiff] = useState(false);
   const searchInputRef = useRef<HTMLInputElement>(null);
 
@@ -173,7 +176,13 @@ export function HelmView({
       setState(res.state);
       setError(res.error);
       setResult(res.data);
-      setSelected(null);
+      setSelected((open) => {
+        if (!open) return null;
+        const found = res.data?.releases.find((r) => r.namespace === open.namespace && r.name === open.name);
+        const isOutside = scope.kind === 'single' && scope.namespace !== open.namespace;
+        // Keeps the AI answer, which belongs to the release and not to the namespace filter
+        return found ?? (isOutside && aiInUseRef.current ? open : null);
+      });
       if (res.state !== 'unauthorized') {
         onFreshness?.(targetCtxId, res.state, res.lastSuccessAt, res.error);
       }

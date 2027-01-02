@@ -414,7 +414,9 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
     const unbuilt = unbuiltRef.current;
     if (!prevReq && unbuilt) await prepare(unbuilt.build, { mode: unbuilt.mode });
     if (!prevReq) return;
-    await prepare({ ...prevReq, generation: activeGenRef.current }, { mode: 'same' });
+    // Whoever reviewed the context before sending does so again, also if the policy changed since
+    const autoSend = stateRef.current.manifest?.egressPolicy !== 'ask';
+    await prepare({ ...prevReq, generation: activeGenRef.current }, { mode: 'same', autoSend });
   }, [prepare]);
 
   /** Asks another question about the same evidence. */

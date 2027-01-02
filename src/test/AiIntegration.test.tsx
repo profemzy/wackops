@@ -1045,6 +1045,7 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
 
     // Another namespace is another subject
     await waitFor(() => expect(screen.getAllByText('One.')).toHaveLength(2));
+    expect(screen.getByRole('button', { name: 'Ask again' })).toBeInTheDocument();
     rerender(lens({ kind: 'single', namespace: 'billing' }));
     await waitFor(() => expect(screen.queryByText('One.')).not.toBeInTheDocument());
     expect(screen.queryByText('Earlier in this conversation')).not.toBeInTheDocument();
@@ -1232,6 +1233,68 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
     expect(sent).toHaveLength(3);
   });
 
+  it('keeps the Helm answer when the namespace changes, but not a release that is gone', async () => {
+    const release = (namespace: string, revision = 3) =>
+      ({ name: 'web', namespace, revision, status: 'deployed', chartName: 'c', chartVersion: '1' }) as HelmReleaseSummary;
+    let releases = [release('shop')];
+    const base = buildMinimalMockApi({});
+    const { listHelmReleases } = base;
+    base.listHelmReleases = async (contextId, generation, scope) => ({
+      ...(await listHelmReleases(contextId, generation, scope)),
+      data: {
+        releases: releases.filter((r) => scope.kind !== 'single' || scope.namespace === r.namespace),
+        decodeWarnings: [],
+        modeLabel: 'View-only',
+      },
+    });
+    base.listHelmRevisions = async () => [3, 2].map((n) => release('shop', n));
+    base.prepareAiPrompt = async (req) =>
+      ({
+        ...req,
+        manifestId: 'm',
+        egressPolicy: 'ask',
+        endpointHost: 'h',
+        attachments: [],
+        warnings: [],
+        redactionStats: {},
+        estimatedTokens: 1,
+        maxContextTokens: 8192,
+      }) as never;
+    base.sendAiPrompt = async (_id, onEvent) => {
+      const payload = { type: 'delta', text: 'It changes the image.' };
+      onEvent({ streamId: 's', contextId: 'ctx-a', generation: 1, payload } as never);
+      return 's';
+    };
+    const cancel = vi.fn(async () => {});
+    base.cancelAiAnalysis = cancel;
+    setApiClientForTesting(base);
+    const context = { ...(await base.listContexts())[0]!, id: 'ctx-a' };
+    const view = (generation: number, scope: NamespaceScope) => (
+      <HelmView context={context} generation={generation} scope={scope} aiAvailability="ready" onOpenRbac={() => {}} />
+    );
+    const { rerender } = render(view(1, { kind: 'allNamespaces' }));
+    fireEvent.click(await screen.findByText('web'));
+    const button = await screen.findByRole('button', { name: 'Explain Upgrade Risk' });
+    await waitFor(() => expect(button).toBeEnabled());
+    fireEvent.click(button);
+    fireEvent.click(await screen.findByRole('button', { name: 'Send to h' }));
+    await screen.findByText('It changes the image.');
+
+    rerender(view(2, { kind: 'single', namespace: 'shop' }));
+    await screen.findByText('web');
+    rerender(view(3, { kind: 'single', namespace: 'payments' }));
+    await waitFor(() => expect(screen.queryByRole('cell', { name: 'web' })).not.toBeInTheDocument());
+    expect(screen.getByText('It changes the image.')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Stop generating' })).toBeInTheDocument();
+    expect(cancel).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'Stop generating' }));
+    expect(await screen.findByRole('button', { name: 'Review and ask again' })).toBeInTheDocument();
+
+    releases = [];
+    rerender(view(4, { kind: 'allNamespaces' }));
+    await waitFor(() => expect(screen.queryByText('It changes the image.')).not.toBeInTheDocument());
+  });
+
   it('keeps a Helm conversation to the release and the revisions that are shown', async () => {
     const sent: PrepareAiPromptRequest[] = [];
     const release = (name: string, revision = 3) =>
@@ -1341,6 +1404,11 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
       async () =>
         ({ manifestId: 'man', contextId: 'ctx-a', generation: 5, egressPolicy: 'allow' }) as PreparedPromptManifest,
     );
+    // Its button promised a review, so the new policy counts from the next question
+    await act(async () => {
+      await result.current.regenerate();
+    });
+    expect(sendSpy).toHaveBeenCalledTimes(1);
     await act(async () => {
       await result.current.regenerate();
     });

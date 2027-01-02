@@ -5282,6 +5282,14 @@ mod tests {
         let waiting = engine.prepare_ai_prompt(question(later)).await.unwrap();
         let _connection = ask(&waiting.manifest_id).await;
         let staged = engine.prepare_ai_prompt(question(later)).await.unwrap();
+        // As if it was still being prepared during the change
+        let late = engine.prepare_ai_prompt(question(later)).await.unwrap();
+        let record = engine
+            .staged_manifests
+            .write()
+            .await
+            .remove(&late.manifest_id)
+            .unwrap();
         let (elsewhere, _, _) = engine
             .select_context(ContextId::new(DEMO_CTX_RESTRICTED))
             .await;
@@ -5291,6 +5299,13 @@ mod tests {
         engine.select_context(cluster.clone()).await;
         let send = engine.send_ai_prompt(&staged.manifest_id, |_| {}).await;
         assert_eq!(send.unwrap_err().code, "MANIFEST_EXPIRED");
+        engine
+            .staged_manifests
+            .write()
+            .await
+            .insert(late.manifest_id.clone(), record);
+        let send = engine.send_ai_prompt(&late.manifest_id, |_| {}).await;
+        assert_eq!(send.unwrap_err().code, "STALE_CONTEXT_GENERATION");
         let old = engine.prepare_ai_prompt(question(later)).await;
         assert_eq!(old.unwrap_err().code, "STALE_CONTEXT_GENERATION");
     }
