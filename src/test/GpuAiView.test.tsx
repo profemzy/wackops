@@ -228,6 +228,7 @@ describe('GPU & AI view', () => {
         workload('no-metric', {
           scaler: { ...scaler, state: 'notReady', min: 2, idle: 0, pausedDirection: 'out', problem: 'no such metric' },
         }),
+        workload('stuck', { scaler: { ...scaler, state: 'notReady', pausedDirection: 'both' } }),
         workload('guess', { scaler: { ...scaler, state: 'fallback', pausedDirection: 'in' } }),
         workload('spare', { scaler: { ...scaler, state: 'fallback' } }),
         workload('new', { scaler: { ...scaler, state: 'unknown' } }),
@@ -260,6 +261,10 @@ describe('GPU & AI view', () => {
       expect(await described(name)).not.toHaveClass('danger');
     }
     expect(await described('broken')).toHaveClass('danger');
+    expect(await described('stuck')).toHaveAttribute(
+      'title',
+      expect.stringMatching(/It is not ready, so it may not scale\. Scaling in and out is paused/),
+    );
     // A failure shows also if somebody paused a direction
     const failing = await described('no-metric');
     expect(failing).toHaveClass('danger');
@@ -267,7 +272,7 @@ describe('GPU & AI view', () => {
     expect(failing).toHaveAttribute('title', expect.stringMatching(/adds no Pods, except below 2\. no such metric$/));
 
     // A Deployment at 0 is no AI service that is not ready
-    expect(await card('AI services ready')).toHaveTextContent('11 / 11');
+    expect(await card('AI services ready')).toHaveTextContent('12 / 12');
 
     fireEvent.keyDown(await described('chat'), { key: 'Enter' });
     expect(onSelectResource).not.toHaveBeenCalled();
