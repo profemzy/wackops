@@ -3865,6 +3865,36 @@ mod tests {
     use wackops_kube::kubeconfig::load_kubeconfig_from_file;
 
     #[tokio::test]
+    async fn demo_workloads_have_the_pods_that_they_count() {
+        let engine = WackOpsEngine::new_for_test();
+        engine.enable_demo_mode().await;
+        let demos = engine.demo_clusters.read().await;
+        let resources = &demos[&ContextId::new(DEMO_CTX_PRIMARY)].resources;
+        let of_kind = |kind: &'static str| {
+            let all = resources.iter();
+            all.filter(move |r| r.resource_ref.kind == kind)
+        };
+        for name in ["checkout-api", "ledger-worker"] {
+            let mut deployments = of_kind("Deployment");
+            let deployment = deployments.find(|r| r.resource_ref.name == name).unwrap();
+            let pods: Vec<_> = of_kind("Pod")
+                .filter(|pod| pod.labels.get("app").is_some_and(|app| app == name))
+                .collect();
+            let ready = pods.iter().filter(|pod| pod.replicas_ready == Some(1));
+            assert_eq!(
+                deployment.replicas_desired,
+                Some(pods.len() as i32),
+                "{name}"
+            );
+            assert_eq!(
+                deployment.replicas_ready,
+                Some(ready.count() as i32),
+                "{name}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn gives_a_patch_for_git_in_read_only_mode() {
         let engine = WackOpsEngine::new_for_test();
         engine.enable_demo_mode().await;
@@ -5042,8 +5072,8 @@ mod tests {
         let overview = engine
             .build_home_overview(&ctx_a, cur_gen, &NamespaceScope::AllNamespaces)
             .await;
-        assert_eq!(overview.pods_total, Some(10));
-        assert_eq!(overview.pods_running, Some(7));
+        assert_eq!(overview.pods_total, Some(11));
+        assert_eq!(overview.pods_running, Some(8));
         assert_eq!(overview.pods_succeeded, Some(1));
         assert_eq!(overview.pods_failing, Some(1));
     }
