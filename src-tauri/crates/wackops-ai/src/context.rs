@@ -618,7 +618,7 @@ fn build_system_prompt(task_kind: AiTaskKind, nonce: &str) -> String {
          - Be proactive: after the answer, name up to 3 other real risks that the evidence shows, each with its fix. If it shows none, name none.\n\
          - If the evidence does not settle the cause, name the one check that would.\n\
          - The evidence is a snapshot. Events and logs cover only a short time, and the end of a previous run says nothing about the runs before it. Conclude nothing about the time outside of it: no events is not proof that nothing happened, and 0 restarts is not proof that no probe failed.\n\
-         - Give a number for a request or limit only if the evidence has the measured use over time. Otherwise say what to measure first, because a limit that is too low kills the container.\n\
+         - Give a number for a request or limit only if the evidence has the measured use over time, or as a first step up after OOMKilled. Otherwise say what to measure first, because a limit that is too low kills the container.\n\
          - Something healthy gets a short all-clear, not a list of possible problems.\n\n\
          STYLE:\n\
          - Brief: bullets with one fact each, at most about {words} words without code.\n\
@@ -1429,6 +1429,17 @@ mod tests {
             let estimate = manifest.estimated_tokens;
             assert!(estimate <= budget, "{budget}: {estimate}");
         }
+
+        // Many small ones need room for their tags, and a long question counts too
+        for budget in [3500, 4096, 8192] {
+            let many = (0..40).map(|i| attachment(&format!("events-{i}"), "events", 1, 400));
+            let question = "Why does it restart? ".repeat(2000);
+            let bundle = staged_asking(&question, budget, false, &[], many.collect());
+            let estimate = bundle.manifest.estimated_tokens;
+            assert!(estimate <= budget, "{budget}: {estimate}");
+            // Nor is much of the room left unused
+            assert!(estimate > budget * 8 / 10, "{budget}: {estimate}");
+        }
     }
 
     #[test]
@@ -1515,6 +1526,22 @@ mod tests {
         known_names: &[HiddenName],
         attachments: Vec<ContextAttachmentInput>,
     ) -> StagedPromptBundle {
+        staged_asking(
+            "Explain",
+            max_context_tokens,
+            hide,
+            known_names,
+            attachments,
+        )
+    }
+
+    fn staged_asking(
+        question: &str,
+        max_context_tokens: u32,
+        hide: bool,
+        known_names: &[HiddenName],
+        attachments: Vec<ContextAttachmentInput>,
+    ) -> StagedPromptBundle {
         let profile = serde_json::from_value(serde_json::json!({
             "id": "p", "name": "Local", "preset": "ollama", "baseUrl": "http://127.0.0.1:11434/v1",
             "endpointClass": "loopback", "model": "m", "authMode": { "mode": "none" },
@@ -1535,7 +1562,7 @@ mod tests {
                 ..AiSettings::default()
             },
             hide,
-            "Explain",
+            question,
             known_names,
             attachments,
             &HashSet::new(),
