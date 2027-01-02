@@ -3907,8 +3907,6 @@ mod tests {
         );
     }
 
-    /// An API server with the Deployment `api`, which has no `spec.replicas`. It answers every
-    /// write with the error `code` and `message`.
     async fn read_complete_http_request(socket: &mut tokio::net::TcpStream) -> Option<String> {
         use tokio::io::AsyncReadExt;
         let mut raw = Vec::new();
@@ -3934,6 +3932,7 @@ mod tests {
         }
     }
 
+    /// Waits until the client is done. Windows resets the connection if something is still unread.
     async fn finish_http_response(socket: &mut tokio::net::TcpStream, response: &str) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let _ = socket.write_all(response.as_bytes()).await;
@@ -3942,6 +3941,8 @@ mod tests {
         while socket.read(&mut drain).await.unwrap_or(0) > 0 {}
     }
 
+    /// An API server with the Deployment `api`, which has no `spec.replicas`. It answers every
+    /// write with the error `code` and `message`.
     async fn serve_deployment_and_reject(
         listener: TcpListener,
         may_write: bool,
@@ -4874,7 +4875,6 @@ mod tests {
     /// that send "hi".
     async fn serve_streams(listener: TcpListener) {
         use futures::{SinkExt, StreamExt};
-        use tokio::io::AsyncWriteExt;
         use tokio_tungstenite::tungstenite::{
             Message,
             handshake::server::{Request, Response},
@@ -4888,13 +4888,13 @@ mod tests {
                     std::future::pending::<()>().await;
                 }
                 if !head.contains("/portforward") {
-                    let _ = socket.read(&mut [0u8; 4096]).await;
+                    read_complete_http_request(&mut socket).await;
                     let body = r#"{"apiVersion":"authorization.k8s.io/v1","kind":"SelfSubjectAccessReview","metadata":{},"spec":{},"status":{"allowed":true}}"#;
                     let response = format!(
                         "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     );
-                    let _ = socket.write_all(response.as_bytes()).await;
+                    finish_http_response(&mut socket, &response).await;
                     return;
                 }
                 #[allow(clippy::result_large_err)]
