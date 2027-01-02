@@ -655,6 +655,22 @@ fn partitions_of_an_old_plugin_are_not_missing_if_dra_offers_them() {
         [("gpu.nvidia.com/mig-1g.5gb", 2, Some(0), Some(2))]
     );
     assert!(shown.incidents.is_empty(), "{:?}", shown.incidents);
+
+    // Nobody knows which of them an old Pod still has
+    let old = pod("old", true, &[], json!({ "nvidia.com/mig-1g.5gb": "1" }));
+    let after = node_after_plugin(json!({ "nvidia.com/mig-1g.5gb": "2" }));
+    let shown = show_node(after, vec![old], &objects, DeviceGaps::default());
+    let slots = &shown.node().slots;
+    let held: Vec<_> = slots
+        .iter()
+        .map(|s| (s.resource.as_str(), s.requested))
+        .collect();
+    let expected = [
+        ("gpu.nvidia.com/mig-1g.5gb", None),
+        ("nvidia.com/mig-1g.5gb", Some(1)),
+    ];
+    assert_eq!(held, expected);
+    assert_eq!(shown.overview.totals.unwrap().free_shares, None);
 }
 
 #[test]

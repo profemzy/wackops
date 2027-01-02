@@ -7,8 +7,8 @@ use wackops_domain::{
     FindingSeverity, GpuCounts, GpuFacts, GpuLive, GpuNode, GpuNodeReadings, GpuOverview,
     GpuPlatformPod, GpuPod, GpuPodDetails, GpuQueue, GpuSharing, GpuSlots, GpuSummary, GpuTotals,
     GpuUnit, GpuWorkload, HealthStatus, IncidentFinding, LONGEST_PLAUSIBLE_LOAD_SECONDS,
-    PodGpuFacts, QueuedWorkload, ResourceRef, ResourceSummary, StartStep, StartStepState,
-    WaitingGpuPods, WorkloadPods, WorkloadScaler,
+    NodeDevices, PodGpuFacts, QueuedWorkload, ResourceRef, ResourceSummary, StartStep,
+    StartStepState, WaitingGpuPods, WorkloadPods, WorkloadScaler,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -65,6 +65,9 @@ const PLATFORM_ROLES: [(&str, &str); 16] = [
     ("nvidia-dcgm-exporter", "Metrics exporter"),
     ("nvidia-operator-validator", "Validator"),
 ];
+
+/// A new node first has to install its GPU driver.
+pub(crate) const NODE_SETUP_SECONDS: i64 = 15 * 60;
 
 fn is_gpu_node(node: &ResourceSummary, pods: PodsRead<'_>) -> bool {
     let Some(GpuFacts::Node {
@@ -167,6 +170,16 @@ fn node_slots(node: &ResourceSummary, pods: PodsRead<'_>) -> Vec<GpuSlots> {
         let counts = [&held.by_requests, &held.by_claims];
         counts.iter().map(|c| count(c, resource)).sum::<i64>()
     };
+    // What a Pod has from an old plugin can be one of the devices, by another name
+    let is_old = |devices: &NodeDevices, resource: &String| {
+        !devices.has_plugin
+            && !devices.units.contains_key(resource)
+            && count(capacity, resource) == 0
+    };
+    let hides_old = |devices: &NodeDevices| {
+        let mut held = held.by_requests.iter().filter(|(_, count)| **count > 0);
+        held.any(|(resource, _)| is_old(devices, resource))
+    };
     let requested = |resource: &str| {
         let Some(devices) = devices else {
             return pods.all().map(|_| held_by_pods(resource));
@@ -183,6 +196,7 @@ fn node_slots(node: &ResourceSummary, pods: PodsRead<'_>) -> Vec<GpuSlots> {
         match devices.units.contains_key(resource) && !devices.has_plugin {
             // Nobody knows what Pods elsewhere still have from the plugin
             true if devices.replaced_plugin && pods.all().is_none() => None,
+            true if hides_old(devices) => None,
             true => Some(by_claims + count(&held.by_requests, resource)),
             false => pods.all().map(|_| {
                 count(&held.by_requests, resource) + by_claims.max(count(&held.by_claims, resource))
@@ -681,6 +695,12 @@ fn label_sharing(node: &ResourceSummary) -> Option<GpuSharing> {
             _ => Some(GpuSharing::Exclusive),
         },
     }
+}
+
+/// Whether a device plugin runs on the node, even if it fails.
+pub(crate) fn runs_plugin(node: &ResourceSummary, pods: &[ResourceSummary]) -> bool {
+    let parts = platform_pods(node, pods);
+    parts.iter().any(|p| p.role == "Device plugin")
 }
 
 fn platform_pods(node: &ResourceSummary, pods: &[ResourceSummary]) -> Vec<GpuPlatformPod> {

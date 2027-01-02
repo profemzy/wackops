@@ -3,8 +3,8 @@
 use crate::container_state_field;
 use crate::dra::{is_offered, kinds_that_hide_gpus};
 use crate::gpu::{
-    PodsRead, belongs_to, build_gpu_overview, has_unknown_devices, is_coming_up, is_failing,
-    is_marked, is_ready, label,
+    NODE_SETUP_SECONDS, PodsRead, belongs_to, build_gpu_overview, has_unknown_devices,
+    is_coming_up, is_failing, is_marked, is_ready, label,
 };
 use crate::gpu_room::describe;
 use std::collections::{BTreeMap, HashMap};
@@ -14,8 +14,6 @@ use wackops_domain::{
     PodGpuFacts, ResourceRef, ResourceSummary, StartStep, StartStepKind, StartStepState,
 };
 
-/// A new node first has to install its GPU driver.
-const NODE_SETUP_SECONDS: i64 = 15 * 60;
 const SOFTWARE_START_SECONDS: i64 = 10 * 60;
 const SERVICE_SETUP_SECONDS: i64 = 2 * 60;
 const SHOWN: usize = 5;
@@ -174,8 +172,7 @@ impl Cluster<'_> {
             );
         }
         // If the nodes still count as known, other kinds of GPUs are what could not be read
-        let is_known = facts.claims.is_empty()
-            && !self.nodes.iter().any(has_unknown_devices)
+        let is_known = !self.nodes.iter().any(has_unknown_devices)
             && facts.requests.keys().all(|r| is_offered(self.nodes, r))
             && self
                 .unread_devices

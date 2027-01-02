@@ -306,7 +306,7 @@ impl WackOpsEngine {
         is_likely: bool,
     ) -> Devices {
         let has_claims = uses_claims(pods);
-        let hides_gpus = hides_gpus(nodes);
+        let hides_gpus = nodes.iter().any(|node| hides_gpus(node, pods));
         let is_likely = is_likely || hides_gpus;
         let (slices, slices_error) = match slices {
             Ok(slices) => (slices, None),
@@ -348,7 +348,8 @@ impl WackOpsEngine {
             None => devices.unread = failed,
             Some(error) => {
                 // A Pod that waits for another kind of GPU says nothing about the known ones
-                devices.gaps.slices = claims_gpus || hides_gpus || !offers_any_gpu(nodes);
+                devices.gaps.slices = claims_gpus || !offers_any_gpu(nodes);
+                devices.gaps.some_slices = hides_gpus;
                 devices.unread = vec![unread("ResourceSlices", Some(error))];
                 devices.unread.extend(failed);
             }
@@ -3753,25 +3754,79 @@ mod tests {
             moved.nodes[0]["status"][field]["nvidia.com/gpu"] = json!("0");
         }
         moved.pods.clear();
-        // Another node never had a plugin, but has the label
-        let mut mixed = ordinary();
-        mixed.nodes.push(json!({
-            "metadata": { "name": "other", "uid": "other", "labels": { "nvidia.com/gpu.present": "true" } },
-            "status": { "capacity": { "cpu": "4" }, "allocatable": { "cpu": "4" }, "conditions": [{ "type": "Ready", "status": "True" }] }
-        }));
-        for cluster in [moved, mixed] {
+        // Or another node moved, and the first one still has its plugin
+        let c = moved.connect().await;
+        assert!(c.overview(&all).await.totals.is_none());
+        for gpus in [json!({ "cpu": "4" }), json!({ "nvidia.com/gpu": "0" })] {
+            let mut cluster = ordinary();
+            cluster.nodes.push(labelled(gpus));
+            cluster.pods.push(waiting_pod());
             let c = cluster.connect().await;
             let overview = c.overview(&all).await;
             assert!(overview.totals.is_none());
             assert_eq!(overview.unread[0].resource, "ResourceSlices");
-            let report = c.engine.get_incidents(&c.context, c.generation, &all).await;
-            let findings = report.data.unwrap().findings;
+            let node = |name: &str| {
+                let mut nodes = overview.nodes.iter();
+                nodes.find(|n| n.target.name == name).unwrap()
+            };
+            assert!(node("other").devices_unknown);
+            assert!(!node("plugin").devices_unknown);
+            assert_eq!(node("plugin").slots[0].requested, Some(1));
+            let report = c.engine.get_incidents(&c.context, c.generation, &all);
+            let findings = report.await.data.unwrap().findings;
             let titles: Vec<_> = findings.iter().map(|f| f.title.as_str()).collect();
-            assert!(
-                !titles.iter().any(|t| t.contains("offers no GPUs")),
-                "{titles:?}"
-            );
+            let blames = |t: &&str| t.contains("offers no GPUs");
+            assert!(!titles.iter().any(blames), "{titles:?}");
+            let blocked = findings
+                .iter()
+                .find(|f| f.target.name == "waiting")
+                .unwrap();
+            let expected = "could not read ResourceSlices";
+            assert!(blocked.summary.contains(expected), "{}", blocked.summary);
         }
+    }
+
+    fn labelled(gpus: Value) -> Value {
+        json!({
+            "metadata": { "name": "other", "uid": "other", "labels": { "nvidia.com/gpu.present": "true" } },
+            "status": { "capacity": gpus, "allocatable": gpus, "conditions": [{ "type": "Ready", "status": "True" }] }
+        })
+    }
+
+    #[tokio::test]
+    async fn a_broken_plugin_on_one_node_hides_nothing() {
+        let all = NamespaceScope::AllNamespaces;
+        let mut broken = ordinary();
+        broken
+            .nodes
+            .push(labelled(json!({ "nvidia.com/gpu": "0" })));
+        let plugin = daemon_pod("plugin-x", "nvidia-device-plugin-daemonset", "other");
+        broken.pods.push(plugin);
+        let mut new = ordinary();
+        let mut node = labelled(json!({ "cpu": "4" }));
+        node["metadata"]["creationTimestamp"] = json!(chrono::Utc::now().to_rfc3339());
+        new.nodes.push(node);
+        for (cluster, incidents) in [(broken, 1), (new, 0)] {
+            let c = cluster.connect().await;
+            let overview = c.overview(&all).await;
+            assert_eq!(overview.totals.unwrap().requested, Some(1));
+            assert!(overview.unread.is_empty(), "{:?}", overview.unread);
+            let report = c.engine.get_incidents(&c.context, c.generation, &all);
+            let findings = report.await.data.unwrap().findings;
+            let blames = |f: &&IncidentFinding| f.title == "Node other offers no GPUs";
+            assert_eq!(findings.iter().filter(blames).count(), incidents);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_change_that_needs_an_unknown_kind_of_gpu_says_so() {
+        let mut cluster = ordinary();
+        for field in ["capacity", "allocatable"] {
+            cluster.nodes[0]["status"][field] = json!({ "amd.com/gpu": "2" });
+        }
+        let warning = warnings_of_restart(cluster).await;
+        let expected = "could not read ResourceSlices.";
+        assert!(warning.ends_with(expected), "{warning}");
     }
 
     #[tokio::test]

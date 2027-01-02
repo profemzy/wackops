@@ -1,7 +1,7 @@
 //! Counts the GPUs that Dynamic Resource Allocation (DRA) hands out, and adds them to the Nodes and
 //! Pods in the same form as the ones of a device plugin.
 
-use crate::gpu::{active_pod, is_marked};
+use crate::gpu::{NODE_SETUP_SECONDS, active_pod, is_marked, runs_plugin};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use wackops_domain::{
     ClaimedDevice, Counters, Device, DeviceAsk, DeviceClaim, DeviceClass, DevicePick, DeviceSlice,
@@ -77,13 +77,12 @@ pub fn waits_for_devices(nodes: &[ResourceSummary], pods: &[ResourceSummary]) ->
     wanted.any(|resource| !is_offered(nodes, resource))
 }
 
-/// Whether labels say that a Node has GPUs, but it reports none, as if DRA offers them.
-pub fn hides_gpus(nodes: &[ResourceSummary]) -> bool {
-    nodes.iter().any(|node| {
-        let reports_none =
-            matches!(&node.gpu, Some(GpuFacts::Node { capacity, .. }) if capacity.is_empty());
-        reports_none && is_marked(node)
-    })
+/// Whether a Node seems to have GPUs but offers none, as after a move from a plugin to DRA.
+pub fn hides_gpus(node: &ResourceSummary, pods: &[ResourceSummary]) -> bool {
+    let offers_none = !offers_any_gpu(std::slice::from_ref(node));
+    let is_new = node.age_seconds.is_some_and(|age| age < NODE_SETUP_SECONDS);
+    // Without the Pods, nobody knows if a plugin runs there, which is then the likely reason
+    offers_none && is_marked(node) && !is_new && !pods.is_empty() && !runs_plugin(node, pods)
 }
 
 /// Whether a Node itself reports this resource, as with a device plugin.
@@ -110,6 +109,8 @@ pub(crate) fn kinds_that_hide_gpus(unread: &[String]) -> Vec<&str> {
 pub struct DeviceGaps {
     /// Any node may offer more GPUs.
     pub slices: bool,
+    /// Only the nodes of `hides_gpus` may.
+    pub some_slices: bool,
     pub claims: bool,
 }
 
@@ -123,6 +124,7 @@ pub fn add_devices(
 ) {
     let inventory = Inventory::new(objects);
     for node in nodes {
+        let is_unknown = gaps.slices || (gaps.some_slices && hides_gpus(node, pods));
         let Some(GpuFacts::Node {
             capacity,
             allocatable,
@@ -131,7 +133,7 @@ pub fn add_devices(
         else {
             continue;
         };
-        if gaps.slices {
+        if is_unknown {
             *devices = Some(NodeDevices {
                 is_unknown: true,
                 ..Default::default()
