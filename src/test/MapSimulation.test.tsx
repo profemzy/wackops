@@ -139,9 +139,22 @@ describe('simulating a change in the Dependency Map', () => {
     fireEvent.click(button('Restart'));
     const marked = await screen.findByRole('button', { name: /^Service web .*Can have a short gap/ });
     expect(marked.querySelector('.lucide-arrow-right')).not.toBeNull();
+    // Connected, but not affected
+    expect(button(/^Pod api-1 in shop, Ready$/)).toHaveAttribute('opacity', '0.35');
     expect(screen.getByText('Marked on the map: 1 of 1 affected objects.')).toBeInTheDocument();
     const effects = within(screen.getByRole('list', { name: 'Affected objects' }));
     expect(effects.queryByRole('img', { name: 'Loss' })).not.toBeInTheDocument();
+    fireEvent.click(button('Node List'));
+    const row = screen.getByText('web').closest('button')!;
+    expect(row).toHaveTextContent('Can have a short gap.');
+    expect(within(row).queryByRole('img', { name: 'Loss' })).not.toBeInTheDocument();
+  });
+
+  it('says if nothing would change', async () => {
+    await show(async () => null);
+    fireEvent.click(button('Scale to 0'));
+    expect(await screen.findByText('The object is already like this, so nothing changes.')).toBeInTheDocument();
+    expect(screen.queryByText(/Checked the/)).not.toBeInTheDocument();
   });
 
   it('asks again each time, and never shows an earlier answer for it', async () => {

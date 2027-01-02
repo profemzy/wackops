@@ -37,22 +37,28 @@ const SCALER_STATE: Record<WorkloadScaler['state'], { label: string; detail: str
 };
 
 const PAUSED_DIRECTION = {
-  in: 'Scaling in is paused, so it removes no Pods.',
-  out: 'Scaling out is paused, so it adds no Pods.',
+  in: { label: 'No scale-in', detail: 'Scaling in is paused, so it removes no Pods, except above its maximum.' },
+  out: { label: 'No scale-out', detail: 'Scaling out is paused, so it adds no Pods, except below its minimum.' },
+  both: {
+    label: 'Paused',
+    detail: 'Scaling in and out is paused, so it only keeps the number of Pods within its limits.',
+  },
 };
 
 /** What KEDA does with a workload, short and in full. */
 export function describeScaler(scaler: WorkloadScaler): { text: string; detail: string } {
-  const { target, min, max, state, pausedAt, pausedDirection, problem, triggers } = scaler;
+  const { target, idle, max, state, pausedAt, pausedDirection, problem, triggers } = scaler;
+  const min = idle ?? scaler.min;
+  const direction = pausedDirection && PAUSED_DIRECTION[pausedDirection];
   const held = state === 'paused' && pausedAt !== null;
-  const now = held ? `It is paused and keeps ${plural(pausedAt, 'Pod')}.` : SCALER_STATE[state].detail;
+  const now = pausedDirection === 'both' ? null : held ? `It is paused and keeps ${plural(pausedAt, 'Pod')}.` : SCALER_STATE[state].detail;
   const by = triggers.length > 0 ? `, with ${triggers.join(', ')}` : '';
   return {
-    text: `${SCALER_STATE[state].label}, ${min}-${max} (KEDA)`,
+    text: `${(direction ?? SCALER_STATE[state]).label}, ${min}-${max} (KEDA)`,
     detail: [
       `ScaledObject ${target.name} can set ${min} to ${max} Pods${by}.`,
       now,
-      pausedDirection && PAUSED_DIRECTION[pausedDirection],
+      direction?.detail,
       problem,
     ]
       .filter(Boolean)

@@ -50,7 +50,7 @@ pub enum ScalerState {
     Unknown,
 }
 
-/// The direction in which a scaler does nothing, while it still works in the other one.
+/// The direction in which a scaler is paused. It still keeps the number of Pods within its limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ScaleDirection {
@@ -58,21 +58,36 @@ pub enum ScaleDirection {
     In,
     /// It adds no Pods.
     Out,
+    Both,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScalerFacts {
     pub min: i64,
+    /// The number of Pods while no trigger is active, if it is another one than `min`.
+    pub idle: Option<i64>,
     pub max: i64,
     pub state: ScalerState,
     /// The number of Pods that it keeps while it is paused, if someone set one.
     pub paused_at: Option<i64>,
+    /// Not set if it is paused completely.
     pub paused_direction: Option<ScaleDirection>,
     /// Why it is not ready or only partly works, as KEDA reports it.
     pub problem: Option<String>,
     /// Types of its triggers, such as `prometheus`.
     pub triggers: Vec<String>,
+}
+
+impl ScalerFacts {
+    /// Whether it accepts this number of Pods, and does not correct it even while it is paused in
+    /// a direction.
+    pub fn allows(&self, pods: i64) -> bool {
+        match pods {
+            0 => self.min == 0 || self.idle.is_some(),
+            _ => (self.min..=self.max).contains(&pods),
+        }
+    }
 }
 
 /// How much of one GPU resource a Kueue ClusterQueue may give out, summed over its flavors.

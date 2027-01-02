@@ -204,6 +204,7 @@ describe('GPU & AI view', () => {
     const scaler = {
       target: ref('ScaledObject', 'chat-scaler'),
       min: 0,
+      idle: null,
       max: 4,
       pausedAt: null,
       pausedDirection: null,
@@ -222,6 +223,8 @@ describe('GPU & AI view', () => {
           pods: none,
         }),
         workload('busy', { scaler: { ...scaler, state: 'active', pausedDirection: 'in', problem: 'one trigger fails' } }),
+        workload('still', { scaler: { ...scaler, state: 'paused', min: 2, idle: 1, pausedDirection: 'both' } }),
+        workload('working', { scaler: { ...scaler, state: 'active' } }),
         workload('spare', { scaler: { ...scaler, state: 'fallback' } }),
         workload('new', { scaler: { ...scaler, state: 'unknown' } }),
         workload('held', { scaler: { ...scaler, state: 'paused', pausedAt: 1 } }),
@@ -240,8 +243,10 @@ describe('GPU & AI view', () => {
     expect(await row('by-hand')).not.toHaveTextContent('KEDA');
     const described = async (name: string) => within(await row(name)).getByRole('button', { name: /KEDA/ });
     for (const [name, text, title] of [
-      ['asleep', 'Idle, 0-4 (KEDA)', /Scaling out is paused, so it adds no Pods\.$/],
-      ['busy', 'Active, 0-4 (KEDA)', /as active\. Scaling in is paused, so it removes no Pods\. one trigger fails$/],
+      ['asleep', 'No scale-out, 0-4 (KEDA)', /asks for Pods now\. Scaling out is paused, so it adds no Pods, except below its minimum\.$/],
+      ['busy', 'No scale-in, 0-4 (KEDA)', /as active\. Scaling in is paused, so it removes no Pods, except above its maximum\. one trigger fails$/],
+      ['still', 'Paused, 1-4 (KEDA)', /cron\. Scaling in and out is paused, so it only keeps/],
+      ['working', 'Active, 0-4 (KEDA)', /as active\.$/],
       ['spare', 'Fallback, 0-4 (KEDA)', /KEDA uses its fallback\.$/],
       ['new', 'Unknown, 0-4 (KEDA)', /does not report yet/],
     ] as const) {
@@ -252,7 +257,7 @@ describe('GPU & AI view', () => {
     expect(await described('broken')).toHaveClass('danger');
 
     // A Deployment at 0 is no AI service that is not ready
-    expect(await card('AI services ready')).toHaveTextContent('7 / 7');
+    expect(await card('AI services ready')).toHaveTextContent('9 / 9');
 
     fireEvent.keyDown(await described('chat'), { key: 'Enter' });
     expect(onSelectResource).not.toHaveBeenCalled();
