@@ -1,3 +1,4 @@
+use crate::demo_workloads::PodTemplate;
 use chrono::{DateTime, Duration, Utc};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -27,6 +28,9 @@ pub struct DemoCluster {
     pub secrets: BTreeMap<(String, String), BTreeMap<String, String>>,
     pub rbac_restricted: bool,
     pub simulated_offline: bool,
+    /// By the uid of the workload.
+    pub pod_templates: BTreeMap<String, PodTemplate>,
+    pub pods_started: u32,
 }
 
 pub fn is_suspended(cron_job: &ResourceSummary) -> bool {
@@ -398,7 +402,7 @@ impl DemoCluster {
         other_pod.resource_ref.uid = "demo-pod-1b".into();
         other_pod.node_name = Some("k8s-wk-02".into());
         other_pod.pod_ip = Some("10.42.2.18".into());
-        resources.push(pod1);
+        resources.push(pod1.clone());
         resources.push(other_pod);
 
         let mut pod2 = base_resource(
@@ -448,7 +452,7 @@ impl DemoCluster {
         });
         pod2.summary_fields.insert("Ready".into(), "0/1".into());
         pod2.summary_fields.insert("Restarts".into(), "7".into());
-        resources.push(pod2);
+        resources.push(pod2.clone());
 
         let mut pod3 = base_resource(
             &ctx_id,
@@ -468,6 +472,13 @@ impl DemoCluster {
         pod3.replicas_ready = Some(1);
         pod3.replicas_desired = Some(1);
         pod3.labels.insert("app".into(), "prometheus".into());
+        pod3.relations.controller = Some("demo-sts-prom".into());
+        pod3.owner_refs.push(OwnerRefSummary {
+            api_version: "apps/v1".into(),
+            kind: "StatefulSet".into(),
+            name: "prometheus-core".into(),
+            uid: "demo-sts-prom".into(),
+        });
         pod3.containers.push(ContainerSummary {
             name: "prometheus".into(),
             image: "quay.io/prometheus/prometheus:v3.2.0".into(),
@@ -486,7 +497,18 @@ impl DemoCluster {
         });
         pod3.summary_fields.insert("Ready".into(), "1/1".into());
         pod3.summary_fields.insert("Restarts".into(), "0".into());
-        resources.push(pod3);
+        resources.push(pod3.clone());
+
+        let placed = |placed: ResourceSummary| PodTemplate {
+            placed,
+            waiting: None,
+        };
+        let pod_templates = BTreeMap::from([
+            ("demo-dep-checkout".into(), placed(pod1)),
+            ("demo-dep-ledger".into(), placed(pod2)),
+            ("demo-sts-prom".into(), placed(pod3)),
+            ("demo-ai-transcribe".into(), transcribe_pod(&ctx_id, now)),
+        ]);
 
         let mut pod_default = base_resource(
             &ctx_id,
@@ -774,6 +796,8 @@ impl DemoCluster {
             secrets,
             rbac_restricted: false,
             simulated_offline: false,
+            pod_templates,
+            pods_started: 0,
         }
     }
 
@@ -1093,7 +1117,8 @@ fn gpu_resources(ctx_id: &ContextId, now: DateTime<Utc>) -> Vec<ResourceSummary>
         (
             "ScaledObject",
             json!({
-                "metadata": meta("transcribe", json!({})),
+                "metadata": { "name": "transcribe", "namespace": "ai-serving", "uid": "demo-scaler-transcribe",
+                    "creationTimestamp": ago(3 * 86_400), "resourceVersion": "1001" },
                 "spec": {
                     "scaleTargetRef": { "name": "transcribe" }, "minReplicaCount": 0, "maxReplicaCount": 2,
                     "triggers": [{ "type": "prometheus" }]
@@ -1206,6 +1231,42 @@ fn gpu_resources(ctx_id: &ContextId, now: DateTime<Utc>) -> Vec<ResourceSummary>
             project_dynamic_object(ctx_id, api_version, kind, plural, &object)
         })
         .collect()
+}
+
+/// A Pod of `transcribe`, which has none at first.
+fn transcribe_pod(ctx_id: &ContextId, now: DateTime<Utc>) -> PodTemplate {
+    let pod = |status: Value, node: Option<&str>| {
+        let gpu = json!({ "nvidia.com/gpu": "1", "memory": "32Gi" });
+        let object = json!({
+            "metadata": {
+                "name": "transcribe-7b9f4c-new", "namespace": "ai-serving", "uid": "new",
+                "creationTimestamp": now.to_rfc3339(), "resourceVersion": "1001",
+                "labels": { "app": "transcribe" },
+                "ownerReferences": [{ "apiVersion": "apps/v1", "kind": "Deployment", "name": "transcribe",
+                    "uid": "demo-ai-transcribe", "controller": true }]
+            },
+            "spec": { "nodeName": node, "containers": [{ "name": "main", "image": "vllm/vllm-openai:v0.11.0",
+                "resources": { "requests": gpu, "limits": gpu } }] },
+            "status": status
+        });
+        let object = serde_json::from_value(object).expect("demo objects are valid");
+        project_dynamic_object(ctx_id, "v1", "Pod", "pods", &object)
+    };
+    let running = json!({
+        "phase": "Running", "podIP": "10.42.3.10",
+        "conditions": [{ "type": "Ready", "status": "True", "lastTransitionTime": now.to_rfc3339() }],
+        "containerStatuses": [{ "name": "main", "image": "vllm/vllm-openai:v0.11.0", "ready": true, "restartCount": 0,
+            "state": { "running": { "startedAt": now.to_rfc3339() } } }]
+    });
+    let waiting = json!({
+        "phase": "Pending",
+        "conditions": [{ "type": "PodScheduled", "status": "False", "reason": "Unschedulable",
+            "message": "0/4 nodes are available: 4 Insufficient nvidia.com/gpu." }]
+    });
+    PodTemplate {
+        placed: pod(running, Some("k8s-gpu-01")),
+        waiting: Some(pod(waiting, None)),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

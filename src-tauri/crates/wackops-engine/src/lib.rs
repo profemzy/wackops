@@ -3,6 +3,7 @@ mod ai_gpu;
 pub mod ai_orchestrator;
 mod blast;
 pub mod demo;
+mod demo_workloads;
 mod gpu;
 mod gpu_live;
 pub mod search;
@@ -2754,46 +2755,32 @@ impl WackOpsEngine {
             match req.mutation_kind {
                 MutationKind::Scale => {
                     let desired = req.desired_replicas.unwrap_or(1).max(0);
-                    if let Some(r) = demo.resources.iter_mut().find(|r| {
+                    let is_unchanged = demo.resources.iter().any(|r| {
                         r.resource_ref.name == req.target.name
                             && r.resource_ref.kind == req.target.kind
                             && r.resource_ref.namespace == req.target.namespace
-                    }) {
-                        if r.replicas_desired == Some(desired) {
-                            let err = ErrorDetail::new(
-                                "NOOP_BLOCKED",
-                                "No-op scale change rejected.",
-                                None,
-                                false,
-                                None,
-                            );
-                            return ActionExecutionResult {
-                                activity_id,
-                                correlation_id,
-                                succeeded: false,
-                                message: err.message.clone(),
-                                error: Some(err),
-                                updated_resource_version: None,
-                            };
-                        }
-                        r.replicas_desired = Some(desired);
-                        r.replicas_ready = Some(desired);
-                        r.summary_fields
-                            .insert("Replicas".into(), format!("{desired}/{desired}"));
-                        r.status_label = if desired == 0 {
-                            "Scaled to 0".into()
-                        } else {
-                            "Healthy".into()
+                            && r.replicas_desired == Some(desired)
+                    });
+                    if is_unchanged {
+                        let err = ErrorDetail::new(
+                            "NOOP_BLOCKED",
+                            "No-op scale change rejected.",
+                            None,
+                            false,
+                            None,
+                        );
+                        return ActionExecutionResult {
+                            activity_id,
+                            correlation_id,
+                            succeeded: false,
+                            message: err.message.clone(),
+                            error: Some(err),
+                            updated_resource_version: None,
                         };
                     }
+                    demo.scale(&req.target, desired);
                 }
-                MutationKind::Delete => {
-                    demo.resources.retain(|r| {
-                        !(r.resource_ref.name == req.target.name
-                            && r.resource_ref.kind == req.target.kind
-                            && r.resource_ref.namespace == req.target.namespace)
-                    });
-                }
+                MutationKind::Delete => demo.delete(&req.target),
                 MutationKind::PatchConfigMap => {
                     let ns = req.target.namespace.clone().unwrap_or_default();
                     let new_data = req.config_map_data.clone().unwrap_or_default();
