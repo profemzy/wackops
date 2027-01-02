@@ -325,6 +325,8 @@ mod tests {
         /// In the namespace `ai`.
         deployments: Option<Vec<Value>>,
         replica_sets: Option<Vec<Value>>,
+        stateful_sets: Option<Vec<Value>>,
+        daemon_sets: Option<Vec<Value>>,
         denied: Vec<&'static str>,
         /// What the exporter in each of these Pods answers. It never answers if this is empty.
         metrics: HashMap<&'static str, String>,
@@ -378,6 +380,14 @@ mod tests {
                     "ReplicaSet",
                     &self.replica_sets,
                 ),
+                (
+                    "apps",
+                    "v1",
+                    "statefulsets",
+                    "StatefulSet",
+                    &self.stateful_sets,
+                ),
+                ("apps", "v1", "daemonsets", "DaemonSet", &self.daemon_sets),
             ];
             let mut api_groups: Vec<Value> = Vec::new();
             for (group, version, plural, kind, items) in &custom {
@@ -1809,6 +1819,46 @@ mod tests {
             assert_eq!(home.incident_count, Some(found.len()));
             found.into_iter().map(|f| f.title).collect()
         }
+    }
+
+    #[tokio::test]
+    async fn home_counts_every_kind_of_workload_that_is_not_ready() {
+        let meta = |name: &str| json!({ "name": name, "namespace": "ai", "uid": name });
+        let stateful_set = |name: &str, wanted: i64, ready: i64| json!({ "metadata": meta(name), "spec": { "replicas": wanted }, "status": { "readyReplicas": ready } });
+        let agent = json!({ "metadata": meta("agent"), "spec": {}, "status": {
+            "desiredNumberScheduled": 2, "numberReady": 1, "numberAvailable": 1, "updatedNumberScheduled": 2
+        } });
+        let cluster = |denied| Cluster {
+            deployments: Some(Vec::new()),
+            stateful_sets: Some(vec![
+                stateful_set("queue", 3, 0),
+                stateful_set("store", 1, 1),
+                stateful_set("asleep", 0, 0),
+            ]),
+            daemon_sets: Some(vec![agent.clone()]),
+            denied,
+            ..gpu_cluster(Vec::new())
+        };
+        let home = async |cluster: Cluster| {
+            let c = cluster.connect().await;
+            let all = NamespaceScope::AllNamespaces;
+            c.engine
+                .build_home_overview(&c.context, c.generation, &all)
+                .await
+        };
+
+        let seen = home(cluster(Vec::new())).await;
+        assert_eq!(seen.workloads_degraded, Some(0));
+        assert_eq!(seen.statefulsets_degraded, Some(1));
+        assert_eq!(seen.daemonsets_degraded, Some(1));
+        // This API server has no CronJobs to read
+        assert_eq!(seen.workloads_unread, ["CronJobs"]);
+
+        let seen = home(cluster(vec!["/apis/apps/v1/statefulsets"])).await;
+        assert_eq!(seen.statefulsets_total, None);
+        assert_eq!(seen.statefulsets_degraded, None);
+        assert_eq!(seen.daemonsets_degraded, Some(1));
+        assert_eq!(seen.workloads_unread, ["StatefulSets", "CronJobs"]);
     }
 
     #[tokio::test]

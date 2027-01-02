@@ -261,7 +261,12 @@ export function HomeView({
   const stsTotal = workloadsReadable ? scopedOverview?.statefulsetsTotal ?? 0 : 0;
   const dsTotal = workloadsReadable ? scopedOverview?.daemonsetsTotal ?? 0 : 0;
   const cjTotal = workloadsReadable ? scopedOverview?.cronjobsTotal ?? 0 : 0;
-  const workloadsDegraded = workloadsReadable ? scopedOverview?.workloadsDegraded ?? 0 : 0;
+  const workloadsDegraded = workloadsReadable
+    ? (scopedOverview?.workloadsDegraded ?? 0) +
+      (scopedOverview?.statefulsetsDegraded ?? 0) +
+      (scopedOverview?.daemonsetsDegraded ?? 0)
+    : 0;
+  const workloadsUnread = workloadsReadable ? scopedOverview?.workloadsUnread ?? [] : [];
   const workloadsHealthy = Math.max(0, primaryWorkloadsTotal - workloadsDegraded);
 
   const nodesReadable = canRead(scopedOverview?.nodesState);
@@ -438,10 +443,13 @@ export function HomeView({
             <span className="kpi-value">
               {workloadsReadable ? String(primaryWorkloadsTotal) : '--'}
             </span>
-            {workloadsReadable && (
-              <span className={`kpi-callout ${workloadsDegraded > 0 ? 'warning' : 'healthy'}`}>
-                {workloadsDegraded > 0 ? `${workloadsDegraded} Degraded` : 'All Ready'}
-              </span>
+            {workloadsDegraded > 0 ? (
+              <span className="kpi-callout warning">{workloadsDegraded} Degraded</span>
+            ) : (
+              workloadsReadable &&
+              workloadsUnread.length === 0 && (
+                <span className="kpi-callout healthy">None Degraded</span>
+              )
             )}
           </div>
           <div className="health-bar" aria-hidden="true">
@@ -469,6 +477,9 @@ export function HomeView({
             )}
             {workloadsReadable && cjTotal > 0 && (
               <span className="kpi-stat-token">CJ: {cjTotal}</span>
+            )}
+            {workloadsUnread.length > 0 && (
+              <span className="kpi-stat-token">Could not read: {workloadsUnread.join(', ')}</span>
             )}
           </div>
         </button>
