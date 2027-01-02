@@ -952,6 +952,7 @@ pub async fn preview_mutation(
             let partial = req.mutation_kind == MutationKind::PatchYaml;
             let asked;
             let dry_run;
+            let mut partial_changes = None;
             if partial {
                 summary = format!("Change {} '{}' with YAML", req.target.kind, req.target.name);
                 impact_lines.push(
@@ -963,6 +964,7 @@ pub async fn preview_mutation(
                 let changes = partial_change(&parsed, &target);
                 asked = merge_partial(&current, &changes);
                 dry_run = patch_fields(&api, &req.target.name, &changes, true).await;
+                partial_changes = Some(changes);
             } else {
                 summary = format!("Apply YAML for {} '{}'", req.target.kind, req.target.name);
                 impact_lines.push("Applies manifest with Server-Side Apply (force: false) to surface field-manager conflicts.".into());
@@ -977,9 +979,18 @@ pub async fn preview_mutation(
                 Ok(object) => {
                     let result = serde_json::to_value(&object).unwrap_or_default();
                     diff_lines = diff_json_values("", &current, &result);
-                    impact_lines.extend(kept_fields_note(&current, &asked, &result));
+                    let mut kept = Vec::new();
+                    match &partial_changes {
+                        Some(changes) => find_kept_nulls("", changes, &current, &result, &mut kept),
+                        None => find_kept_fields("", &current, &asked, &result, &mut kept),
+                    }
+                    impact_lines.extend(kept_fields_note(&kept));
                     is_noop = diff_lines.is_empty();
-                    keeps_all = is_noop && !asked_lines.is_empty();
+                    let asks_for_more = match partial {
+                        true => !kept.is_empty(),
+                        false => !asked_lines.is_empty(),
+                    };
+                    keeps_all = is_noop && asks_for_more;
                     let verb = if partial { "change" } else { "apply" };
                     (result, Ok(format!("Server-side dry-run {verb} passed.")))
                 }
@@ -1389,11 +1400,9 @@ pub fn merge_partial(live: &Value, changes: &Value) -> Value {
     }
 }
 
-/// Names the fields that the YAML leaves out and that stay all the same.
-fn kept_fields_note(live: &Value, asked: &Value, result: &Value) -> Option<String> {
+/// Names the fields that the YAML removes and that stay all the same.
+fn kept_fields_note(kept: &[String]) -> Option<String> {
     const SHOWN: usize = 5;
-    let mut kept = Vec::new();
-    find_kept_fields("", live, asked, result, &mut kept);
     let more = match kept.len().saturating_sub(SHOWN) {
         0 => String::new(),
         more => format!(" and {more} more"),
@@ -1404,6 +1413,48 @@ fn kept_fields_note(live: &Value, asked: &Value, result: &Value) -> Option<Strin
             kept[..kept.len().min(SHOWN)].join(", ")
         )
     })
+}
+
+/// The entry of a list with this name, if there is only one.
+fn entry_named<'a>(list: &'a Value, name: &str) -> Option<&'a Value> {
+    let mut same = list.as_array()?.iter().filter(|e| e["name"] == name);
+    same.next().filter(|_| same.next().is_none())
+}
+
+/// Finds the fields that a partial YAML sets to null, and that stay as they are. What it leaves out
+/// is not meant to change.
+fn find_kept_nulls(
+    path: &str,
+    changes: &Value,
+    live: &Value,
+    result: &Value,
+    kept: &mut Vec<String>,
+) {
+    match changes {
+        Value::Object(fields) => {
+            for (key, change) in fields {
+                let path = join_path(path, key);
+                let (live, result) = (&live[key], &result[key]);
+                if !change.is_null() {
+                    find_kept_nulls(&path, change, live, result, kept);
+                } else if !live.is_null() && live == result {
+                    kept.push(path);
+                }
+            }
+        }
+        Value::Array(entries) => {
+            for entry in entries {
+                let Some(name) = entry["name"].as_str() else {
+                    continue;
+                };
+                if let Some((live, result)) = entry_named(live, name).zip(entry_named(result, name))
+                {
+                    find_kept_nulls(&format!("{path}[{name}]"), entry, live, result, kept);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Finds list entries by name, because their position changes if one is removed.
@@ -1434,7 +1485,9 @@ fn find_kept_fields(
         }
         Value::Array(entries) => {
             for (i, entry) in entries.iter().enumerate() {
+                // A volume can be mounted twice, and then its name does not tell which one it is
                 let name = entry["name"].as_str();
+                let name = name.filter(|name| entry_named(live, name).is_some());
                 let same = |list: &Value| -> Option<Value> {
                     let mut list = list.as_array()?.iter();
                     list.find(|other| match name {
@@ -2544,6 +2597,80 @@ mod tests {
             note.ends_with(": spec.template.spec.containers[api]."),
             "{note}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_partial_yaml_keeps_only_what_it_sets_to_null() {
+        let live = || {
+            let mut live = live_deployment();
+            live["spec"]["template"]["spec"]["containers"][0]["ports"] =
+                json!([{ "containerPort": 80 }, { "containerPort": 443 }]);
+            live
+        };
+        let draft = |spec: Value| {
+            yaml_change(
+                MutationKind::PatchYaml,
+                &json!({
+                    "apiVersion": "apps/v1", "kind": "Deployment",
+                    "metadata": { "name": "app", "namespace": "default" }, "spec": spec
+                }),
+            )
+        };
+        let one_port = |replicas: Value, image: &str| {
+            let api = json!({ "name": "api", "image": image, "ports": [{ "containerPort": 80 }] });
+            draft(json!({ "replicas": replicas, "template": { "spec": { "containers": [api] } } }))
+        };
+        // The cluster merges ports by their number, so the other one stays as the YAML means it
+        let mut changed = live();
+        changed["spec"]["template"]["spec"]["containers"][0]["image"] = json!("api:2");
+        let (client, _) = server_with(Some(live()), true, changed.clone());
+        let req = one_port(json!(2), "api:2");
+        let preview = preview_mutation(&client, &req, true, true).await.unwrap();
+        let notes = preview.impact_lines.join(" ");
+        assert!(!notes.contains("keeps fields"), "{notes}");
+        assert!(preview.can_execute, "{:?}", preview.blocked_reason);
+
+        let (client, _) = server_with(Some(live()), true, live());
+        let req = one_port(json!(2), "api:1");
+        let preview = preview_mutation(&client, &req, true, true).await.unwrap();
+        assert!(preview.blocked_reason.unwrap().contains("already matches"));
+        assert!(preview.git_patch.is_none());
+
+        let (client, _) = server_with(Some(live()), true, changed);
+        let req = one_port(Value::Null, "api:2");
+        let preview = preview_mutation(&client, &req, true, true).await.unwrap();
+        let note = preview.impact_lines.last().unwrap();
+        assert!(note.ends_with(": spec.replicas."), "{note}");
+
+        // A removal that works needs no note
+        let mut removed = live();
+        removed["spec"].as_object_mut().unwrap().remove("replicas");
+        let (client, _) = server_with(Some(live()), true, removed);
+        let req = draft(json!({ "replicas": null }));
+        let preview = preview_mutation(&client, &req, true, true).await.unwrap();
+        let notes = preview.impact_lines.join(" ");
+        assert!(!notes.contains("keeps fields"), "{notes}");
+
+        // Also inside of a list entry, and if nothing else changes
+        let (client, _) = server_with(Some(live()), true, live());
+        let api = json!({ "name": "api", "ports": null, "command": null });
+        let req = draft(json!({ "template": { "spec": { "containers": [api] } } }));
+        let preview = preview_mutation(&client, &req, true, true).await.unwrap();
+        let note = preview.impact_lines.last().unwrap();
+        let ports = ": spec.template.spec.containers[api].ports.";
+        assert!(note.ends_with(ports), "{note}");
+        let reason = preview.blocked_reason.unwrap();
+        assert!(reason.contains("leave the object as it is"), "{reason}");
+    }
+
+    #[test]
+    fn list_entries_with_the_same_name_are_not_mixed_up() {
+        let mounts = |second: Value| json!([{ "name": "data", "mountPath": "/a" }, second]);
+        let live = mounts(json!({ "name": "data", "mountPath": "/b", "readOnly": true }));
+        let asked = mounts(json!({ "name": "data", "mountPath": "/b" }));
+        let mut kept = Vec::new();
+        find_kept_fields("mounts", &live, &asked, &live, &mut kept);
+        assert_eq!(kept, ["mounts[1]"]);
     }
 
     #[tokio::test]
