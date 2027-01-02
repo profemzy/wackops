@@ -1121,6 +1121,9 @@ describe('ready-made questions in the details panel', () => {
       fireEvent.click(send);
       await screen.findByText('One.');
       await waitFor(() => expect(screen.getByRole('article')).toHaveFocus());
+      // It shows the context again first, and says so
+      expect(screen.getByRole('button', { name: 'Review and ask again' })).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: 'Ask again' })).not.toBeInTheDocument();
       type('And now?');
       await waitFor(() => expect(asked).toHaveLength(3));
       expect(asked[2]).toMatchObject({ userPrompt: 'And now?', scrubNetworkAndPii: asked[1]!.scrubNetworkAndPii });

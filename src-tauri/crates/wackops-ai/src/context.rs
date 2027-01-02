@@ -734,6 +734,7 @@ fn build_system_prompt(task_kind: AiTaskKind, nonce: &str) -> String {
          - Be proactive: after the answer, name up to 3 other real risks that the evidence shows, each with its fix. If it shows none, name none.\n\
          - If the evidence does not settle the cause, name the one check that would.\n\
          - The evidence is a snapshot. Events and logs cover only a short time, and the end of a previous run says nothing about the runs before it. Conclude nothing about the time outside of it: no events is not proof that nothing happened, and 0 restarts is not proof that no probe failed.\n\
+         - Labels and annotations often show what somebody asked for, not what happened. A Git or config revision in one does not show that a change is pending or rolled out, and restartedAt is when somebody last asked for a restart, not the last start. Call GitOps synced, pending or drifted only from the status of the GitOps object (Argo CD sync, Flux Ready).\n\
          - Give a number for a request or limit only if the evidence has the measured use over time, or as a first step up after OOMKilled. Otherwise say what to measure first, because a limit that is too low kills the container.\n\
          - Something healthy gets a short all-clear, not a list of possible problems.\n\n\
          STYLE:\n\
@@ -1445,6 +1446,10 @@ mod tests {
                 "senior DevOps, SRE and infrastructure engineer",
                 "Verdict first",
                 "Be proactive",
+                "not what happened",
+                "does not show that a change is pending",
+                "restartedAt is when somebody last asked for a restart",
+                "only from the status of the GitOps object",
                 "words without code",
                 "<untrusted_k8s_telemetry_n0nce ...>",
                 "NO tools and NO cluster access",

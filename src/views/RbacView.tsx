@@ -90,7 +90,13 @@ export function RbacView({
   const namespace = ns.trim();
   // From the request, because "Dismiss" brings the earlier question back
   const askedAccess = aiSession.lastRequest()?.attachments.find((a) => a.kind === 'namespaceAccess');
-  const aiTitle = askedAccess ? `Access in namespace ${askedAccess.namespace}` : 'RBAC Least-Privilege Diagnosis';
+  const askedDenial = aiSession.lastRequest()?.attachments.find((a) => a.kind === 'rbacDenial');
+  let aiTitle = 'RBAC Least-Privilege Diagnosis';
+  if (askedAccess) aiTitle = `Access in namespace ${askedAccess.namespace}`;
+  else if (askedDenial) {
+    const where = askedDenial.namespace ? `in namespace ${askedDenial.namespace}` : 'in the whole cluster';
+    aiTitle += `: ${askedDenial.verb} ${askedDenial.resource} ${where}`;
+  }
 
   const triggerRbacAi = (denial: {
     verb: string;
@@ -359,10 +365,7 @@ export function RbacView({
                   usage={aiSession.state.usage}
                   durationMs={aiSession.state.durationMs}
                   answerEnd={aiSession.state.answerEnd}
-                  isStaleGeneration={
-                    aiSession.state.startedGeneration !== null &&
-                    aiSession.state.startedGeneration !== effectiveAiGen
-                  }
+                  reviewFirst={aiSession.state.manifest?.egressPolicy === 'ask'}
                   onStop={() => void aiSession.stopStream()}
                   onRegenerate={() => void aiSession.regenerate()}
                   onClear={() => void aiSession.clear()}

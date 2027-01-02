@@ -457,13 +457,10 @@ impl WackOpsEngine {
             ));
         }
 
-        // Strict (ContextId, Generation) guard
-        let cur_ctx = self.active_context.read().await.clone();
-        let cur_gen = self.current_generation().await;
-        if cur_ctx.as_ref() != Some(&req.context_id) || cur_gen != req.generation {
+        if !self.is_active_since(&req.context_id, req.generation).await {
             return Err(ErrorDetail::new(
                 "STALE_CONTEXT_GENERATION",
-                "Active context or namespace scope changed before prompt preparation completed.",
+                "The active cluster changed before the prompt was prepared.",
                 Some(409),
                 true,
                 Some("Retry from the current context.".into()),
@@ -1110,13 +1107,14 @@ impl WackOpsEngine {
         let bundle = staged.bundle;
         let manifest = bundle.manifest.clone();
 
-        // Re-verify (ContextId, Generation) and egress policy strictly before egress
-        let cur_ctx = self.active_context.read().await.clone();
-        let cur_gen = self.current_generation().await;
-        if cur_ctx.as_ref() != Some(&manifest.context_id) || cur_gen != manifest.generation {
+        // Re-verify the cluster and egress policy strictly before egress
+        if !self
+            .is_active_since(&manifest.context_id, manifest.generation)
+            .await
+        {
             return Err(ErrorDetail::new(
                 "STALE_CONTEXT_GENERATION",
-                "Active context or namespace scope changed; aborted AI send.",
+                "The active cluster changed, so nothing was sent.",
                 Some(409),
                 true,
                 None,
@@ -1382,7 +1380,7 @@ impl WackOpsEngine {
                         seq: final_seq,
                         payload: AiStreamPayload::Cancelled {
                             partial_text,
-                            reason: "Stopped by operator or scope change.".into(),
+                            reason: "Stopped by the operator or a change of the cluster.".into(),
                         },
                     });
                 }
