@@ -571,9 +571,10 @@ export interface GpuSlots {
   capacity: number;
   allocatable: number;
   requested: number | null;
+  /** A DRA driver offers them, and not a device plugin. */
+  isDevice: boolean;
 }
 
-/** A Pod that holds GPUs or waits for them. */
 /** A device that a Pod got through a ResourceClaim. */
 export interface HeldDevice {
   name: string;
@@ -581,13 +582,18 @@ export interface HeldDevice {
   claim: string;
   /** Other Pods that use the same claim, and so the same device. */
   otherPods: number;
+  /** It has a taint that keeps new Pods away. */
+  isTainted: boolean;
 }
 
+/** A Pod that holds GPUs or waits for them. */
 export interface GpuPod {
   target: ResourceRef;
   service: string | null;
   gpus: number;
   requests: Record<string, number>;
+  /** How many of `gpus` come from each ResourceClaim. Pods in a namespace can share a claim. */
+  claims: Record<string, number>;
   /** Only known if the Pod got them through Dynamic Resource Allocation (DRA). */
   devices: HeldDevice[];
   ready: boolean;
@@ -619,8 +625,8 @@ export interface GpuNode {
   /** Physical GPUs. The slots can be more if Pods share GPUs. */
   gpuCount: number | null;
   sharing: GpuSharing | null;
-  /** A DRA driver offers the GPUs, and not a device plugin. */
-  usesDra: boolean;
+  /** A DRA driver may offer GPUs here that WackOps does not know. */
+  devicesUnknown: boolean;
   slots: GpuSlots[];
   pods: GpuPod[];
   platform: GpuPlatformPod[];

@@ -158,7 +158,9 @@ pub fn workload(data: &Value) -> Status {
     let mut requests = GpuCounts::new();
     for set in list(data, "/spec/podSets") {
         let pods = count(set.get("count")).unwrap_or(1);
-        for (name, each) in pod_requests(set.get("template").unwrap_or(&Value::Null)) {
+        for (name, each) in
+            pod_requests(set.get("template").unwrap_or(&Value::Null), is_gpu_resource)
+        {
             *requests.entry(name).or_default() += each * pods;
         }
     }

@@ -143,16 +143,16 @@ function PodGpus({
         {node.target.name}
       </button>,
     ]);
-    if (node.sharing || !node.usesDra) {
+    if (node.sharing || pod.devices.length === 0) {
       facts.push(['Sharing', node.sharing ? SHARING[node.sharing].label : 'Not reported']);
     }
   }
-  const devices = describeDevices(pod);
-  if (devices) {
-    const claims = [...new Set(pod.devices.map((d) => d.claim))];
-    facts.push([claims.length > 1 ? 'Claims' : 'Claim', <span key="claims" className="mono">{claims.join(', ')}</span>]);
-    facts.push([pod.devices.length > 1 ? 'Devices' : 'Device', <span key="devices" className="mono">{devices}</span>]);
-  }
+  const claims = [...new Set(pod.devices.map((d) => d.claim))];
+  describeDevices(pod).forEach((devices, index) => {
+    const suffix = claims.length > 1 ? ` ${index + 1}` : '';
+    facts.push([`Claim${suffix}`, <span key="claim" className="mono">{claims[index]}</span>]);
+    facts.push([`GPU names${suffix}`, <span key="gpus" className="mono">{devices}</span>]);
+  });
   if (server) facts.push(['AI server', server]);
   if (pod.service) facts.push(['AI service', <span key="service" className="mono">{pod.service}</span>]);
   if (runtimeClass) facts.push(['Runtime class', <span key="class" className="mono">{runtimeClass}</span>]);
@@ -166,11 +166,21 @@ function PodGpus({
             : listRequests(pod.requests)}
         </Title>
       )}
-      {node?.slots.some((s) => s.resource in pod.requests && s.allocatable === 0) && (
+      {node && !node.devicesUnknown && node.slots.some((s) => s.resource in pod.requests && s.allocatable === 0) && (
         <p className="gpu-node-note warning">
           <TriangleAlert size={13} aria-hidden="true" />
           Its node does not offer this to new Pods any more. The Pod keeps it, but may not get it back after a restart.
-          {node.usesDra ? 'A taint keeps new Pods away.' : 'Check the device plugin.'}
+          Check the device plugin.
+        </p>
+      )}
+      {node?.devicesUnknown && (
+        <p className="gpu-node-note">WackOps does not know now what the GPU driver offers on this node.</p>
+      )}
+      {pod.devices.some((d) => d.isTainted) && (
+        <p className="gpu-node-note warning">
+          <TriangleAlert size={13} aria-hidden="true" />
+          A taint keeps new Pods away from a GPU of this Pod, for example because it is unhealthy. The Pod may not get it
+          back after a restart.
         </p>
       )}
       {pod.unscheduledReason && (

@@ -10,6 +10,7 @@ import { UnreadBanner } from '@/components/UnreadBanner';
 import { HealthBadge } from '@/components/StatusBadge';
 import { useGpuLive, type GpuLiveState } from '@/components/useGpuLive';
 import {
+  countGpus,
   describeFree,
   describeNode,
   describePlace,
@@ -20,7 +21,6 @@ import {
   listRequests,
   partNoun,
   plural,
-  sum,
 } from '@/components/gpuText';
 import type {
   AppRoute,
@@ -326,7 +326,7 @@ export function GpuAiView({
   const workloads = shown?.workloads ?? [];
   const unread = shown?.unread ?? [];
   const idleHolders = nodes.flatMap((n) => n.pods).filter((p) => !p.ready);
-  const idleGpus = sum(idleHolders.map((p) => p.gpus));
+  const idleGpus = countGpus(idleHolders);
   const part = partNoun(nodes.flatMap((n) => n.slots.map((s) => s.unit)));
   const services = workloads.filter((w) => !['Pod', 'Deployment', 'StatefulSet'].includes(w.target.kind));
   const servicesReady = services.filter((w) => w.health === 'healthy').length;
@@ -418,7 +418,7 @@ export function GpuAiView({
                 </div>
                 <div className="kpi-sub">
                   {waiting.length > 0
-                    ? describeWaiting(waiting.length, sum(waiting.map((p) => p.gpus)))
+                    ? describeWaiting(waiting.length, countGpus(waiting))
                     : shown?.podsComplete
                       ? 'No GPU Pod is waiting'
                       : missingReason(state)}

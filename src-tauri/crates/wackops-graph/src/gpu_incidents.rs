@@ -1,9 +1,10 @@
 //! Finds GPU problems that the general incident rules miss or cannot explain.
 
 use crate::container_state_field;
+use crate::dra::kinds_that_hide_gpus;
 use crate::gpu::{
-    PodsRead, belongs_to, build_gpu_overview, is_coming_up, is_failing, is_ready, label,
-    model_label,
+    PodsRead, belongs_to, build_gpu_overview, has_unknown_devices, is_coming_up, is_failing,
+    is_ready, label, model_label,
 };
 use crate::gpu_room::describe;
 use std::collections::HashMap;
@@ -20,12 +21,14 @@ const SERVICE_SETUP_SECONDS: i64 = 2 * 60;
 const SHOWN: usize = 5;
 
 /// Adds the GPU problems in front of what the general rules found, and removes the findings that
-/// say the same with less detail. `services` are the AI services in scope.
+/// say the same with less detail. `services` are the AI services in scope, and `unread_devices` the
+/// kinds of Dynamic Resource Allocation (DRA) objects that matter but could not be read.
 pub fn add_gpu_incidents(
     found: Vec<IncidentFinding>,
     nodes: Option<&[ResourceSummary]>,
     pods: PodsRead<'_>,
     services: &[ResourceSummary],
+    unread_devices: &[String],
 ) -> Vec<IncidentFinding> {
     let overview = build_gpu_overview(nodes, pods, services, |_| true);
     let all = pods.items().unwrap_or_default();
@@ -38,6 +41,7 @@ pub fn add_gpu_incidents(
             .collect(),
         nodes: nodes.unwrap_or_default(),
         services,
+        unread_devices,
         overview: &overview,
     };
     let mut gpu = Vec::new();
@@ -117,6 +121,7 @@ struct Cluster<'a> {
     nodes: &'a [ResourceSummary],
     pods: HashMap<&'a str, &'a ResourceSummary>,
     services: &'a [ResourceSummary],
+    unread_devices: &'a [String],
     overview: &'a GpuOverview,
 }
 
@@ -157,14 +162,7 @@ impl Cluster<'_> {
         ))
     }
 
-    fn why_blocked(
-        &self,
-        PodGpuFacts {
-            requests,
-            is_selective,
-            ..
-        }: &PodGpuFacts,
-    ) -> Cause {
+    fn why_blocked(&self, facts: &PodGpuFacts) -> Cause {
         let read = "Read the message of the scheduler. Taints, node labels, memory and CPU are common reasons.";
         if !self.nodes_read {
             return Cause::new("WackOps could not read which GPUs the nodes have.", read);
@@ -175,13 +173,36 @@ impl Cluster<'_> {
                 "Restore the connection to the cluster, then analyze again.",
             );
         }
-        if *is_selective {
+        let kinds = kinds_that_hide_gpus(self.unread_devices).join(", ");
+        if !kinds.is_empty() {
+            return Cause::new(
+                format!("WackOps could not read {kinds}, so it is not known if GPUs are free."),
+                read,
+            );
+        }
+        if self.nodes.iter().any(has_unknown_devices) {
+            return Cause::new(
+                "A Dynamic Resource Allocation (DRA) driver is just updating its list of GPUs, so it is not known if some are free.",
+                "Analyze again in a minute.",
+            );
+        }
+        // A Pod without a node that has devices shares them, or is about to start
+        if let Some(device) = facts.devices.first() {
+            return Cause::new(
+                format!(
+                    "Its ResourceClaim {} already has its GPUs, so it must run on the node that has them.",
+                    device.claim
+                ),
+                "Read the message of the scheduler, and compare the CPU, memory and taints of that node with what the Pod needs.",
+            );
+        }
+        if facts.is_selective {
             return Cause::new(
                 "It asks for certain devices through Dynamic Resource Allocation (DRA). WackOps does not check which devices match.",
                 "Read the message of the scheduler. Then compare the ResourceClaim of the Pod and its DeviceClass with the devices in the ResourceSlices.",
             );
         }
-        for (resource, wanted) in requests {
+        for (resource, wanted) in &facts.requests {
             let slots = || {
                 let nodes = self.overview.nodes.iter();
                 nodes.flat_map(move |node| {
@@ -235,6 +256,12 @@ impl Cluster<'_> {
                     gpus_are_taken: true,
                 };
             }
+        }
+        if !self.unread_devices.is_empty() {
+            return Cause::new(
+                "Enough GPUs are free on a node, but WackOps could not read if a DeviceTaintRule keeps new Pods away from them.",
+                read,
+            );
         }
         Cause::new(
             "Enough GPUs are free on a node, so something else keeps it from running there.",
@@ -550,7 +577,7 @@ impl Cluster<'_> {
             .age_seconds
             .is_some_and(|age| age < NODE_SETUP_SECONDS);
         if count(allocatable) == 0 {
-            if !should_offer || is_new {
+            if !should_offer || is_new || has_unknown_devices(object) {
                 return Vec::new();
             }
             let mut facts = vec![evidence(
@@ -577,7 +604,7 @@ impl Cluster<'_> {
                 "New Pods cannot get a GPU here. Pods that already run keep theirs.".into(),
                 object,
                 facts,
-                match node.uses_dra {
+                match offers_devices(node) {
                     true => {
                         "All its GPUs have a taint that keeps new Pods away. Read the taints in its ResourceSlices, and the DeviceTaintRules of the cluster."
                     }
@@ -605,13 +632,13 @@ impl Cluster<'_> {
                 object,
                 vec![evidence(
                     "Node status",
-                    match node.uses_dra {
+                    match offers_devices(node) {
                         true => counted_in(node),
                         false => "status.allocatable / status.capacity",
                     },
                     unusable.join(", "),
                 )],
-                match node.uses_dra {
+                match offers_devices(node) {
                     true => "These GPUs have a taint that keeps new Pods away. The DRA driver sets one on unhealthy GPUs. Read the taints in the ResourceSlices of the node, and the DeviceTaintRules of the cluster.",
                     false => "The device plugin takes unhealthy GPUs out of use. Open its logs, and look for driver errors (XID) in the system log of the node. While GPU partitions are changed, this can be normal for some minutes.",
                 },
@@ -640,9 +667,13 @@ impl Cluster<'_> {
     }
 }
 
+fn offers_devices(node: &GpuNode) -> bool {
+    node.slots.iter().any(|s| s.is_device)
+}
+
 /// Where Kubernetes keeps the number of GPUs of a node.
 fn counted_in(node: &GpuNode) -> &'static str {
-    match node.uses_dra {
+    match offers_devices(node) {
         true => "ResourceSlices",
         false => "status.allocatable",
     }

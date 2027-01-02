@@ -99,7 +99,7 @@ export function partNoun(all: GpuUnit[]): string | null {
 
 export function describeFree(totals: GpuTotals, part: string): string {
   const { allocatable, requested, largestFree, freeShares } = totals;
-  if (largestFree === null || freeShares === null) return 'Not all Pods could be read';
+  if (largestFree === null || freeShares === null) return 'Not all Pods or ResourceClaims could be read';
   if (allocatable === 0) return requested ? 'Held, but no longer offered to new Pods' : 'No node offers a GPU';
   const parts = [
     largestFree > 0 ? `Up to ${largestFree} free on one node` : null,
@@ -155,14 +155,28 @@ export function describeTile(pod: GpuPod, node: GpuNode): string {
 
 const DEVICES_SHOWN = 8;
 
-/** The devices that DRA gave to a Pod, and who else has them. */
-export function describeDevices(pod: GpuPod): string | null {
-  if (pod.devices.length === 0) return null;
-  const more = pod.devices.length - DEVICES_SHOWN;
-  const names = pod.devices.slice(0, DEVICES_SHOWN).map(({ name, otherPods }) =>
-    otherPods > 0 ? `${name} (shared with ${plural(otherPods, 'other Pod')})` : name,
+/** The devices that DRA gave to a Pod, and who else has them. One text for each claim. */
+export function describeDevices(pod: GpuPod): string[] {
+  const claims = [...new Set(pod.devices.map((d) => d.claim))];
+  return claims.map((claim) => {
+    const devices = pod.devices.filter((d) => d.claim === claim);
+    const names = devices.slice(0, DEVICES_SHOWN).map((d) => (d.isTainted ? `${d.name} (tainted)` : d.name));
+    const more = devices.length - names.length;
+    const others = devices[0]!.otherPods;
+    return [
+      names.join(', '),
+      more > 0 ? ` and ${more} more` : '',
+      others > 0 ? `, shared with ${plural(others, 'other Pod')}` : '',
+    ].join('');
+  });
+}
+
+/** GPUs that these Pods have or want. Pods that use the same claim share its GPUs. */
+export function countGpus(pods: GpuPod[]): number {
+  const claims = new Map(
+    pods.flatMap((p) => Object.entries(p.claims).map(([name, gpus]) => [`${p.target.namespace}/${name}`, gpus])),
   );
-  return `${names.join(', ')}${more > 0 ? ` and ${more} more` : ''}`;
+  return sum(pods.map((p) => p.gpus - sum(Object.values(p.claims)))) + sum([...claims.values()]);
 }
 
 /** `nvidia.com/mig-1g.10gb` is a 1g.10gb partition. Other names say nothing about the size. */

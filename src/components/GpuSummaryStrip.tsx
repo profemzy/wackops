@@ -12,12 +12,12 @@ interface Fact {
 function gpuFacts({ totals, units, waiting }: GpuSummary, scope: NamespaceScope): Fact[] {
   const part = partNoun(units);
   const inUse = (): string => {
-    if (totals === null) return 'Nodes could not be read';
+    if (totals === null) return 'Nodes or DRA drivers could not be read';
     if (totals.requested === null && waiting && scope.kind === 'single') return `Only Pods in ${scope.namespace} were read`;
     return describeFree(totals, part ?? 'share');
   };
   const waitingFor = (): string => {
-    if (waiting === null) return 'Pods could not be read';
+    if (waiting === null) return 'Pods or ResourceClaims could not be read';
     if (waiting.pods > 0) {
       const text = describeWaiting(waiting.pods, waiting.gpus);
       return scope.kind === 'single' ? `In ${scope.namespace}: ${text}` : text;

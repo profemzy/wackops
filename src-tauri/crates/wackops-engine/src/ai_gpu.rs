@@ -154,7 +154,7 @@ fn describe_step(step: &StartStep) -> String {
 
 fn describe_cluster(cluster: &GpuClusterUse, nodes: &[GpuNode], lines: &mut Vec<String>) {
     let Some(totals) = &cluster.totals else {
-        lines.push("GPUs of the cluster: unknown, because the nodes could not be read".into());
+        lines.push("GPUs of the cluster: unknown, because the nodes or what a DRA driver offers could not be read".into());
         return;
     };
     if nodes.is_empty() {
@@ -164,7 +164,10 @@ fn describe_cluster(cluster: &GpuClusterUse, nodes: &[GpuNode], lines: &mut Vec<
             (Some(held), Some(largest), Some(shares)) => format!(
                 "{held} held by Pods, at most {largest} whole GPUs free on one node, {shares} shares or partitions free"
             ),
-            _ => "how many are held is unknown, because not all Pods could be read".into(),
+            _ => {
+                "how many are held is unknown, because not all Pods or ResourceClaims could be read"
+                    .into()
+            }
         };
         lines.push(format!(
             "GPUs of the cluster, with shares and partitions: {} offered to Pods, {used}",
@@ -211,19 +214,21 @@ fn describe_node(node: &GpuNode, lines: &mut Vec<String>) {
     if !node.accepts_pods {
         lines.push("  Takes no new Pods".into());
     }
-    if node.slots.iter().all(|s| s.capacity == 0) {
+    if node.devices_unknown {
+        lines.push("  Dynamic Resource Allocation (DRA) may offer more GPUs on this node. WackOps does not know them, because the ResourceSlices could not be read or are just being updated".into());
+    } else if node.slots.iter().all(|s| s.capacity == 0) {
         lines.push("  Kubernetes offers no GPU of this node to new Pods. Its device plugin or DRA driver may be missing or broken, unless the GPUs go to virtual machines".into());
     }
     if let Some(sharing) = node.sharing {
         lines.push(format!("  Sharing: {}", describe_sharing(sharing)));
     }
-    if node.uses_dra {
+    if node.slots.iter().any(|s| s.is_device) {
         lines.push(
-            "  Dynamic Resource Allocation (DRA) gives Pods these GPUs through ResourceClaims"
+            "  Dynamic Resource Allocation (DRA) gives Pods GPUs of this node through ResourceClaims"
                 .into(),
         );
     }
-    lines.extend(node.slots.iter().map(|s| describe_slots(s, node.uses_dra)));
+    lines.extend(node.slots.iter().map(describe_slots));
     lines.extend(node.pods.iter().take(MAX_PODS).map(describe_holder));
     lines.extend(left_out(node.pods.len(), MAX_PODS));
     for p in &node.platform {
@@ -243,7 +248,7 @@ fn describe_memory(node: &GpuNode) -> Option<String> {
     if parts.clone().any(|s| s.resource.starts_with("amd.com/")) {
         return None;
     }
-    let of = match parts.any(|s| !s.resource.contains("/mig-")) {
+    let of = match parts.any(|s| s.resource.ends_with("/gpu")) {
         true => "partition",
         false => "whole GPU",
     };
@@ -270,7 +275,7 @@ fn describe_sharing(sharing: GpuSharing) -> &'static str {
     }
 }
 
-fn describe_slots(slots: &GpuSlots, uses_dra: bool) -> String {
+fn describe_slots(slots: &GpuSlots) -> String {
     let unit = match slots.unit {
         GpuUnit::Gpu => "whole GPUs",
         GpuUnit::Share => "shares of a GPU",
@@ -278,15 +283,18 @@ fn describe_slots(slots: &GpuSlots, uses_dra: bool) -> String {
     };
     let used = match (slots.requested, free(slots)) {
         (Some(held), Some(free)) => format!("{held} held by Pods, {free} free"),
-        _ => "how many are held is unknown, because the Pods could not be read".into(),
+        _ => "how many are held is unknown, because not all Pods or ResourceClaims could be read"
+            .into(),
     };
     let lost = slots.capacity - slots.allocatable;
     let lost = match slots.requested {
         _ if lost <= 0 => String::new(),
+        _ if slots.is_device => {
+            format!(", {lost} more with a taint that keeps new Pods away")
+        }
         Some(held) if held > slots.allocatable => {
             format!(", {lost} no longer offered, and running Pods may still hold some")
         }
-        _ if uses_dra => format!(", {lost} more with a taint that keeps new Pods away"),
         _ => format!(", {lost} more not offered to new Pods, which the device plugin decides"),
     };
     format!(
@@ -297,7 +305,7 @@ fn describe_slots(slots: &GpuSlots, uses_dra: bool) -> String {
 
 fn describe_holder(pod: &GpuPod) -> String {
     format!(
-        "  Held by [Pod/{}] in {}: {}, {}{}",
+        "  Held by [Pod/{}] in {}: {}, {}{}{}",
         pod.target.name,
         pod.target.namespace.as_deref().unwrap_or("<cluster>"),
         requests(&pod.requests),
@@ -306,6 +314,10 @@ fn describe_holder(pod: &GpuPod) -> String {
             Some(others) if others > 0 =>
                 format!(", shared with {others} more through a ResourceClaim"),
             _ => String::new(),
+        },
+        match pod.devices.iter().filter(|d| d.is_tainted).count() {
+            0 => String::new(),
+            count => format!(", {count} of its GPUs with a taint that keeps new Pods away"),
         }
     )
 }
@@ -404,7 +416,7 @@ mod tests {
     }
 
     fn pod(name: &str) -> Value {
-        json!({ "target": target("Pod", name), "service": "chat", "gpus": 1, "requests": { "nvidia.com/gpu": 1 }, "devices": [],
+        json!({ "target": target("Pod", name), "service": "chat", "gpus": 1, "requests": { "nvidia.com/gpu": 1 }, "claims": {}, "devices": [],
             "ready": true, "health": "healthy", "statusLabel": "Running", "unscheduledReason": null })
     }
 
@@ -415,14 +427,14 @@ mod tests {
     }
 
     fn slots(unit: &str, resource: &str, counts: (i64, i64, Option<i64>)) -> Value {
-        json!({ "resource": resource, "unit": unit, "capacity": counts.0, "allocatable": counts.1, "requested": counts.2 })
+        json!({ "resource": resource, "unit": unit, "capacity": counts.0, "allocatable": counts.1, "requested": counts.2, "isDevice": false })
     }
 
     fn node(changes: Value) -> GpuNode {
         let node = json!({
             "target": target("Node", "gpu-1"), "health": "healthy", "statusLabel": "Ready", "acceptsPods": true,
             "model": "RTX 4090", "family": null, "memoryMib": 24564, "driverVersion": "580.1", "cudaVersion": null,
-            "gpuCount": 1, "sharing": "timeSlicing", "usesDra": false, "pods": [pod("chat-0")], "platform": [],
+            "gpuCount": 1, "sharing": "timeSlicing", "devicesUnknown": false, "pods": [pod("chat-0")], "platform": [],
             "slots": [slots("share", "nvidia.com/gpu", (4, 4, Some(1)))]
         });
         serde_json::from_value(with(node, changes)).unwrap()
@@ -513,7 +525,7 @@ mod tests {
             &text_of(&vec![unknown; 14]),
             &[
                 "Node gpu-1: Ready\n  Unknown: GPU model, number of physical GPUs, memory of a GPU, driver version, how Pods share GPUs\n  Takes no new Pods\n",
-                "(whole GPUs): 1 offered to Pods, how many are held is unknown, because the Pods could not be read\n",
+                "(whole GPUs): 1 offered to Pods, how many are held is unknown, because not all Pods or ResourceClaims could be read\n",
                 "  Held by [Pod/p-9] in ai: 1 x nvidia.com/gpu, Running\n  - (2 more, not listed)\nNode",
                 "\n  - (2 more, not listed)\nMemory in use, load, temperature and power: unknown, not read or could not be read",
             ],
@@ -550,18 +562,18 @@ mod tests {
 
     #[test]
     fn the_ai_reads_which_pods_share_a_gpu_through_dra() {
-        let devices = json!([{ "name": "gpu-0", "resource": "nvidia.com/gpu", "claim": "both", "otherPods": 1 }]);
+        let devices = json!([{ "name": "gpu-0", "resource": "nvidia.com/gpu", "claim": "both", "otherPods": 1, "isTainted": true }]);
         let text = text_of(&[node(json!({
-            "usesDra": true, "sharing": null,
-            "slots": [slots("gpu", "nvidia.com/gpu", (4, 3, Some(1)))],
+            "sharing": null,
+            "slots": [with(slots("gpu", "nvidia.com/gpu", (4, 3, Some(1))), json!({ "isDevice": true }))],
             "pods": [with(pod("chat-0"), json!({ "devices": devices }))]
         }))]);
         assert_has(
             &text,
             &[
-                "Dynamic Resource Allocation (DRA) gives Pods these GPUs through ResourceClaims",
+                "Dynamic Resource Allocation (DRA) gives Pods GPUs of this node through ResourceClaims",
                 "3 offered to Pods, 1 held by Pods, 2 free, 1 more with a taint that keeps new Pods away",
-                "1 x nvidia.com/gpu, Running, shared with 1 more through a ResourceClaim",
+                "1 x nvidia.com/gpu, Running, shared with 1 more through a ResourceClaim, 1 of its GPUs with a taint that keeps new Pods away",
             ],
         );
     }
@@ -704,7 +716,9 @@ mod tests {
         );
         assert_has(
             &text(&[], &cluster(Value::Null, None)),
-            &["GPUs of the cluster: unknown, because the nodes could not be read"],
+            &[
+                "GPUs of the cluster: unknown, because the nodes or what a DRA driver offers could not be read",
+            ],
         );
 
         // It fits nowhere, but one node is close

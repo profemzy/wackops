@@ -2,10 +2,11 @@
 //! Pods in the same form as the ones of a device plugin.
 
 use crate::gpu::active_pod;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use wackops_domain::{
-    ClaimedDevice, Counters, Device, DeviceAsk, DeviceClaim, DeviceClass, DeviceSlice, DeviceTaint,
-    GpuFacts, GpuUnit, HeldDevice, NodeDevices, ResourceSummary,
+    ClaimedDevice, Counters, Device, DeviceAsk, DeviceClaim, DeviceClass, DevicePick, DeviceSlice,
+    DeviceTaint, GpuCounts, GpuFacts, GpuUnit, HeldDevice, NodeDevices, PodGpuFacts,
+    ResourceSummary,
 };
 
 /// Whether one of the ResourceSlices has GPUs.
@@ -21,55 +22,133 @@ pub fn uses_claims(pods: &[ResourceSummary]) -> bool {
         .any(|pod| active_pod(pod).is_some_and(|facts| !facts.claims.is_empty()))
 }
 
-/// Adds GPUs from DRA. `objects` are the ResourceSlices, ResourceClaims, DeviceClasses and
-/// DeviceTaintRules of the cluster.
+/// Whether one of these Pods or workloads may get GPUs in a way that only DRA objects show.
+pub fn may_use_devices(objects: &[ResourceSummary]) -> bool {
+    let has_other_requests = |object: &ResourceSummary| match &object.gpu {
+        Some(GpuFacts::Pod(facts)) => !facts.other_requests.is_empty(),
+        Some(GpuFacts::Template { other_requests, .. }) => !other_requests.is_empty(),
+        _ => false,
+    };
+    uses_claims(objects) || objects.iter().any(has_other_requests)
+}
+
+/// Whether a Pod waits for a GPU of a kind that no Node itself reports, so DRA may offer it.
+pub fn waits_for_devices(nodes: &[ResourceSummary], pods: &[ResourceSummary]) -> bool {
+    let waiting = pods.iter().filter(|pod| pod.node_name.is_none());
+    let mut wanted = waiting
+        .filter_map(active_pod)
+        .flat_map(|facts| facts.requests.keys());
+    wanted.any(|resource| !is_offered(nodes, resource))
+}
+
+/// Whether a Node itself reports this resource, as with a device plugin.
+pub fn is_offered(nodes: &[ResourceSummary], resource: &str) -> bool {
+    nodes.iter().any(|node| {
+        matches!(&node.gpu, Some(GpuFacts::Node { capacity, .. }) if offers(capacity, resource))
+    })
+}
+
+pub fn offers_any_gpu(nodes: &[ResourceSummary]) -> bool {
+    nodes.iter().any(
+        |node| matches!(&node.gpu, Some(GpuFacts::Node { capacity, .. }) if !capacity.is_empty()),
+    )
+}
+
+/// Without these, a GPU can be free that WackOps does not know. Taint rules only take GPUs away.
+pub(crate) fn kinds_that_hide_gpus(unread: &[String]) -> Vec<&str> {
+    let kinds = unread.iter().map(String::as_str);
+    kinds.filter(|kind| *kind != "DeviceTaintRules").collect()
+}
+
+/// What of the DRA objects could not be read.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct DeviceGaps {
+    pub slices: bool,
+    pub claims: bool,
+}
+
+/// Adds GPUs from DRA. `pods` can also be workloads. `objects` are the ResourceSlices,
+/// ResourceClaims, DeviceClasses and DeviceTaintRules of the cluster.
 pub fn add_devices(
     nodes: &mut [ResourceSummary],
     pods: &mut [ResourceSummary],
     objects: &[ResourceSummary],
-    claims_read: bool,
+    gaps: DeviceGaps,
 ) {
     let inventory = Inventory::new(objects);
     for node in nodes {
-        let name = &node.resource_ref.name;
-        let Some((counts, mut devices)) = inventory.describe_node(name) else {
-            continue;
-        };
-        devices.held = devices.held.filter(|_| claims_read);
-        if let Some(GpuFacts::Node {
+        let Some(GpuFacts::Node {
             capacity,
             allocatable,
-            devices: found,
+            devices,
         }) = &mut node.gpu
-        {
-            for (resource, count) in counts {
+        else {
+            continue;
+        };
+        if gaps.slices {
+            *devices = Some(NodeDevices {
+                is_unknown: true,
+                ..Default::default()
+            });
+            continue;
+        }
+        let plugin = capacity.clone();
+        let Some((counts, mut found)) = inventory.describe_node(&node.resource_ref.name, &plugin)
+        else {
+            continue;
+        };
+        for (resource, count) in counts {
+            if !offers(&plugin, &resource) {
                 *capacity.entry(resource.clone()).or_default() += count.all;
                 *allocatable.entry(resource).or_default() += count.usable;
             }
-            *found = Some(devices);
         }
+        found.held = found.held.filter(|_| !gaps.claims);
+        *devices = Some(found);
     }
     for pod in pods {
         inventory.add_to_pod(pod);
     }
 }
 
+fn offers(counts: &GpuCounts, resource: &str) -> bool {
+    counts.get(resource).is_some_and(|count| *count > 0)
+}
+
+/// Whether the device plugin of the same vendor offers GPUs. It knows nothing of the driver, so
+/// both offer the same ones.
+fn has_plugin_of(driver: &str, plugin: &GpuCounts) -> bool {
+    plugin
+        .iter()
+        .filter(|(_, count)| **count > 0)
+        .any(|(r, _)| {
+            let vendor = r.split('/').next().unwrap_or_default();
+            driver
+                .strip_suffix(vendor)
+                .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+        })
+}
+
 /// How many of one resource a node has.
 #[derive(Default)]
 struct Count {
     all: i64,
-    /// Without the ones that a taint keeps from new Pods.
+    /// What Pods hold or can get. A taint keeps new Pods from the rest.
     usable: i64,
     held: i64,
 }
 
 type DeviceId<'a> = (&'a str, &'a str, &'a str);
+type PoolId<'a> = (&'a str, &'a str);
 
 struct Inventory<'a> {
-    slices: Vec<&'a DeviceSlice>,
+    pools: BTreeMap<PoolId<'a>, Vec<&'a DeviceSlice>>,
+    by_node: HashMap<&'a str, Vec<(&'a DeviceSlice, &'a Device)>>,
+    /// While a driver writes a new generation of a pool, nobody can tell what it offers.
+    incomplete: BTreeSet<PoolId<'a>>,
     /// By namespace and name.
     claims: HashMap<(&'a str, &'a str), &'a DeviceClaim>,
-    classes: HashMap<&'a str, &'a DeviceClass>,
+    classes: BTreeMap<&'a str, &'a DeviceClass>,
     taints: Vec<&'a DeviceTaint>,
     /// How often claims hold each device, and what they use of a shared one.
     held: HashMap<DeviceId<'a>, Vec<&'a ClaimedDevice>>,
@@ -81,14 +160,17 @@ fn id_of(claimed: &ClaimedDevice) -> DeviceId<'_> {
 
 impl<'a> Inventory<'a> {
     fn new(objects: &'a [ResourceSummary]) -> Self {
-        let mut slices: Vec<&DeviceSlice> = Vec::new();
+        let mut pools: BTreeMap<PoolId<'_>, Vec<&DeviceSlice>> = BTreeMap::new();
         let mut claims = HashMap::new();
-        let mut classes = HashMap::new();
+        let mut classes = BTreeMap::new();
         let mut taints = Vec::new();
         for object in objects {
             let target = &object.resource_ref;
             match &object.gpu {
-                Some(GpuFacts::DeviceSlice(slice)) => slices.push(slice),
+                Some(GpuFacts::DeviceSlice(slice)) => {
+                    let pool = (slice.driver.as_str(), slice.pool.as_str());
+                    pools.entry(pool).or_default().push(slice);
+                }
                 Some(GpuFacts::DeviceClaim(claim)) => {
                     let namespace = target.namespace.as_deref().unwrap_or_default();
                     claims.insert((namespace, target.name.as_str()), claim);
@@ -100,23 +182,29 @@ impl<'a> Inventory<'a> {
                 _ => {}
             }
         }
-        // While a driver updates a pool, slices of the old generation can still exist
-        let mut newest: HashMap<(&str, &str), i64> = HashMap::new();
-        for slice in &slices {
-            let generation = newest.entry((&slice.driver, &slice.pool)).or_default();
-            *generation = slice.generation.max(*generation);
+        let mut incomplete = BTreeSet::new();
+        for (pool, slices) in &mut pools {
+            let newest = slices.iter().map(|s| s.generation).max();
+            slices.retain(|s| Some(s.generation) == newest);
+            if slices.iter().any(|s| s.slice_count > slices.len()) {
+                incomplete.insert(*pool);
+            }
         }
-        slices.retain(|s| newest[&(s.driver.as_str(), s.pool.as_str())] == s.generation);
-
+        let mut by_node: HashMap<&str, Vec<_>> = HashMap::new();
+        for slice in pools.values().flatten().copied() {
+            for device in &slice.devices {
+                let of_node = by_node.entry(device.node.as_str()).or_default();
+                of_node.push((slice, device));
+            }
+        }
         let mut held: HashMap<DeviceId<'_>, Vec<&ClaimedDevice>> = HashMap::new();
-        for device in claims
-            .values()
-            .flat_map(|claim: &&DeviceClaim| &claim.devices)
-        {
+        for device in claims.values().flat_map(|c: &&DeviceClaim| &c.devices) {
             held.entry(id_of(device)).or_default().push(device);
         }
         Self {
-            slices,
+            pools,
+            by_node,
+            incomplete,
             claims,
             classes,
             taints,
@@ -126,17 +214,30 @@ impl<'a> Inventory<'a> {
 
     /// The name that Pods can use to ask for a whole GPU of the driver, or the driver itself.
     fn whole(&self, driver: &str) -> String {
-        let of_driver = self.classes.values().filter(|c| c.driver == driver);
-        let mut names = of_driver.filter_map(|c| c.extended_resource.as_deref());
-        let name = names.find(|name| name.ends_with("/gpu"));
-        name.unwrap_or(driver).to_string()
+        let main = self.classes.get(driver).filter(|c| c.driver == driver);
+        let main = main.and_then(|class| class.extended_resource.as_deref());
+        let others = self.classes.values().filter(|c| c.driver == driver);
+        let mut others = others.filter_map(|c| c.extended_resource.as_deref());
+        main.or_else(|| others.find(|name| name.ends_with("/gpu")))
+            .unwrap_or(driver)
+            .to_string()
     }
 
     fn resource(&self, driver: &str, device: &Device) -> String {
-        match (device.unit, &device.profile) {
+        let size = device.profile.as_ref().map(|size| {
+            // The device plugin of NVIDIA has the same names
+            let prefix = if driver.ends_with("nvidia.com") {
+                "mig-"
+            } else {
+                ""
+            };
+            format!("{driver}/{prefix}{size}")
+        });
+        match (device.unit, size) {
             (GpuUnit::Gpu, _) => self.whole(driver),
-            (GpuUnit::Share, _) => format!("{driver}/gpu.shared"),
-            (GpuUnit::Partition, Some(size)) => format!("{driver}/mig-{size}"),
+            (GpuUnit::Share, Some(size)) => format!("{size}.shared"),
+            (GpuUnit::Share, None) => format!("{driver}/gpu.shared"),
+            (GpuUnit::Partition, Some(size)) => size,
             (GpuUnit::Partition, None) => format!("{driver}/partition"),
         }
     }
@@ -151,60 +252,70 @@ impl<'a> Inventory<'a> {
             })
     }
 
-    fn describe_node(&self, node: &str) -> Option<(BTreeMap<String, Count>, NodeDevices)> {
-        let all: Vec<(&DeviceSlice, &Device)> = self
-            .slices
-            .iter()
-            .flat_map(|slice| slice.devices.iter().map(move |device| (*slice, device)))
-            .filter(|(_, device)| device.node == node)
-            .collect();
-        if all.is_empty() {
-            return None;
-        }
-        let mut counts: BTreeMap<String, Count> = BTreeMap::new();
-        let mut units = BTreeMap::new();
-        let pools: BTreeSet<_> = all.iter().map(|(s, _)| (&s.driver, &s.pool)).collect();
-        for (driver, pool) in pools {
-            let of_pool = all
-                .iter()
-                .filter(|(s, _)| (&s.driver, &s.pool) == (driver, pool));
-            let devices = of_pool.map(|(slice, device)| PoolDevice {
+    fn describe_node(
+        &self,
+        node: &str,
+        plugin: &GpuCounts,
+    ) -> Option<(BTreeMap<String, Count>, NodeDevices)> {
+        let all = self.by_node.get(node)?;
+        let mut of_pool: BTreeMap<PoolId<'_>, Vec<PoolDevice<'_>>> = BTreeMap::new();
+        for (slice, device) in all {
+            let (driver, pool) = (slice.driver.as_str(), slice.pool.as_str());
+            let holders = self.held.get(&(driver, pool, device.name.as_str()));
+            of_pool.entry((driver, pool)).or_default().push(PoolDevice {
                 device,
                 resource: self.resource(driver, device),
-                holders: self
-                    .held
-                    .get(&(driver.as_str(), pool.as_str(), device.name.as_str()))
-                    .map_or(&[], Vec::as_slice),
+                holders: holders.map_or(&[], Vec::as_slice),
                 is_tainted: self.is_tainted(slice, device),
             });
-            let of_pool = self
-                .slices
-                .iter()
-                .filter(|s| (&s.driver, &s.pool) == (driver, pool));
-            let counters = of_pool.flat_map(|s| s.counters.clone()).collect();
-            count_pool(devices.collect(), counters, &mut counts, &mut units);
+        }
+        let is_unknown = of_pool.keys().any(|pool| self.incomplete.contains(pool));
+        let mut has_plugin = false;
+        let mut counts: BTreeMap<String, Count> = BTreeMap::new();
+        let mut units = BTreeMap::new();
+        for (pool, devices) in of_pool {
+            if self.incomplete.contains(&pool) {
+                continue;
+            }
+            let slices = self.pools[&pool].iter();
+            let counters = slices.flat_map(|s| s.counters.clone()).collect();
+            let plugin_offers_them = has_plugin_of(pool.0, plugin);
+            has_plugin |= plugin_offers_them;
+            for (resource, unit, count) in count_pool(devices, counters) {
+                let total = counts.entry(resource.clone()).or_default();
+                total.held += count.held;
+                if plugin_offers_them {
+                    total.all += count.held;
+                    total.usable += count.held;
+                } else {
+                    total.all += count.all;
+                    total.usable += count.usable;
+                }
+                if !offers(plugin, &resource) {
+                    units.insert(resource, unit);
+                }
+            }
         }
         counts.retain(|_, count| count.all > 0);
         let gpus: Option<BTreeSet<_>> = all
             .iter()
             .map(|(s, d)| Some((&s.driver, &s.pool, d.gpu.as_ref()?)))
             .collect();
-        let whole = || all.iter().filter(|(_, d)| d.unit != GpuUnit::Partition);
         let first =
             |of: fn(&Device) -> &Option<String>| all.iter().find_map(|(_, d)| of(d).clone());
         let models: BTreeSet<&str> = all.iter().filter_map(|(_, d)| d.model.as_deref()).collect();
         let models: Vec<&str> = models.into_iter().collect();
+        let mut whole = all.iter().filter(|(_, d)| d.profile.is_none());
         let devices = NodeDevices {
-            held: Some(
-                counts
-                    .iter()
-                    .map(|(name, count)| (name.clone(), count.held))
-                    .collect(),
-            ),
+            is_unknown,
+            has_plugin,
+            held: Some(counts.iter().map(|(r, c)| (r.clone(), c.held)).collect()),
             units,
             gpu_count: gpus.map(|gpus| gpus.len() as i64),
             model: (!models.is_empty()).then(|| models.join(" + ")),
-            memory_mib: whole().find_map(|(_, d)| d.memory_mib),
+            memory_mib: whole
+                .find(|(_, d)| d.unit != GpuUnit::Partition)
+                .and_then(|(_, d)| d.memory_mib),
             driver_version: first(|d| &d.driver_version),
             cuda_version: first(|d| &d.cuda_version),
         };
@@ -212,66 +323,144 @@ impl<'a> Inventory<'a> {
     }
 
     fn add_to_pod(&self, pod: &mut ResourceSummary) {
-        let namespace = pod.resource_ref.namespace.clone().unwrap_or_default();
-        let uid = pod.resource_ref.uid.clone();
-        let has_node = pod.node_name.is_some();
-        let Some(GpuFacts::Pod(facts)) = &mut pod.gpu else {
-            return;
+        let namespace = pod.resource_ref.namespace.as_deref().unwrap_or_default();
+        let facts = match &mut pod.gpu {
+            Some(GpuFacts::Pod(facts)) => facts,
+            Some(GpuFacts::Template {
+                requests,
+                other_requests,
+                ..
+            }) => {
+                for (name, count) in std::mem::take(other_requests) {
+                    if let Some((resource, _)) = self.resource_by_class(&name) {
+                        add(requests, resource, count);
+                    }
+                }
+                return;
+            }
+            _ => return,
         };
+        let has_node = pod.node_name.is_some();
         for used in &facts.claims {
-            let Some(claim) = self.claims.get(&(namespace.as_str(), used.name.as_str())) else {
+            let Some(claim) = self.claims.get(&(namespace, used.name.as_str())) else {
                 continue;
             };
-            let other_pods = claim.pods.iter().filter(|p| **p != uid).count();
-            if !claim.devices.is_empty() {
+            let asks = claim.asks.iter().filter_map(|ask| {
+                let class = self.classes.get(ask.class.as_str())?;
+                Some((self.asked_for(ask, class), ask.count))
+            });
+            let asks: Vec<_> = asks.collect();
+            let mut counts = GpuCounts::new();
+            if claim.devices.is_empty() {
+                // Kubernetes makes the other claims only after it found a node
+                for ((resource, _), count) in asks.iter().filter(|_| !has_node) {
+                    add(&mut counts, resource.clone(), *count);
+                }
+            } else {
                 for resource in &used.stands_for {
                     facts.requests.remove(resource);
                 }
             }
+            let uid = &pod.resource_ref.uid;
+            let other_pods = claim.pods.iter().filter(|p| *p != uid).count();
             for claimed in &claim.devices {
-                let resource = match self.find(claimed) {
-                    Some(device) => self.resource(&claimed.driver, device),
+                let (resource, is_tainted) = match self.find(claimed) {
+                    Some((slice, device)) => (
+                        self.resource(&claimed.driver, device),
+                        self.is_tainted(slice, device),
+                    ),
                     // The driver stopped, or the GPU is gone
-                    None => self.whole(&claimed.driver),
+                    None => (self.whole(&claimed.driver), false),
                 };
-                *facts.requests.entry(resource.clone()).or_default() += 1;
+                add(&mut counts, resource.clone(), 1);
                 facts.devices.push(HeldDevice {
                     name: claimed.device.clone(),
                     resource,
                     claim: used.name.clone(),
                     other_pods,
+                    is_tainted,
                 });
             }
-            // Kubernetes makes the other claims only after it found a node
-            if claim.devices.is_empty() && !has_node {
-                for ask in &claim.asks {
-                    let Some(class) = self.classes.get(ask.class.as_str()) else {
-                        continue;
-                    };
-                    let (resource, is_selective) = self.asked_for(ask, class);
-                    *facts.requests.entry(resource).or_default() += ask.count;
-                    facts.is_selective |= is_selective;
+            if !counts.is_empty() {
+                facts.is_selective |= asks.iter().any(|((_, is_selective), _)| *is_selective);
+                for (resource, count) in &counts {
+                    add(&mut facts.requests, resource.clone(), *count);
                 }
+                facts.claimed.insert(used.name.clone(), counts);
+            }
+        }
+        if !has_node {
+            self.resolve_requests(facts);
+        }
+    }
+
+    /// A Pod without a node only has the names of the resources that it asks for.
+    fn resolve_requests(&self, facts: &mut PodGpuFacts) {
+        let has_claim = |facts: &PodGpuFacts, name: &str| {
+            let mut claims = facts.claims.iter();
+            claims.any(|c| c.stands_for.iter().any(|r| r == name))
+        };
+        for name in facts.requests.keys().cloned().collect::<Vec<_>>() {
+            let is_from_claim = facts.claimed.values().any(|c| c.contains_key(&name));
+            if !is_from_claim && let Some((resource, is_selective)) = self.resource_by_class(&name)
+            {
+                facts.is_selective |= is_selective || resource != name;
+            }
+        }
+        for (name, count) in std::mem::take(&mut facts.other_requests) {
+            if let Some((resource, is_selective)) = self.resource_by_class(&name)
+                && !has_claim(facts, &name)
+            {
+                facts.is_selective |= is_selective;
+                add(&mut facts.requests, resource, count);
             }
         }
     }
 
+    /// What a resource stands for that a DeviceClass names, as in `asked_for`.
+    fn resource_by_class(&self, name: &str) -> Option<(String, bool)> {
+        let (_, class) = self.classes.iter().find(|(class_name, class)| {
+            class.extended_resource.as_deref() == Some(name)
+                || name.strip_prefix("deviceclass.resource.kubernetes.io/") == Some(class_name)
+        })?;
+        Some(match self.is_for_whole_gpus(class) {
+            true => (self.whole(&class.driver), false),
+            false => (name.to_string(), true),
+        })
+    }
+
     /// The resource that the request stands for, and whether conditions limit it that WackOps does
-    /// not check. Drivers name the class of their whole GPUs after themselves.
+    /// not evaluate.
     fn asked_for(&self, ask: &DeviceAsk, class: &DeviceClass) -> (String, bool) {
-        match ask.class == class.driver && !ask.is_selective {
+        match self.is_for_whole_gpus(class) && !ask.is_selective {
             true => (self.whole(&class.driver), false),
             false => (ask.class.clone(), true),
         }
     }
 
-    fn find(&self, claimed: &ClaimedDevice) -> Option<&'a Device> {
-        let mut pool = self
-            .slices
-            .iter()
-            .filter(|s| (&s.driver, &s.pool) == (&claimed.driver, &claimed.pool));
-        pool.find_map(|s| s.devices.iter().find(|d| d.name == claimed.device))
+    /// Whether Pods that use the class can get every whole GPU of the driver, and nothing else.
+    fn is_for_whole_gpus(&self, class: &DeviceClass) -> bool {
+        let pools = self.pools.iter().filter(|((d, _), _)| *d == class.driver);
+        let mut units = pools.flat_map(|(_, slices)| slices.iter().flat_map(|s| &s.devices));
+        match class.picks {
+            DevicePick::Any => units.all(|d| d.unit == GpuUnit::Gpu),
+            DevicePick::WholeGpus => units.all(|d| d.unit != GpuUnit::Share),
+            DevicePick::Certain => false,
+        }
     }
+
+    fn find(&self, claimed: &ClaimedDevice) -> Option<(&'a DeviceSlice, &'a Device)> {
+        let pool = self.pools.get(&(&claimed.driver, &claimed.pool))?;
+        pool.iter().find_map(|slice| {
+            let device = slice.devices.iter().find(|d| d.name == claimed.device)?;
+            Some((*slice, device))
+        })
+    }
+}
+
+fn add(counts: &mut GpuCounts, resource: String, count: i64) {
+    let total = counts.entry(resource).or_default();
+    *total = total.saturating_add(count);
 }
 
 struct PoolDevice<'a> {
@@ -286,9 +475,7 @@ struct PoolDevice<'a> {
 fn count_pool(
     mut devices: Vec<PoolDevice<'_>>,
     mut left: Counters,
-    counts: &mut BTreeMap<String, Count>,
-    units: &mut BTreeMap<String, GpuUnit>,
-) {
+) -> Vec<(String, GpuUnit, Count)> {
     let mut sizes_in_use = BTreeSet::new();
     for found in devices.iter().filter(|d| !d.holders.is_empty()) {
         for (counter, amount) in &found.device.uses {
@@ -300,48 +487,68 @@ fn count_pool(
     // of the size that it already has.
     devices.sort_by_cached_key(|d| {
         let size = (d.device.gpu.clone(), d.resource.clone());
+        let parts = match d.device.unit {
+            GpuUnit::Gpu => 0,
+            GpuUnit::Share => 1,
+            GpuUnit::Partition => 2,
+        };
         (
             d.holders.is_empty(),
             d.is_tainted,
-            d.device.unit == GpuUnit::Partition,
+            parts,
             !sizes_in_use.contains(&size),
             -d.device.memory_mib.unwrap_or(0),
             d.device.name.clone(),
         )
     });
+    let mut listed_twice = HashSet::new();
+    let mut counts = BTreeMap::new();
     for found in devices {
-        let (free, held) = match found.device.unit {
-            GpuUnit::Share => (i64::from(has_room(&found)), found.holders.len() as i64),
-            _ if !found.holders.is_empty() => (0, 1),
-            _ => {
-                let fits = |(counter, amount): (&(String, String), &i64)| {
-                    left.get(counter).is_some_and(|left| left >= amount)
-                };
-                if !found.device.uses.iter().all(fits) {
-                    continue;
-                }
-                for (counter, amount) in &found.device.uses {
+        let device = found.device;
+        let held = match device.unit {
+            GpuUnit::Share => found.holders.len() as i64,
+            _ => i64::from(!found.holders.is_empty()),
+        };
+        // Without counters, the driver does not say which devices exclude each other
+        let is_new = device.unit != GpuUnit::Gpu
+            || !device.uses.is_empty()
+            || listed_twice.insert(device.gpu.clone());
+        let free = if held > 0 {
+            device.unit == GpuUnit::Share && has_room(&found)
+        } else {
+            let fits = |(counter, amount): (&(String, String), &i64)| {
+                *amount == 0 || left.get(counter).is_some_and(|left| left >= amount)
+            };
+            let fits = is_new && device.uses.iter().all(fits);
+            if fits {
+                for (counter, amount) in &device.uses {
                     *left.entry(counter.clone()).or_default() -= amount;
                 }
-                (1, 0)
             }
+            fits
         };
-        let count = counts.entry(found.resource.clone()).or_default();
+        let free = i64::from(free);
+        if free + held == 0 {
+            continue;
+        }
+        let (_, count) = counts
+            .entry(found.resource)
+            .or_insert_with(|| (device.unit, Count::default()));
         count.all += free + held;
         count.held += held;
-        if !found.is_tainted {
-            count.usable += free + held;
-        }
-        units.insert(found.resource, found.device.unit);
+        count.usable += held + if found.is_tainted { 0 } else { free };
     }
+    let counts = counts.into_iter();
+    counts.map(|(r, (unit, count))| (r, unit, count)).collect()
 }
 
 /// Whether another claim can get a part of a shared device.
 fn has_room(shared: &PoolDevice<'_>) -> bool {
-    shared.device.shared_capacity.iter().all(|(name, all)| {
+    let limits = shared.device.shared_capacity.iter();
+    limits.filter(|(_, all)| **all > 0).all(|(name, all)| {
         let used = shared.holders.iter();
-        let used: i64 = used.filter_map(|h| h.used_capacity.get(name)).sum();
-        used < *all
+        let used = used.filter_map(|h| h.used_capacity.get(name));
+        used.fold(0i64, |sum, n| sum.saturating_add(*n)) < *all
     })
 }
 
@@ -401,15 +608,9 @@ mod tests {
         let counters = gpus
             .iter()
             .map(|gpu| ((gpu.to_string(), "parts".to_string()), 4));
-        let mut counts = BTreeMap::new();
-        count_pool(
-            devices.collect(),
-            counters.collect(),
-            &mut counts,
-            &mut BTreeMap::new(),
-        );
-        let rows = counts.into_iter();
-        rows.map(|(name, c)| (name, c.all, c.usable, c.held))
+        let counts = count_pool(devices.collect(), counters.collect()).into_iter();
+        counts
+            .map(|(r, _, c)| (r, c.all, c.usable, c.held))
             .collect()
     }
 
@@ -441,12 +642,12 @@ mod tests {
     }
 
     #[test]
-    fn a_tainted_gpu_stays_held_but_is_not_offered() {
+    fn a_tainted_gpu_hides_no_healthy_one() {
         let gpus = [device("a", "a", 4, true), device("b", "b", 4, false)];
-        assert_eq!(
-            count(&gpus, &["a"], &["a", "b"]),
-            [("whole".to_string(), 2, 1, 1)]
-        );
+        let whole = |usable| [("whole".to_string(), 2, usable, 1)];
+        // What is usable and not held is free
+        assert_eq!(count(&gpus, &["a"], &["a", "b"]), whole(2));
+        assert_eq!(count(&gpus, &["b"], &["a", "b"]), whole(1));
     }
 
     #[test]

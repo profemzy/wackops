@@ -5,8 +5,8 @@ use crate::gpu::active_pod;
 use crate::gpu_room::GpuNeed;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use wackops_domain::{
-    AffectedObject, BlastRadius, GpuCounts, GpuFacts, HealthStatus, OwnerRefSummary, ResourceRef,
-    ResourceSummary, Rollout, ScaleDirection, ScalerState, UseKind,
+    AffectedObject, BlastRadius, GpuCounts, GpuFacts, HealthStatus, OwnerRefSummary, PodGpuFacts,
+    ResourceRef, ResourceSummary, Rollout, ScaleDirection, ScalerState, UseKind,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,9 +126,12 @@ pub fn gpu_need(target: &ResourceRef, change: Change, all: &[Object]) -> Option<
     let newest = like
         .iter()
         .min_by_key(|p| p.age_seconds.unwrap_or(i64::MAX));
-    let per_pod = match (newest, radius.root.and_then(|root| root.gpu.as_ref())) {
-        (Some(pod), _) => active_pod(pod)?.requests.clone(),
-        (None, Some(GpuFacts::Template { requests, .. })) => requests.clone(),
+    let (per_pod, is_selective) = match (newest, radius.root.and_then(|root| root.gpu.as_ref())) {
+        (Some(pod), _) => {
+            let facts = active_pod(pod)?;
+            (needed_again(facts), facts.is_selective)
+        }
+        (None, Some(GpuFacts::Template { requests, .. })) => (requests.clone(), false),
         _ => return None,
     };
     if per_pod.values().all(|n| *n == 0) || started == 0 {
@@ -143,6 +146,7 @@ pub fn gpu_need(target: &ResourceRef, change: Change, all: &[Object]) -> Option<
     let uids = |pods: &[&Object]| pods.iter().map(|p| uid_of(p).to_string()).collect();
     Some(GpuNeed {
         per_pod,
+        is_selective,
         stopped: uids(stopped),
         replaced: uids(&replaced),
         surplus: uids(&replaced[..surplus]),
@@ -161,6 +165,17 @@ pub fn gpu_need(target: &ResourceRef, change: Change, all: &[Object]) -> Option<
             .is_some_and(|(n, root)| i64::from(n) <= root.relations.new_first_up_to),
         old_runs: replaced.iter().any(|p| p.node_name.is_some()),
     })
+}
+
+/// What a new Pod like this one needs. A claim with a name of its own keeps its GPUs for it.
+fn needed_again(facts: &PodGpuFacts) -> GpuCounts {
+    let mut needed = facts.requests.clone();
+    for claim in facts.claims.iter().filter(|c| !c.is_own) {
+        for (resource, count) in facts.claimed.get(&claim.name).into_iter().flatten() {
+            *needed.entry(resource.clone()).or_default() -= count;
+        }
+    }
+    needed
 }
 
 /// What happens to the running Pods.
@@ -1118,7 +1133,7 @@ mod tests {
         let need = gpu_need(&target, change, all);
         let pods = all.iter().filter(|o| o.resource_ref.kind == "Pod");
         let pods: Vec<_> = pods.cloned().collect();
-        need.and_then(|need| gpu_warning(&need, Some(nodes), Some(&pods)))
+        need.and_then(|need| gpu_warning(&need, Some(nodes), Some(&pods), &[]))
             .unwrap_or_default()
     }
 
@@ -1340,6 +1355,7 @@ mod tests {
     fn template(gpus: i64) -> Option<GpuFacts> {
         let requests = [("nvidia.com/gpu".to_string(), gpus)].into();
         Some(GpuFacts::Template {
+            other_requests: GpuCounts::new(),
             requests,
             server: None,
         })
@@ -1501,7 +1517,7 @@ mod tests {
         let need = gpu_need(&target, scale(2), &all).unwrap();
         for (nodes, pods) in [(None, Some(&all[..])), (Some(&all[..]), None)] {
             assert_says(
-                &gpu_warning(&need, nodes, pods).unwrap(),
+                &gpu_warning(&need, nodes, pods, &[]).unwrap(),
                 &["It is unknown"],
             );
         }

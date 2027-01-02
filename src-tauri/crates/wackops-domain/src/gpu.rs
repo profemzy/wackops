@@ -31,6 +31,8 @@ pub enum GpuFacts {
     /// What the Pods of a Deployment or StatefulSet will ask for.
     Template {
         requests: GpuCounts,
+        /// As in `PodGpuFacts`.
+        other_requests: GpuCounts,
         server: Option<String>,
     },
     Scaler(ScalerFacts),
@@ -52,6 +54,8 @@ pub struct DeviceSlice {
     pub pool: String,
     /// Slices of older generations no longer count.
     pub generation: i64,
+    /// How many slices this generation of the pool has. Until all exist, it is not known what it offers.
+    pub slice_count: usize,
     /// What the devices of the pool can take from the GPUs that they are parts of.
     pub counters: Counters,
     pub devices: Vec<Device>,
@@ -109,8 +113,18 @@ pub struct DeviceAsk {
 #[derive(Debug, Clone, PartialEq)]
 pub struct DeviceClass {
     pub driver: String,
+    pub picks: DevicePick,
     /// Pods that ask for this resource get a device of the class.
     pub extended_resource: Option<String>,
+}
+
+/// Which devices of its driver a DeviceClass stands for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DevicePick {
+    Any,
+    WholeGpus,
+    /// Its conditions say more, and WackOps does not evaluate them.
+    Certain,
 }
 
 /// A DeviceTaintRule that keeps new Pods away. `None` stands for any.
@@ -124,6 +138,11 @@ pub struct DeviceTaint {
 /// The GPUs of a node that a DRA driver offers.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct NodeDevices {
+    /// The driver may offer GPUs that are not counted, because its slices could not be read or the
+    /// driver is still writing them.
+    pub is_unknown: bool,
+    /// A device plugin offers the same GPUs, so only the ones that claims hold are added.
+    pub has_plugin: bool,
     /// How many of each resource claims hold. Pods can share a claim, so their requests can add up
     /// to more. `None` if the claims could not be read.
     pub held: Option<GpuCounts>,
@@ -146,12 +165,16 @@ pub struct HeldDevice {
     pub claim: String,
     /// Other Pods that use the same claim.
     pub other_pods: usize,
+    /// It has a taint that keeps new Pods away.
+    pub is_tainted: bool,
 }
 
 /// A ResourceClaim that a Pod uses.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClaimUse {
     pub name: String,
+    /// Made for this Pod. Any other claim can be used by several Pods.
+    pub is_own: bool,
     /// Kubernetes made the claim because the Pod asks for these resources.
     pub stands_for: Vec<String>,
 }
@@ -279,9 +302,13 @@ pub struct WorkloadScaler {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PodGpuFacts {
     pub requests: GpuCounts,
+    /// Resources that can stand for GPUs, if a DeviceClass says so.
+    pub other_requests: GpuCounts,
     pub claims: Vec<ClaimUse>,
+    /// What of `requests` comes from each claim.
+    pub claimed: BTreeMap<String, GpuCounts>,
     pub devices: Vec<HeldDevice>,
-    /// It waits for devices that only certain conditions describe, which WackOps does not check.
+    /// It asks for devices with conditions that WackOps does not evaluate.
     pub is_selective: bool,
     /// The Pod ended, so it no longer holds its GPUs.
     pub finished: bool,
@@ -355,8 +382,10 @@ pub struct GpuSlots {
     pub unit: GpuUnit,
     pub capacity: i64,
     pub allocatable: i64,
-    /// `None` if not all Pods could be read.
+    /// `None` if not all Pods or ResourceClaims could be read.
     pub requested: Option<i64>,
+    /// A DRA driver offers them, and not a device plugin.
+    pub is_device: bool,
 }
 
 /// A Pod that holds GPUs or waits for them.
@@ -368,6 +397,8 @@ pub struct GpuPod {
     pub service: Option<String>,
     pub gpus: i64,
     pub requests: GpuCounts,
+    /// How many of `gpus` come from each ResourceClaim. Pods in a namespace can share a claim.
+    pub claims: BTreeMap<String, i64>,
     /// Only known if the Pod got them through DRA.
     pub devices: Vec<HeldDevice>,
     pub ready: bool,
@@ -402,8 +433,8 @@ pub struct GpuNode {
     /// Physical GPUs, if known. The slots can be more if Pods share GPUs.
     pub gpu_count: Option<i64>,
     pub sharing: Option<GpuSharing>,
-    /// A DRA driver offers the GPUs, and not a device plugin.
-    pub uses_dra: bool,
+    /// A DRA driver may offer GPUs here that WackOps does not know.
+    pub devices_unknown: bool,
     pub slots: Vec<GpuSlots>,
     pub pods: Vec<GpuPod>,
     pub platform: Vec<GpuPlatformPod>,

@@ -7,7 +7,9 @@ use wackops_domain::{
     Generation, MutationKind, MutationRequest, NamespaceScope, RequestState, ResourceRef,
     ResourceSummary, SimulatedChange,
 };
-use wackops_graph::{Change, Template, blast_radius, gpu_need, gpu_warning};
+use wackops_graph::{
+    Change, Template, blast_radius, gpu_need, gpu_warning, may_use_devices, waits_for_devices,
+};
 use wackops_kube::client::list_dynamic_resources;
 
 /// API group, plural and shown name of what is read.
@@ -218,24 +220,32 @@ impl WackOpsEngine {
             }
         }
         let mut result = blast_radius(target, change, &all);
-        if keeps_gpus && let Some(need) = gpu_need(target, change, &all) {
+        let may_need_gpus = gpu_need(target, change, &all).is_some() || may_use_devices(&all);
+        if keeps_gpus && may_need_gpus {
             // A GPU can be held from any namespace
             let scopes = (NamespaceScope::ClusterScoped, NamespaceScope::AllNamespaces);
             let (mut nodes, mut pods, slices) = tokio::join!(
                 self.list_related(context_id, "", "nodes", &scopes.0),
                 self.list_related(context_id, "", "pods", &scopes.1),
-                self.read_slices(context_id),
+                self.read_slices(context_id, None),
             );
             let node_list = nodes.as_deref_mut().unwrap_or_default();
             let pod_list = pods.as_deref_mut().unwrap_or_default();
-            let unread_devices = self
-                .add_devices(context_id, slices, node_list, pod_list)
+            let need = gpu_need(target, change, &all);
+            let is_likely = waits_for_devices(node_list, pod_list)
+                || need.is_some_and(|need| !need.is_offered_by(node_list));
+            let devices = self
+                .read_devices(context_id, slices, pod_list, is_likely)
                 .await;
-            // Without these, a GPU that somebody holds would look free
-            if !unread_devices.is_empty() {
-                nodes = None;
-            }
-            result.warnings = gpu_warning(&need, nodes.as_deref(), pods.as_deref())
+            devices.add_to(node_list, pod_list);
+            devices.add_to(&mut [], &mut all);
+            let unread_devices: Vec<_> = devices.unread.into_iter().map(|u| u.resource).collect();
+            // What a Pod needs can now come from its claims
+            let need = gpu_need(target, change, &all);
+            result.warnings = need
+                .and_then(|need| {
+                    gpu_warning(&need, nodes.as_deref(), pods.as_deref(), &unread_devices)
+                })
                 .into_iter()
                 .collect();
         }

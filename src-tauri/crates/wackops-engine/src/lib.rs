@@ -4,6 +4,8 @@ pub mod ai_orchestrator;
 mod blast;
 pub mod demo;
 mod demo_workloads;
+#[cfg(test)]
+mod dra_tests;
 mod gpu;
 mod gpu_live;
 pub mod search;
@@ -2968,7 +2970,7 @@ impl WackOpsEngine {
             cj_res,
             jobs_res,
             events_res,
-            mut ai_services,
+            ai_services,
             slices,
         ) = tokio::join!(
             self.gpu_faults(context_id),
@@ -3005,7 +3007,7 @@ impl WackOpsEngine {
             self.list_resources(context_id, generation, "jobs", Some("batch/v1"), scope),
             self.list_events_scoped(context_id, generation, scope),
             self.known_ai_services(context_id, scope),
-            self.read_slices(context_id),
+            self.read_slices(context_id, None),
         );
 
         let (ctx_name, is_demo, k8s_ver, conn_state, last_contact, ctx_err) = self
@@ -3153,14 +3155,9 @@ impl WackOpsEngine {
             .or(last_contact);
 
         let unread_devices = self
-            .add_devices(
-                context_id,
-                slices,
-                nodes_res.data.as_deref_mut().unwrap_or_default(),
-                pods_res.data.as_deref_mut().unwrap_or_default(),
-            )
+            .add_gpus_from_dra(context_id, slices, &mut nodes_res, &mut pods_res)
             .await;
-        let gpus = {
+        let mut gpus = {
             let (services, unread_services) = &ai_services;
             let nodes = nodes_res.data.as_deref();
             let pods = match (&pods_res.data, scope) {
@@ -3176,16 +3173,20 @@ impl WackOpsEngine {
                 unread_services.is_empty(),
             )
         };
-        ai_services.1.extend(unread_devices);
-
+        if let Some(gpus) = gpus.as_mut().filter(|_| gpu::hides_claims(&unread_devices)) {
+            gpus.waiting = gpus.waiting.filter(|waiting| waiting.pods > 0);
+        }
         let (findings, unread) = find_incidents(
             &mut pods_res,
             nodes_res,
             deps_res,
             jobs_res,
             &events_res,
-            ai_services,
-            gpu_faults,
+            GpuFindings {
+                services: ai_services,
+                unread_devices,
+                faults: gpu_faults,
+            },
         );
         let incidents_unread = unread.into_iter().map(|u| u.resource).collect();
         let events_state = events_res.state;
@@ -3436,7 +3437,7 @@ impl WackOpsEngine {
         scope: &NamespaceScope,
     ) -> ScopedResponse<IncidentReport> {
         let start = Instant::now();
-        let (gpu_faults, mut nodes, mut pods, deps, jobs, events, mut services, slices) = tokio::join!(
+        let (gpu_faults, mut nodes, mut pods, deps, jobs, events, services, slices) = tokio::join!(
             self.gpu_faults(context_id),
             self.list_resources(
                 context_id,
@@ -3456,20 +3457,24 @@ impl WackOpsEngine {
             self.list_resources(context_id, generation, "jobs", Some("batch/v1"), scope),
             self.list_events_scoped(context_id, generation, scope),
             self.known_ai_services(context_id, scope),
-            self.read_slices(context_id),
+            self.read_slices(context_id, None),
         );
 
         let unread_devices = self
-            .add_devices(
-                context_id,
-                slices,
-                nodes.data.as_deref_mut().unwrap_or_default(),
-                pods.data.as_deref_mut().unwrap_or_default(),
-            )
+            .add_gpus_from_dra(context_id, slices, &mut nodes, &mut pods)
             .await;
-        services.1.extend(unread_devices);
-        let (findings, unread) =
-            find_incidents(&mut pods, nodes, deps, jobs, &events, services, gpu_faults);
+        let (findings, unread) = find_incidents(
+            &mut pods,
+            nodes,
+            deps,
+            jobs,
+            &events,
+            GpuFindings {
+                services,
+                unread_devices,
+                faults: gpu_faults,
+            },
+        );
         let report = findings.map(|findings| IncidentReport { findings, unread });
         let duration_ms = start.elapsed().as_millis() as u64;
         match report {
@@ -3732,6 +3737,15 @@ fn is_current(state: RequestState) -> bool {
     matches!(state, RequestState::Live | RequestState::Refreshing)
 }
 
+/// What the incidents need to know about GPUs, besides the Pods and Nodes.
+#[derive(Default)]
+struct GpuFindings {
+    /// The AI services, and the kinds of them that could not be read.
+    services: (Vec<ResourceSummary>, Vec<UnreadSource>),
+    unread_devices: Vec<UnreadSource>,
+    faults: Vec<IncidentFinding>,
+}
+
 /// The incident findings, or `None` without any Pods, and the resources whose latest read failed.
 /// Items cached from an earlier read are still analyzed.
 fn find_incidents(
@@ -3740,9 +3754,11 @@ fn find_incidents(
     deployments: ScopedResponse<Vec<ResourceSummary>>,
     jobs: ScopedResponse<Vec<ResourceSummary>>,
     events: &ScopedResponse<Vec<EventSummary>>,
-    (ai_services, unread_services): (Vec<ResourceSummary>, Vec<UnreadSource>),
-    mut gpu_faults: Vec<IncidentFinding>,
+    gpus: GpuFindings,
 ) -> (Option<Vec<IncidentFinding>>, Vec<UnreadSource>) {
+    let (ai_services, unread_services) = gpus.services;
+    let (unread_devices, mut gpu_faults) = (gpus.unread_devices, gpus.faults);
+    let device_kinds: Vec<_> = unread_devices.iter().map(|u| u.resource.clone()).collect();
     let unread = [
         ("Pods", pods.state, &pods.error),
         ("Nodes", nodes.state, &nodes.error),
@@ -3757,6 +3773,7 @@ fn find_incidents(
         error: error.clone().unwrap_or_else(unreadable_error),
     })
     .chain(unread_services)
+    .chain(unread_devices)
     .collect();
     let complete_kinds: Vec<(&str, &str)> = [
         (("", "Pod"), pods.state),
@@ -3797,7 +3814,13 @@ fn find_incidents(
         } else {
             PodsRead::Partial(pod_list)
         };
-        let found = add_gpu_incidents(found, node_list.as_deref(), pods, &ai_services);
+        let found = add_gpu_incidents(
+            found,
+            node_list.as_deref(),
+            pods,
+            &ai_services,
+            &device_kinds,
+        );
         let mut findings: Vec<_> = gpu_faults.into_iter().chain(found).collect();
         findings.sort_by_key(|f| f.severity);
         findings
@@ -5907,8 +5930,7 @@ mod tests {
                 nothing(),
                 nothing(),
                 &events,
-                Default::default(),
-                Vec::new(),
+                GpuFindings::default(),
             );
             let found = found.unwrap().into_iter();
             let mut blocked = found.filter(|f| f.title.starts_with("No node for GPU Pod"));

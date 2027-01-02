@@ -23,12 +23,23 @@ pub fn is_gpu_resource(name: &str) -> bool {
         || (name.starts_with("amd.com/") && name.contains("_nps"))
 }
 
-fn gpu_counts(resources: Option<&Value>) -> GpuCounts {
+/// Resources that a DeviceClass can name, so that Pods which ask for them get a device.
+fn can_stand_for_devices(name: &str) -> bool {
+    let is_named_by_class = name
+        .split_once('/')
+        .is_some_and(|(domain, _)| !domain.ends_with("kubernetes.io"));
+    (is_named_by_class && !is_gpu_resource(name)) || name.starts_with(CLASS_RESOURCE)
+}
+
+/// Every DeviceClass has a resource with this in front of its name.
+pub const CLASS_RESOURCE: &str = "deviceclass.resource.kubernetes.io/";
+
+fn counts(resources: Option<&Value>, is_wanted: fn(&str) -> bool) -> GpuCounts {
     resources
         .and_then(Value::as_object)
         .into_iter()
         .flatten()
-        .filter(|(name, _)| is_gpu_resource(name))
+        .filter(|(name, _)| is_wanted(name))
         .filter_map(|(name, quantity)| Some((name.clone(), whole_number(quantity)?)))
         .collect()
 }
@@ -73,8 +84,8 @@ pub fn whole_number(quantity: &Value) -> Option<i64> {
 
 pub fn node_facts(data: &Value) -> GpuFacts {
     GpuFacts::Node {
-        capacity: gpu_counts(data.pointer("/status/capacity")),
-        allocatable: gpu_counts(data.pointer("/status/allocatable")),
+        capacity: counts(data.pointer("/status/capacity"), is_gpu_resource),
+        allocatable: counts(data.pointer("/status/allocatable"), is_gpu_resource),
         devices: None,
     }
 }
@@ -84,8 +95,10 @@ pub fn pod_facts(data: &Value) -> GpuFacts {
     let scheduled = condition(data, "PodScheduled");
     let server = containers(data, "containers").iter().find_map(server_of);
     GpuFacts::Pod(PodGpuFacts {
-        requests: pod_requests(data),
+        requests: pod_requests(data, is_gpu_resource),
+        other_requests: pod_requests(data, can_stand_for_devices),
         claims: claims_of(data),
+        claimed: Default::default(),
         devices: Vec::new(),
         is_selective: false,
         finished: matches!(text("/status/phase"), Some("Succeeded" | "Failed")),
@@ -108,7 +121,8 @@ pub fn template_facts(data: &Value) -> GpuFacts {
         .iter()
         .find_map(server_of);
     GpuFacts::Template {
-        requests: pod_requests(template),
+        requests: pod_requests(template, is_gpu_resource),
+        other_requests: pod_requests(template, can_stand_for_devices),
         server: server.map(String::from),
     }
 }
@@ -155,10 +169,10 @@ fn containers<'a>(data: &'a Value, field: &str) -> &'a [Value] {
         .map_or(&[], Vec::as_slice)
 }
 
-fn container_requests(container: &Value) -> GpuCounts {
-    let mut counts = gpu_counts(container.pointer("/resources/limits"));
-    counts.extend(gpu_counts(container.pointer("/resources/requests")));
-    counts
+fn container_requests(container: &Value, is_wanted: fn(&str) -> bool) -> GpuCounts {
+    let mut found = counts(container.pointer("/resources/limits"), is_wanted);
+    found.extend(counts(container.pointer("/resources/requests"), is_wanted));
+    found
 }
 
 fn is_sidecar(init_container: &Value) -> bool {
@@ -167,7 +181,8 @@ fn is_sidecar(init_container: &Value) -> bool {
 
 /// Kubernetes reserves the larger of what the containers need together and what any init container
 /// needs. Init containers that keep running (sidecars) count toward both.
-pub fn pod_requests(data: &Value) -> GpuCounts {
+pub fn pod_requests(data: &Value, is_wanted: fn(&str) -> bool) -> GpuCounts {
+    let container_requests = |c| container_requests(c, is_wanted);
     let mut running = GpuCounts::new();
     let mut peak = GpuCounts::new();
     for c in containers(data, "initContainers") {
@@ -229,7 +244,10 @@ fn main_container(data: &Value) -> Option<&Value> {
     };
     all.iter()
         .find(|c| server_of(c).is_some())
-        .or_else(|| all.iter().find(|c| !container_requests(c).is_empty()))
+        .or_else(|| {
+            all.iter()
+                .find(|c| !container_requests(c, is_gpu_resource).is_empty())
+        })
         .or_else(|| all.iter().find(named))
         .or_else(|| all.first())
 }

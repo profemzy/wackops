@@ -303,6 +303,24 @@ pub async fn get_resource_summary(
 }
 
 /// Pods of all namespaces on one node.
+/// ResourceSlices name their node in the same field as Pods.
+pub async fn list_slices_on_node(
+    client: &Client,
+    context_id: &ContextId,
+    desc: &ApiResourceDescriptor,
+    node: &str,
+) -> Result<Vec<ResourceSummary>, KubeError> {
+    let slices = api_resource_from_descriptor(desc);
+    let api: Api<DynamicObject> = Api::all_with(client.clone(), &slices);
+    let on_node = ListParams::default().fields(&format!("spec.nodeName={node}"));
+    let list = api.list(&on_node).await.map_err(KubeError::from_kube)?;
+    let project = |slice| {
+        let (version, kind, plural) = (&desc.api_version, &desc.kind, &desc.plural);
+        project_dynamic_object(context_id, version, kind, plural, slice)
+    };
+    Ok(list.items.iter().map(project).collect())
+}
+
 pub async fn list_pods_on_node(
     client: &Client,
     context_id: &ContextId,

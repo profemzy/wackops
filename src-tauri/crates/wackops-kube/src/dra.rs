@@ -4,8 +4,8 @@ use crate::gpu::whole_number;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use wackops_domain::{
-    ClaimUse, ClaimedDevice, Counters, Device, DeviceAsk, DeviceClaim, DeviceClass, DeviceSlice,
-    DeviceTaint, GpuFacts, GpuUnit, HealthStatus,
+    ClaimUse, ClaimedDevice, Counters, Device, DeviceAsk, DeviceClaim, DeviceClass, DevicePick,
+    DeviceSlice, DeviceTaint, GpuFacts, GpuUnit, HealthStatus,
 };
 
 /// Drivers are named like `gpu.nvidia.com`. Others hand out network cards or whole compute domains.
@@ -48,23 +48,23 @@ pub(crate) fn device_object(kind: &str, data: &Value) -> (String, HealthStatus, 
 
 /// The claims that a Pod names, that were made for it, or that stand for its resources.
 pub(crate) fn claims_of(pod: &Value) -> Vec<ClaimUse> {
-    let named = items(pod, "/spec/resourceClaims")
-        .iter()
-        .filter_map(|claim| text(claim, "/resourceClaimName"));
-    let made = items(pod, "/status/resourceClaimStatuses")
-        .iter()
-        .filter_map(|claim| text(claim, "/resourceClaimName"));
-    let mut found: Vec<ClaimUse> = named
-        .chain(made)
-        .map(|name| ClaimUse {
+    let names = |pointer: &str, is_own: bool| {
+        let claims = items(pod, pointer).iter();
+        let names = claims.filter_map(|claim| text(claim, "/resourceClaimName"));
+        let used = names.map(|name| ClaimUse {
             name,
+            is_own,
             stands_for: Vec::new(),
-        })
-        .collect();
+        });
+        used.collect::<Vec<_>>()
+    };
+    let mut found = names("/spec/resourceClaims", false);
+    found.extend(names("/status/resourceClaimStatuses", true));
     if let Some(name) = text(pod, "/status/extendedResourceClaimStatus/resourceClaimName") {
         let mappings = items(pod, "/status/extendedResourceClaimStatus/requestMappings");
         found.push(ClaimUse {
             name,
+            is_own: true,
             stands_for: mappings
                 .iter()
                 .filter_map(|m| text(m, "/resourceName"))
@@ -87,6 +87,10 @@ fn device_slice(data: &Value) -> Option<DeviceSlice> {
     Some(DeviceSlice {
         pool: text(spec, "/pool/name")?,
         generation: spec.pointer("/pool/generation")?.as_i64()?,
+        slice_count: spec
+            .pointer("/pool/resourceSliceCount")
+            .and_then(Value::as_u64)
+            .unwrap_or(1) as usize,
         counters: counters(items(spec, "/sharedCounters"), "/name"),
         devices,
         driver,
@@ -116,7 +120,8 @@ fn device(data: &Value, driver: &str, node: Option<&str>) -> Option<Device> {
         .into_iter()
         .find_map(attribute);
     let is_part = match kind.as_str() {
-        "mig" => true,
+        // Intel offers virtual functions of a GPU
+        "mig" | "vf" => true,
         // AMD calls a GPU that is not split `spx`
         kind if kind.contains("partition") => {
             !profile.as_ref().is_some_and(|p| p.starts_with("spx"))
@@ -137,6 +142,8 @@ fn device(data: &Value, driver: &str, node: Option<&str>) -> Option<Device> {
         },
         gpu: set
             .or_else(|| attribute("parentUUID"))
+            // A driver can list one GPU for containers and again for virtual machines
+            .or_else(|| attribute("resource.kubernetes.io/pciBusID").filter(|_| !is_part))
             .or_else(|| (!is_part).then(|| name.clone())),
         profile: profile.filter(|_| is_part),
         model: attribute("productName").or_else(|| attribute("model")),
@@ -198,18 +205,21 @@ fn device_claim(data: &Value) -> DeviceClaim {
                 used_capacity: amounts(d.get("consumedCapacity")),
             })
         });
+    // Two devices that must be alike, for example on the same PCI bus
+    let has_constraints = !items(data, "/spec/devices/constraints").is_empty();
     let asks = items(data, "/spec/devices/requests")
         .iter()
-        .filter_map(|r| {
-            // Of a list of choices, the first is the one that the Pod would like most
-            let choice = r
-                .get("exactly")
-                .or_else(|| r.pointer("/firstAvailable/0"))?;
+        .filter_map(|request| {
+            let choices = items(request, "/firstAvailable");
+            let choice = request.get("exactly").or_else(|| choices.first())?;
             let admin = choice.get("adminAccess") == Some(&Value::Bool(true));
             (!admin).then_some(DeviceAsk {
                 class: text(choice, "/deviceClassName")?,
                 count: choice.get("count").and_then(Value::as_i64).unwrap_or(1),
-                is_selective: !items(choice, "/selectors").is_empty()
+                is_selective: has_constraints
+                    || choices.len() > 1
+                    || !items(choice, "/selectors").is_empty()
+                    || !items(choice, "/tolerations").is_empty()
                     || choice.get("capacity").is_some()
                     || choice.get("allocationMode").and_then(Value::as_str) == Some("All"),
             })
@@ -224,14 +234,27 @@ fn device_claim(data: &Value) -> DeviceClaim {
 
 /// A class is a list of conditions, and the ones for GPUs name their driver.
 fn device_class(data: &Value) -> Option<DeviceClass> {
-    let mut conditions = items(data, "/spec/selectors").iter();
-    let driver = conditions.find_map(|selector| {
-        let condition = selector.pointer("/cel/expression")?.as_str()?;
+    let conditions: Vec<&str> = items(data, "/spec/selectors")
+        .iter()
+        .filter_map(|selector| selector.pointer("/cel/expression")?.as_str())
+        .collect();
+    let driver = conditions.iter().find_map(|condition| {
         let mut quoted = condition.split(['\'', '"']).skip(1).step_by(2);
         quoted.find(|name| is_gpu_driver(name)).map(String::from)
     })?;
+    let of_driver = format!("device.driver=='{driver}'");
+    let is_whole = format!("device.attributes['{driver}'].type=='gpu'");
+    let compact = |c: &&str| c.replace('"', "'").split_whitespace().collect::<String>();
+    let all = conditions.iter().map(compact).collect::<Vec<_>>();
+    let parts: Vec<&str> = all.iter().flat_map(|c| c.split("&&")).collect();
+    let picks = match parts.iter().all(|p| *p == of_driver || *p == is_whole) {
+        true if parts.contains(&is_whole.as_str()) => DevicePick::WholeGpus,
+        true => DevicePick::Any,
+        false => DevicePick::Certain,
+    };
     Some(DeviceClass {
         driver,
+        picks,
         extended_resource: text(data, "/spec/extendedResourceName"),
     })
 }
@@ -241,6 +264,13 @@ fn device_taint(data: &Value) -> Option<DeviceTaint> {
     spec.get("taint").filter(|t| keeps_pods_away(t))?;
     // An empty selector matches every device, but a missing one matches none
     let selector = spec.get("deviceSelector")?;
+    // Only alpha versions had these, and without them the rule would match too much
+    if ["deviceClassName", "selectors"]
+        .iter()
+        .any(|field| selector.get(field).is_some())
+    {
+        return None;
+    }
     Some(DeviceTaint {
         driver: text(selector, "/driver"),
         pool: text(selector, "/pool"),

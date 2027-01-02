@@ -4,7 +4,10 @@ mod gpu;
 mod gpu_incidents;
 mod gpu_room;
 pub use blast::{Change, Template, blast_radius, gpu_need};
-pub use dra::{add_devices, offers_gpus, uses_claims};
+pub use dra::{
+    DeviceGaps, add_devices, may_use_devices, offers_any_gpu, offers_gpus, uses_claims,
+    waits_for_devices,
+};
 pub use gpu::{
     PodsRead, add_queues, add_scaling, build_gpu_overview, describe_gpu_node, describe_gpu_pod,
     gpu_repair_findings, gpu_summary, uses_gpu,

@@ -81,7 +81,7 @@ describe('GPU card in the details', () => {
   });
 
   it('does not give a Pod the memory and the load of the whole GPU that it shares', async () => {
-    const slot = { resource: 'nvidia.com/gpu', unit: 'share' as const, capacity: 4, allocatable: 4, requested: null };
+    const slot = { resource: 'nvidia.com/gpu', unit: 'share' as const, capacity: 4, allocatable: 4, requested: null, isDevice: false };
     const node = gpuNode({ sharing: 'mps', slots: [slot] });
     show(ref('Pod', 'chat-0'), { ...nothing, node, pod: podDetails() }, [reading()]);
     const card = await loadedCard();
@@ -91,22 +91,24 @@ describe('GPU card in the details', () => {
 
   it('says that a partition is shared if its name says so', async () => {
     const resource = 'nvidia.com/mig-1g.10gb.shared';
-    const slot = { resource, unit: 'partition' as const, capacity: 4, allocatable: 4, requested: null };
+    const slot = { resource, unit: 'partition' as const, capacity: 4, allocatable: 4, requested: null, isDevice: false };
     const pod = podDetails({ pod: gpuPod('chat-0', { requests: { [resource]: 1 } }) });
     show(ref('Pod', 'chat-0'), { ...nothing, node: gpuNode({ sharing: 'mig', slots: [slot] }), pod }, [reading()]);
     expect(await screen.findByText(/Other Pods can use this too/)).toBeInTheDocument();
   });
 
-  it('names the claim and the devices that DRA gave to a Pod', async () => {
-    const device = (name: string, otherPods: number) => ({ name, resource: 'nvidia.com/gpu', claim: 'chat-gpus', otherPods });
+  it('names the claims and the GPUs that DRA gave to a Pod', async () => {
+    const device = (name: string, claim: string, otherPods: number, isTainted = false) => ({ name, resource: 'nvidia.com/gpu', claim, otherPods, isTainted });
+    const devices = [device('gpu-0', 'chat-gpus', 2), device('gpu-3', 'chat-gpus', 2), device('gpu-5', 'own', 0, true)];
     const pod = podDetails({
-      pod: gpuPod('chat-0', { gpus: 2, requests: { 'nvidia.com/gpu': 2 }, devices: [device('gpu-0', 2), device('gpu-3', 2)] }),
+      pod: gpuPod('chat-0', { gpus: 3, requests: { 'nvidia.com/gpu': 3 }, claims: { 'chat-gpus': 2, own: 1 }, devices }),
     });
-    show(ref('Pod', 'chat-0'), { ...nothing, node: gpuNode({ usesDra: true, sharing: null }), pod }, [reading()]);
+    show(ref('Pod', 'chat-0'), { ...nothing, node: gpuNode({ sharing: null }), pod }, [reading()]);
     const card = await loadedCard();
-    expect(card).toHaveTextContent('2 GPUs · NVIDIA A100');
-    expect(card).toHaveTextContent('Claimchat-gpus');
-    expect(card).toHaveTextContent('Devicesgpu-0 (shared with 2 other Pods), gpu-3 (shared with 2 other Pods)');
+    expect(card).toHaveTextContent('3 GPUs · NVIDIA A100');
+    expect(card).toHaveTextContent('Claim 1chat-gpusGPU names 1gpu-0, gpu-3, shared with 2 other Pods');
+    expect(card).toHaveTextContent('Claim 2ownGPU names 2gpu-5 (tainted)');
+    expect(card).toHaveTextContent('A taint keeps new Pods away from a GPU of this Pod');
     expect(card).not.toHaveTextContent('Not reported');
     expect(await screen.findByText(/Other Pods can use this too/)).toBeInTheDocument();
   });
@@ -118,15 +120,15 @@ describe('GPU card in the details', () => {
 
   it('gives the memory of the whole GPU for a DRA partition of an unknown size', async () => {
     const resource = 'gpu.example.com/partition';
-    const slot = { resource, unit: 'partition' as const, capacity: 8, allocatable: 8, requested: null };
+    const slot = { resource, unit: 'partition' as const, capacity: 8, allocatable: 8, requested: null, isDevice: false };
     const pod = podDetails({ pod: gpuPod('chat-0', { requests: { [resource]: 1 } }) });
-    show(ref('Pod', 'chat-0'), { ...nothing, node: gpuNode({ usesDra: true, sharing: null, slots: [slot] }), pod });
+    show(ref('Pod', 'chat-0'), { ...nothing, node: gpuNode({ sharing: null, slots: [slot] }), pod });
     expect(await loadedCard()).toHaveTextContent('1 partition · NVIDIA A10024 GiB memory per whole GPU');
   });
 
   it('names the partition of a Pod, and warns if its node no longer offers it', async () => {
     const requests = { 'nvidia.com/mig-1g.10gb': 1 };
-    const slot = { resource: 'nvidia.com/mig-1g.10gb', unit: 'partition' as const, capacity: 7, allocatable: 0, requested: null };
+    const slot = { resource: 'nvidia.com/mig-1g.10gb', unit: 'partition' as const, capacity: 7, allocatable: 0, requested: null, isDevice: false };
     const pod = podDetails({ pod: gpuPod('chat-0', { requests }) });
     show(ref('Pod', 'chat-0'), { ...nothing, node: gpuNode({ sharing: 'mig', slots: [slot] }), pod });
     const card = await loadedCard();

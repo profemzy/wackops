@@ -1,7 +1,7 @@
 //! Works out who holds the GPUs, who waits for them and which AI services run on them.
 
 use crate::gpu_incidents::deployment_of;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use wackops_domain::{
     AI_SERVICE_KINDS, AiServiceCount, AiServiceKind, ContextId, FindingCategory, FindingEvidence,
     FindingSeverity, GpuCounts, GpuFacts, GpuLive, GpuNode, GpuNodeReadings, GpuOverview,
@@ -67,25 +67,63 @@ const PLATFORM_ROLES: [(&str, &str); 16] = [
 ];
 
 fn is_gpu_node(node: &ResourceSummary, pods: PodsRead<'_>) -> bool {
-    let Some(GpuFacts::Node { capacity, .. }) = &node.gpu else {
+    let Some(GpuFacts::Node {
+        capacity, devices, ..
+    }) = &node.gpu
+    else {
         return false;
     };
     let label = |key: &str| node.labels.get(key).map(String::as_str);
     // The count drops to 0 when the device plugin stops, but running Pods keep their GPUs
     !capacity.is_empty()
+        || devices.as_ref().is_some_and(|d| d.gpu_count.is_some())
         || label("nvidia.com/gpu.present") == Some("true")
         || MODEL_LABELS.iter().any(|key| label(key).is_some())
         || active_pods_on(node, pods.items().unwrap_or_default())
-            .any(|facts| !facts.requests.is_empty())
+            .any(|(_, facts)| !facts.requests.is_empty())
 }
 
 fn active_pods_on<'a>(
     node: &ResourceSummary,
     pods: &'a [ResourceSummary],
-) -> impl Iterator<Item = &'a PodGpuFacts> {
+) -> impl Iterator<Item = (&'a ResourceSummary, &'a PodGpuFacts)> {
     pods.iter()
         .filter(|pod| pod.node_name.as_deref() == Some(node.resource_ref.name.as_str()))
-        .filter_map(active_pod)
+        .filter_map(|pod| Some((pod, active_pod(pod)?)))
+}
+
+/// What Pods ask for or hold together.
+#[derive(Default)]
+pub(crate) struct Held {
+    pub by_requests: GpuCounts,
+    /// Pods that use the same claim hold the same GPUs, which count once.
+    pub by_claims: GpuCounts,
+}
+
+impl Held {
+    pub fn by<'a>(pods: impl Iterator<Item = (&'a ResourceSummary, &'a PodGpuFacts)>) -> Self {
+        let mut held = Self::default();
+        let mut seen = HashSet::new();
+        for (pod, facts) in pods {
+            for (resource, count) in &facts.requests {
+                let counts = facts.claimed.values();
+                let claimed: i64 = counts.filter_map(|c| c.get(resource)).sum();
+                *held.by_requests.entry(resource.clone()).or_default() += count - claimed;
+            }
+            for (claim, counts) in &facts.claimed {
+                if seen.insert((&pod.resource_ref.namespace, claim)) {
+                    for (resource, count) in counts {
+                        *held.by_claims.entry(resource.clone()).or_default() += count;
+                    }
+                }
+            }
+        }
+        held
+    }
+
+    pub fn total(&self) -> i64 {
+        gpu_total(&self.by_requests) + gpu_total(&self.by_claims)
+    }
 }
 
 /// Facts of a Pod that still holds its GPUs or waits for them.
@@ -123,33 +161,55 @@ fn node_slots(node: &ResourceSummary, pods: PodsRead<'_>) -> Vec<GpuSlots> {
     else {
         return Vec::new();
     };
-    let mut held = GpuCounts::new();
-    for facts in active_pods_on(node, pods.items().unwrap_or_default()) {
-        for (resource, count) in &facts.requests {
-            *held.entry(resource.clone()).or_default() += count;
-        }
-    }
+    let held = Held::by(active_pods_on(node, pods.items().unwrap_or_default()));
     let count = |counts: &GpuCounts, resource: &str| counts.get(resource).copied().unwrap_or(0);
-    let resources: BTreeSet<&String> = capacity.keys().chain(held.keys()).collect();
-    let device = |resource: &String| {
-        let devices = devices.as_ref()?;
-        Some((devices, *devices.units.get(resource)?))
+    let held_by_pods = |resource: &str| {
+        let counts = [&held.by_requests, &held.by_claims];
+        counts.iter().map(|c| count(c, resource)).sum::<i64>()
     };
+    let requested = |resource: &str| {
+        let Some(devices) = devices else {
+            return pods.all().map(|_| held_by_pods(resource));
+        };
+        if devices.is_unknown {
+            let from_plugin = count(capacity, resource) > 0;
+            return pods
+                .all()
+                .filter(|_| from_plugin)
+                .map(|_| held_by_pods(resource));
+        }
+        let by_claims = count(devices.held.as_ref()?, resource);
+        // Claims also show the GPUs of Pods that could not be read
+        match devices.units.contains_key(resource) && !devices.has_plugin {
+            true => Some(by_claims),
+            false => pods.all().map(|_| {
+                count(&held.by_requests, resource) + by_claims.max(count(&held.by_claims, resource))
+            }),
+        }
+    };
+    let held_names = held.by_requests.iter().chain(&held.by_claims);
+    let held_names = held_names.filter(|(_, count)| **count > 0).map(|(r, _)| r);
+    let resources: BTreeSet<&String> = capacity.keys().chain(held_names).collect();
     resources
         .into_iter()
-        .map(|resource| GpuSlots {
-            resource: resource.clone(),
-            unit: device(resource).map_or_else(|| unit(node, resource), |(_, unit)| unit),
-            capacity: count(capacity, resource),
-            allocatable: count(allocatable, resource),
-            requested: match device(resource) {
-                Some((devices, _)) => devices.held.as_ref().map(|held| count(held, resource)),
-                None => pods.all().map(|_| count(&held, resource)),
-            },
+        .map(|resource| {
+            let device = devices.as_ref().and_then(|d| d.units.get(resource));
+            GpuSlots {
+                resource: resource.clone(),
+                unit: device.copied().unwrap_or_else(|| unit(node, resource)),
+                capacity: count(capacity, resource),
+                allocatable: count(allocatable, resource),
+                requested: requested(resource),
+                is_device: device.is_some(),
+            }
         })
         // Pods keep what they hold after the device plugin is gone
-        .filter(|s| s.capacity > 0 || count(&held, &s.resource) > 0)
+        .filter(|s| s.capacity > 0 || held_by_pods(&s.resource) > 0)
         .collect()
+}
+
+pub(crate) fn has_unknown_devices(node: &ResourceSummary) -> bool {
+    matches!(&node.gpu, Some(GpuFacts::Node { devices: Some(d), .. }) if d.is_unknown)
 }
 
 pub(crate) fn label<'a>(node: &'a ResourceSummary, key: &str) -> Option<&'a str> {
@@ -249,7 +309,10 @@ pub fn build_gpu_overview(
     });
 
     GpuOverview {
-        totals: nodes.map(|nodes| gpu_totals(nodes, pods)),
+        // A node with unknown GPUs makes every sum wrong
+        totals: nodes
+            .filter(|nodes| !nodes.iter().any(has_unknown_devices))
+            .map(|nodes| gpu_totals(nodes, pods)),
         nodes: nodes
             .unwrap_or_default()
             .iter()
@@ -331,7 +394,10 @@ pub fn add_scaling(
                 .contains(&(&w_ref.namespace, (w_ref.kind.as_str(), w_ref.name.as_str())))
     });
     let at_zero = at_zero.filter_map(|workload| {
-        let Some(GpuFacts::Template { requests, server }) = &workload.gpu else {
+        let Some(GpuFacts::Template {
+            requests, server, ..
+        }) = &workload.gpu
+        else {
             return None;
         };
         let scaler = workload_scaler(of_itself(workload)?)?;
@@ -438,6 +504,11 @@ fn gpu_pod(pod: &ResourceSummary, facts: &PodGpuFacts, service: Option<String>) 
         service,
         gpus: gpu_total(&facts.requests),
         requests: facts.requests.clone(),
+        claims: facts
+            .claimed
+            .iter()
+            .map(|(claim, counts)| (claim.clone(), gpu_total(counts)))
+            .collect(),
         devices: facts.devices.clone(),
         ready: is_ready(pod),
         health: shown_health(pod),
@@ -491,8 +562,11 @@ pub fn gpu_summary(
         .iter()
         .filter_map(active_pod);
     let only_pods_show_gpus = nodes.is_none() && active.any(|facts| !facts.requests.is_empty());
-    let has_gpus =
-        !overview.nodes.is_empty() || !overview.waiting.is_empty() || only_pods_show_gpus;
+    let may_have_more = nodes.is_some_and(|nodes| nodes.iter().any(has_unknown_devices));
+    let has_gpus = !overview.nodes.is_empty()
+        || !overview.waiting.is_empty()
+        || only_pods_show_gpus
+        || may_have_more;
     if !has_gpus && services.is_empty() {
         return None;
     }
@@ -502,6 +576,10 @@ pub fn gpu_summary(
             units.push(slot.unit);
         }
     }
+    let waiting = pods.items().unwrap_or_default().iter();
+    let waiting = waiting
+        .filter(|pod| pod.node_name.is_none())
+        .filter_map(|pod| Some((pod, active_pod(pod)?)));
     let ready = overview.workloads.iter();
     let ready = ready.filter(|w| w.health == HealthStatus::Healthy).count();
     Some(GpuSummary {
@@ -510,7 +588,7 @@ pub fn gpu_summary(
         units,
         waiting: pods.items().map(|_| WaitingGpuPods {
             pods: overview.waiting.len(),
-            gpus: overview.waiting.iter().map(|p| p.gpus).sum(),
+            gpus: Held::by(waiting).total(),
         }),
         services: services_complete.then_some(AiServiceCount {
             total: overview.workloads.len(),
@@ -548,7 +626,7 @@ fn describe_node(node: &ResourceSummary, pods: PodsRead<'_>, held: Vec<GpuPod>) 
         status_label: node.status_label.clone(),
         accepts_pods: accepts_pods(node),
         sharing: sharing(node, &slots),
-        uses_dra: devices.is_some(),
+        devices_unknown: devices.is_some_and(|d| d.is_unknown),
         model: model_label(node)
             .map(|p| p.trim_end_matches("-SHARED").replace(['-', '_'], " "))
             .or_else(|| devices?.model.clone()),
@@ -742,7 +820,7 @@ fn summarize_pods(pods: &[(&ResourceSummary, &PodGpuFacts)]) -> WorkloadPods {
     WorkloadPods {
         total: pods.len(),
         ready: pods.iter().filter(|(p, _)| is_ready(p)).count(),
-        gpus: pods.iter().map(|(_, f)| gpu_total(&f.requests)).sum(),
+        gpus: Held::by(pods.iter().copied()).total(),
         nodes,
         runtime_class: pods.iter().find_map(|(_, f)| f.runtime_class.clone()),
         start: pods

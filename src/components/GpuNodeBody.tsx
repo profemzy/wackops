@@ -24,7 +24,7 @@ function HolderTile({
     <button
       type="button"
       className={`gpu-tile held span-${Math.min(pod.gpus, 4)}${pod.ready ? '' : ' not-ready'}`}
-      title={[`${pod.target.namespace}/${pod.target.name}: ${pod.statusLabel}`, describeDevices(pod)].filter(Boolean).join('\n')}
+      title={[`${pod.target.namespace}/${pod.target.name}: ${pod.statusLabel}`, ...describeDevices(pod)].join('\n')}
       onClick={() => onSelect(pod.target)}
     >
       <span className="gpu-tile-name mono">{pod.service ?? pod.target.name}</span>
@@ -58,7 +58,14 @@ export function GpuNodeBody({
 
   return (
     <>
-      {!offered && (
+      {node.devicesUnknown && (
+        <p className="gpu-node-note warning">
+          <TriangleAlert size={13} aria-hidden="true" />
+          A driver for Dynamic Resource Allocation (DRA) may offer more GPUs here. Its ResourceSlices could not be read,
+          or it is just updating them.
+        </p>
+      )}
+      {!offered && !node.devicesUnknown && (
         <p className="gpu-node-note warning">
           <TriangleAlert size={13} aria-hidden="true" />
           This node has a GPU, but Kubernetes does not offer it to new Pods. Check its device plugin or DRA driver,
@@ -99,10 +106,10 @@ export function GpuNodeBody({
                   <span className="gpu-tile-name">{`${amount(lost, slot, node)} not offered to new Pods`}</span>
                   <span className="gpu-tile-sub">
                     <TriangleAlert size={12} aria-hidden="true" />
-                    {slot.requested !== null && slot.requested > slot.allocatable
-                      ? 'Running Pods may still hold some'
-                      : node.usesDra
-                        ? 'A taint keeps new Pods away'
+                    {slot.isDevice
+                      ? 'A taint keeps new Pods away'
+                      : slot.requested !== null && slot.requested > slot.allocatable
+                        ? 'Running Pods may still hold some'
                         : 'Check the device plugin'}
                   </span>
                 </div>

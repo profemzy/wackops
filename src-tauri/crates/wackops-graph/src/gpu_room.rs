@@ -1,7 +1,8 @@
 //! Whether the Pods that a change starts will find free GPUs.
 
 use crate::blast::plural;
-use crate::gpu::{accepts_pods, active_pod};
+use crate::dra::{is_offered, kinds_that_hide_gpus};
+use crate::gpu::{Held, accepts_pods, active_pod, has_unknown_devices};
 use std::collections::HashSet;
 use wackops_domain::{GpuCounts, GpuFacts, ResourceSummary};
 
@@ -9,6 +10,8 @@ use wackops_domain::{GpuCounts, GpuFacts, ResourceSummary};
 #[derive(Debug, Clone, PartialEq)]
 pub struct GpuNeed {
     pub(crate) per_pod: GpuCounts,
+    /// The Pods ask for devices with conditions that WackOps does not evaluate.
+    pub(crate) is_selective: bool,
     /// Pods that stop for good, before others start.
     pub(crate) stopped: HashSet<String>,
     /// Pods that get a new one in their place.
@@ -27,11 +30,22 @@ pub struct GpuNeed {
     pub(crate) old_runs: bool,
 }
 
-/// `None` for lists that could not be read. `pods` are the ones of all namespaces.
+impl GpuNeed {
+    /// Whether the Nodes themselves say that they have the GPUs, as with a device plugin.
+    pub fn is_offered_by(&self, nodes: &[ResourceSummary]) -> bool {
+        self.per_pod
+            .keys()
+            .all(|resource| is_offered(nodes, resource))
+    }
+}
+
+/// `None` for lists that could not be read. `pods` are the ones of all namespaces. `unread_devices`
+/// are the kinds of DRA objects that matter but could not be read.
 pub fn gpu_warning(
     need: &GpuNeed,
     nodes: Option<&[ResourceSummary]>,
     pods: Option<&[ResourceSummary]>,
+    unread_devices: &[String],
 ) -> Option<String> {
     let wanted = describe(&need.per_pod);
     let (Some(nodes), Some(pods)) = (nodes, pods) else {
@@ -39,6 +53,32 @@ pub fn gpu_warning(
             "Each new Pod needs {wanted}. It is unknown if a node has that free, because WackOps could not read all Nodes and Pods."
         ));
     };
+    let warning = known_warning(need, nodes, pods)?;
+    // If a Pod fits on what is known, nothing else matters. Otherwise other GPUs may be free.
+    let kinds = kinds_that_hide_gpus(unread_devices).join(", ");
+    if !kinds.is_empty() {
+        return Some(format!(
+            "Each new Pod needs {wanted}. It is unknown if a node has that free, because WackOps could not read {kinds}."
+        ));
+    }
+    if nodes.iter().any(has_unknown_devices) {
+        return Some(format!(
+            "Each new Pod needs {wanted}. It is unknown if a node has that free, because a Dynamic Resource Allocation (DRA) driver is just updating its list of GPUs."
+        ));
+    }
+    if need.is_selective {
+        return Some(format!(
+            "New Pods may have to wait for {wanted}. They ask for certain devices through Dynamic Resource Allocation (DRA), and WackOps does not check which free devices match."
+        ));
+    }
+    Some(warning)
+}
+
+fn known_warning(
+    need: &GpuNeed,
+    nodes: &[ResourceSummary],
+    pods: &[ResourceSummary],
+) -> Option<String> {
     let (leaving, staying): (Vec<_>, Vec<_>) =
         pods.iter().partition(|pod| pod.relations.terminating);
     if let Some(warning) = warning_among(need, nodes, &staying) {
@@ -186,30 +226,26 @@ impl Room {
             else {
                 return GpuCounts::new();
             };
-            let is_device = |resource: &String| {
-                let devices = devices.as_ref();
-                devices.is_some_and(|d| d.units.contains_key(resource))
-            };
             let mut free = allocatable.clone();
-            // Pods that share a claim hold the same devices
-            let mut devices_in_use = HashSet::new();
             let name = Some(node.resource_ref.name.as_str());
-            let on_node = pods.iter().filter(|p| p.node_name.as_deref() == name);
-            for (pod, facts) in on_node
-                .filter(|p| !gone.contains(&p.resource_ref.uid))
-                .filter_map(|p| Some((p, active_pod(p)?)))
-            {
-                for (resource, count) in &facts.requests {
-                    if !is_device(resource) {
-                        *free.entry(resource.clone()).or_default() -= count;
-                    }
-                }
-                let namespace = &pod.resource_ref.namespace;
-                let held = facts.devices.iter().filter(|d| is_device(&d.resource));
-                devices_in_use.extend(held.map(|d| (namespace, &d.claim, &d.name, &d.resource)));
+            let on_node = pods
+                .iter()
+                .filter(|p| p.node_name.as_deref() == name)
+                .filter_map(|p| Some((*p, active_pod(p)?)));
+            let (leaving, staying): (Vec<_>, Vec<_>) =
+                on_node.partition(|(p, _)| gone.contains(&p.resource_ref.uid));
+            let held = Held::by(staying.into_iter());
+            for (resource, count) in held.by_requests.iter().chain(&held.by_claims) {
+                *free.entry(resource.clone()).or_default() -= count;
             }
-            for (_, _, _, resource) in devices_in_use {
-                *free.entry(resource.clone()).or_default() -= 1;
+            // No new Pod gets these after the old one stops
+            let devices_left = leaving.iter().flat_map(|(_, facts)| &facts.devices);
+            for device in devices_left.filter(|d| d.is_tainted && d.other_pods == 0) {
+                *free.entry(device.resource.clone()).or_default() -= 1;
+            }
+            // Without the claims, a GPU that somebody holds would look free
+            if let Some(devices) = devices.as_ref().filter(|d| d.held.is_none()) {
+                free.retain(|resource, _| !devices.units.contains_key(resource));
             }
             free
         };
