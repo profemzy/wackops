@@ -25,16 +25,15 @@ pub fn scaler_facts(data: &Value, annotations: &BTreeMap<String, String>) -> Sca
     let fully_paused = is_set("paused") || paused_at.is_some();
     let paused_direction = paused_direction.filter(|_| !fully_paused);
     // KEDA also sets the condition if only one direction is paused
-    let paused = match paused_direction {
-        None => fully_paused || status("Paused") == Some("True"),
-        Some(direction) => direction == ScaleDirection::Both,
-    };
+    let paused = paused_direction.is_none() && (fully_paused || status("Paused") == Some("True"));
     let state = if paused {
         ScalerState::Paused
     } else if status("Ready") == Some("False") {
         ScalerState::NotReady
     } else if status("Fallback") == Some("True") {
         ScalerState::Fallback
+    } else if paused_direction == Some(ScaleDirection::Both) {
+        ScalerState::Paused
     } else {
         match status("Active") {
             Some("True") => ScalerState::Active,
@@ -161,6 +160,15 @@ mod tests {
         }
         let both = read(json!({}), &conditions[..2], &[to_in, out]);
         assert_eq!(both.state, ScalerState::Paused);
+
+        // KEDA still has to keep the limits, so a failure matters
+        for (condition, state) in [
+            (("Ready", "False"), ScalerState::NotReady),
+            (("Fallback", "True"), ScalerState::Fallback),
+        ] {
+            let found = read(json!({}), &[condition], &[to_in, out]);
+            assert_eq!((found.state, found.paused_direction), (state, Some(Both)));
+        }
     }
 
     #[test]
