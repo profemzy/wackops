@@ -1,5 +1,6 @@
 import type {
   GpuNode,
+  GpuPod,
   GpuQueue,
   GpuSharing,
   GpuSlots,
@@ -133,7 +134,7 @@ export function listRequests(requests: Record<string, number>): string {
 }
 
 /** What a Pod holds on this node, such as "2 GPUs". */
-export function describeRequests(requests: Record<string, number>, node: GpuNode): string {
+function describeRequests(requests: Record<string, number>, node: GpuNode): string {
   return Object.entries(requests)
     .map(([resource, count]) => {
       const unit = node.slots.find((s) => s.resource === resource)?.unit ?? 'gpu';
@@ -142,10 +143,33 @@ export function describeRequests(requests: Record<string, number>, node: GpuNode
     .join(' + ');
 }
 
+/** Two Pods with the same claim hold the same GPU, and the node counts it once. */
+export function sharesDevice(pod: GpuPod): boolean {
+  return pod.devices.some((device) => device.otherPods > 0);
+}
+
+/** What a Pod holds, short enough for its tile. */
+export function describeTile(pod: GpuPod, node: GpuNode): string {
+  return `${describeRequests(pod.requests, node)}${sharesDevice(pod) ? ', shared' : ''}`;
+}
+
+const DEVICES_SHOWN = 8;
+
+/** The devices that DRA gave to a Pod, and who else has them. */
+export function describeDevices(pod: GpuPod): string | null {
+  if (pod.devices.length === 0) return null;
+  const more = pod.devices.length - DEVICES_SHOWN;
+  const names = pod.devices.slice(0, DEVICES_SHOWN).map(({ name, otherPods }) =>
+    otherPods > 0 ? `${name} (shared with ${plural(otherPods, 'other Pod')})` : name,
+  );
+  return `${names.join(', ')}${more > 0 ? ` and ${more} more` : ''}`;
+}
+
 /** `nvidia.com/mig-1g.10gb` is a 1g.10gb partition. Other names say nothing about the size. */
 export function partitionName(slot: GpuSlots): string | null {
   const name = slot.resource.split('/')[1] ?? '';
-  return slot.unit === 'partition' && name !== 'gpu' ? name.replace(/^mig-/, '') : null;
+  const saysNothing = name === 'gpu' || name === 'partition';
+  return slot.unit === 'partition' && !saysNothing ? name.replace(/^mig-/, '') : null;
 }
 
 /** The NVIDIA device plugin can rename what several Pods share, also partitions. */
@@ -167,7 +191,7 @@ export function describeHeld(requests: Record<string, number>, node: GpuNode): s
 /** The node reports the memory of a whole GPU, unless it offers every partition as if it were a GPU. */
 export function describeHeldHardware(requests: Record<string, number>, node: GpuNode): string[] {
   const held = node.slots.filter((s) => s.resource in requests);
-  const isPart = held.some((s) => s.unit === 'share' || partitionName(s) !== null);
+  const isPart = held.some((s) => s.unit === 'share' || (s.unit === 'partition' && !s.resource.endsWith('/gpu')));
   // What AMD reports for its partitions is not known
   const memory = held.some((s) => s.resource.startsWith('amd.com/') && partitionName(s) !== null)
     ? null

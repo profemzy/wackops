@@ -1,12 +1,14 @@
 import type { ReactNode } from 'react';
 import { TriangleAlert } from 'lucide-react';
 import { HealthBadge } from '@/components/StatusBadge';
-import { SHARING, describeRequests, partitionName, plural, sum } from '@/components/gpuText';
+import { SHARING, UNIT_NOUN, describeDevices, describeTile, partitionName, plural, sum } from '@/components/gpuText';
 import type { GpuNode, GpuPod, GpuSlots, ResourceRef } from '@/types/ipc';
 
-function slotUnit(slot: GpuSlots): string {
+/** A node with one kind of GPU needs only the number. */
+function amount(count: number, slot: GpuSlots, node: GpuNode): string {
   const name = partitionName(slot);
-  return name ? ` × ${name}` : '';
+  if (name) return `${count} × ${name}`;
+  return node.slots.length > 1 ? plural(count, UNIT_NOUN[slot.unit]) : `${count}`;
 }
 
 function HolderTile({
@@ -22,7 +24,7 @@ function HolderTile({
     <button
       type="button"
       className={`gpu-tile held span-${Math.min(pod.gpus, 4)}${pod.ready ? '' : ' not-ready'}`}
-      title={`${pod.target.namespace}/${pod.target.name}: ${pod.statusLabel}`}
+      title={[`${pod.target.namespace}/${pod.target.name}: ${pod.statusLabel}`, describeDevices(pod)].filter(Boolean).join('\n')}
       onClick={() => onSelect(pod.target)}
     >
       <span className="gpu-tile-name mono">{pod.service ?? pod.target.name}</span>
@@ -59,23 +61,22 @@ export function GpuNodeBody({
       {!offered && (
         <p className="gpu-node-note warning">
           <TriangleAlert size={13} aria-hidden="true" />
-          This node has a GPU, but Kubernetes does not offer it to new Pods. Check the device plugin, unless this
-          cluster assigns GPUs in another way, such as DRA or passthrough to virtual machines.
+          This node has a GPU, but Kubernetes does not offer it to new Pods. Check its device plugin or DRA driver,
+          unless the GPU goes to virtual machines.
         </p>
       )}
       {(offered || node.pods.length > 0) && (
         <div className="gpu-tiles">
           {node.pods.map((pod) => (
-            <HolderTile key={pod.target.uid} pod={pod} held={describeRequests(pod.requests, node)} onSelect={onSelect} />
+            <HolderTile key={pod.target.uid} pod={pod} held={describeTile(pod, node)} onSelect={onSelect} />
           ))}
           {node.slots.map((slot) => {
-            const unit = slotUnit(slot);
             const free = slot.requested === null ? null : slot.allocatable - slot.requested;
             const lost = slot.capacity - slot.allocatable;
             return [
               free === null && slot.allocatable === 0 ? null : free === null ? (
                 <div key={`${slot.resource}-unknown`} className="gpu-tile free span-2">
-                  <span className="gpu-tile-name">{`${slot.allocatable}${unit} in total`}</span>
+                  <span className="gpu-tile-name">{`${amount(slot.allocatable, slot, node)} in total`}</span>
                   <span className="gpu-tile-sub">Use by other Pods is unknown</span>
                 </div>
               ) : free > 0 ? (
@@ -83,7 +84,7 @@ export function GpuNodeBody({
                   key={`${slot.resource}-free`}
                   className={`gpu-tile free span-${Math.min(free, 4)}`}
                 >
-                  <span className="gpu-tile-name">{`${free}${unit} free`}</span>
+                  <span className="gpu-tile-name">{`${amount(free, slot, node)} free`}</span>
                   <span className="gpu-tile-sub">
                     {node.acceptsPods
                       ? 'Available to Pods'
@@ -95,12 +96,14 @@ export function GpuNodeBody({
               ) : null,
               lost > 0 ? (
                 <div key={`${slot.resource}-lost`} className="gpu-tile lost span-2">
-                  <span className="gpu-tile-name">{`${lost}${unit} not offered to new Pods`}</span>
+                  <span className="gpu-tile-name">{`${amount(lost, slot, node)} not offered to new Pods`}</span>
                   <span className="gpu-tile-sub">
                     <TriangleAlert size={12} aria-hidden="true" />
                     {slot.requested !== null && slot.requested > slot.allocatable
                       ? 'Running Pods may still hold some'
-                      : 'Check the device plugin'}
+                      : node.usesDra
+                        ? 'A taint keeps new Pods away'
+                        : 'Check the device plugin'}
                   </span>
                 </div>
               ) : null,

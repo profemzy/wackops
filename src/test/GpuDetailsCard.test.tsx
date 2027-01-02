@@ -97,6 +97,33 @@ describe('GPU card in the details', () => {
     expect(await screen.findByText(/Other Pods can use this too/)).toBeInTheDocument();
   });
 
+  it('names the claim and the devices that DRA gave to a Pod', async () => {
+    const device = (name: string, otherPods: number) => ({ name, resource: 'nvidia.com/gpu', claim: 'chat-gpus', otherPods });
+    const pod = podDetails({
+      pod: gpuPod('chat-0', { gpus: 2, requests: { 'nvidia.com/gpu': 2 }, devices: [device('gpu-0', 2), device('gpu-3', 2)] }),
+    });
+    show(ref('Pod', 'chat-0'), { ...nothing, node: gpuNode({ usesDra: true, sharing: null }), pod }, [reading()]);
+    const card = await loadedCard();
+    expect(card).toHaveTextContent('2 GPUs · NVIDIA A100');
+    expect(card).toHaveTextContent('Claimchat-gpus');
+    expect(card).toHaveTextContent('Devicesgpu-0 (shared with 2 other Pods), gpu-3 (shared with 2 other Pods)');
+    expect(card).not.toHaveTextContent('Not reported');
+    expect(await screen.findByText(/Other Pods can use this too/)).toBeInTheDocument();
+  });
+
+  it('says what it could not read instead of hiding that a Pod may have a GPU', async () => {
+    show(ref('Pod', 'chat-0'), { ...nothing, unread: [{ resource: 'ResourceClaims', error: forbidden }] });
+    expect(await screen.findByText('ResourceClaims could not be read. access is forbidden')).toBeInTheDocument();
+  });
+
+  it('gives the memory of the whole GPU for a DRA partition of an unknown size', async () => {
+    const resource = 'gpu.example.com/partition';
+    const slot = { resource, unit: 'partition' as const, capacity: 8, allocatable: 8, requested: null };
+    const pod = podDetails({ pod: gpuPod('chat-0', { requests: { [resource]: 1 } }) });
+    show(ref('Pod', 'chat-0'), { ...nothing, node: gpuNode({ usesDra: true, sharing: null, slots: [slot] }), pod });
+    expect(await loadedCard()).toHaveTextContent('1 partition · NVIDIA A10024 GiB memory per whole GPU');
+  });
+
   it('names the partition of a Pod, and warns if its node no longer offers it', async () => {
     const requests = { 'nvidia.com/mig-1g.10gb': 1 };
     const slot = { resource: 'nvidia.com/mig-1g.10gb', unit: 'partition' as const, capacity: 7, allocatable: 0, requested: null };

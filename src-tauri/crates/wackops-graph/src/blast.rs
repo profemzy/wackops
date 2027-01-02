@@ -1098,6 +1098,7 @@ mod tests {
         node.gpu = Some(GpuFacts::Node {
             capacity: gpus.clone(),
             allocatable: gpus,
+            devices: None,
         });
         node.status_label = status.into();
         node

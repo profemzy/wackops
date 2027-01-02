@@ -139,7 +139,7 @@ impl Cluster<'_> {
             text: mut cause,
             mut guidance,
             gpus_are_taken,
-        } = self.why_blocked(&waiting.requests);
+        } = self.why_blocked(facts);
         let mut severity = FindingSeverity::Critical;
         if let Some(old) = self.older_pod_in_the_way(pod).filter(|_| gpus_are_taken) {
             severity = FindingSeverity::Warning;
@@ -157,7 +157,14 @@ impl Cluster<'_> {
         ))
     }
 
-    fn why_blocked(&self, requests: &GpuCounts) -> Cause {
+    fn why_blocked(
+        &self,
+        PodGpuFacts {
+            requests,
+            is_selective,
+            ..
+        }: &PodGpuFacts,
+    ) -> Cause {
         let read = "Read the message of the scheduler. Taints, node labels, memory and CPU are common reasons.";
         if !self.nodes_read {
             return Cause::new("WackOps could not read which GPUs the nodes have.", read);
@@ -166,6 +173,12 @@ impl Cluster<'_> {
             return Cause::new(
                 "What WackOps knows about the GPUs is from an earlier read, so it is not known if some are free now.",
                 "Restore the connection to the cluster, then analyze again.",
+            );
+        }
+        if *is_selective {
+            return Cause::new(
+                "It asks for certain devices through Dynamic Resource Allocation (DRA). WackOps does not check which devices match.",
+                "Read the message of the scheduler. Then compare the ResourceClaim of the Pod and its DeviceClass with the devices in the ResourceSlices.",
             );
         }
         for (resource, wanted) in requests {
@@ -255,7 +268,7 @@ impl Cluster<'_> {
                 let (name, resource) = (&node.target.name, &slot.resource);
                 evidence(
                     &format!("Node {name}"),
-                    "status.allocatable",
+                    counted_in(node),
                     format!(
                         "{requested} of {} x {resource} in use{held}",
                         slot.allocatable
@@ -266,7 +279,7 @@ impl Cluster<'_> {
         if more > 0 {
             found.push(evidence(
                 "Nodes",
-                "status.allocatable",
+                "GPUs in use",
                 format!("{more} more not shown"),
             ));
         }
@@ -489,6 +502,7 @@ impl Cluster<'_> {
         let Some(GpuFacts::Node {
             capacity,
             allocatable,
+            ..
         }) = &object.gpu
         else {
             return Vec::new();
@@ -541,7 +555,7 @@ impl Cluster<'_> {
             }
             let mut facts = vec![evidence(
                 "Node status",
-                "status.allocatable",
+                counted_in(node),
                 match count(capacity) {
                     0 => "The node reports no GPUs.".into(),
                     all => format!("0 of {all} usable"),
@@ -563,7 +577,14 @@ impl Cluster<'_> {
                 "New Pods cannot get a GPU here. Pods that already run keep theirs.".into(),
                 object,
                 facts,
-                "Check the device plugin and the GPU driver on this node. If GPUs are handed out by Dynamic Resource Allocation instead, this is expected.",
+                match node.uses_dra {
+                    true => {
+                        "All its GPUs have a taint that keeps new Pods away. Read the taints in its ResourceSlices, and the DeviceTaintRules of the cluster."
+                    }
+                    false => {
+                        "Check the device plugin and the GPU driver on this node. If this cluster should use Dynamic Resource Allocation (DRA), check its DRA driver."
+                    }
+                },
             )];
         }
 
@@ -584,10 +605,16 @@ impl Cluster<'_> {
                 object,
                 vec![evidence(
                     "Node status",
-                    "status.allocatable / status.capacity",
+                    match node.uses_dra {
+                        true => counted_in(node),
+                        false => "status.allocatable / status.capacity",
+                    },
                     unusable.join(", "),
                 )],
-                "The device plugin takes unhealthy GPUs out of use. Open its logs, and look for driver errors (XID) in the system log of the node. While GPU partitions are changed, this can be normal for some minutes.",
+                match node.uses_dra {
+                    true => "These GPUs have a taint that keeps new Pods away. The DRA driver sets one on unhealthy GPUs. Read the taints in the ResourceSlices of the node, and the DeviceTaintRules of the cluster.",
+                    false => "The device plugin takes unhealthy GPUs out of use. Open its logs, and look for driver errors (XID) in the system log of the node. While GPU partitions are changed, this can be normal for some minutes.",
+                },
             ));
         }
         for ((part, pod), state) in broken.iter().zip(software) {
@@ -610,6 +637,14 @@ impl Cluster<'_> {
             let target = &s.resource_ref;
             format!(" It belongs to {} {}.", target.kind, target.name)
         })
+    }
+}
+
+/// Where Kubernetes keeps the number of GPUs of a node.
+fn counted_in(node: &GpuNode) -> &'static str {
+    match node.uses_dra {
+        true => "ResourceSlices",
+        false => "status.allocatable",
     }
 }
 

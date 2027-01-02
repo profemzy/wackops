@@ -221,10 +221,20 @@ impl WackOpsEngine {
         if keeps_gpus && let Some(need) = gpu_need(target, change, &all) {
             // A GPU can be held from any namespace
             let scopes = (NamespaceScope::ClusterScoped, NamespaceScope::AllNamespaces);
-            let (nodes, pods) = tokio::join!(
+            let (mut nodes, mut pods, slices) = tokio::join!(
                 self.list_related(context_id, "", "nodes", &scopes.0),
                 self.list_related(context_id, "", "pods", &scopes.1),
+                self.read_slices(context_id),
             );
+            let node_list = nodes.as_deref_mut().unwrap_or_default();
+            let pod_list = pods.as_deref_mut().unwrap_or_default();
+            let unread_devices = self
+                .add_devices(context_id, slices, node_list, pod_list)
+                .await;
+            // Without these, a GPU that somebody holds would look free
+            if !unread_devices.is_empty() {
+                nodes = None;
+            }
             result.warnings = gpu_warning(&need, nodes.as_deref(), pods.as_deref())
                 .into_iter()
                 .collect();

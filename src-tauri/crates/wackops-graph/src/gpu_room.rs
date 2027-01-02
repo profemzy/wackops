@@ -178,19 +178,38 @@ struct Room(Vec<GpuCounts>);
 impl Room {
     fn new(nodes: &[ResourceSummary], pods: &[&ResourceSummary], gone: &HashSet<String>) -> Self {
         let free_on = |node: &ResourceSummary| {
-            let Some(GpuFacts::Node { allocatable, .. }) = &node.gpu else {
+            let Some(GpuFacts::Node {
+                allocatable,
+                devices,
+                ..
+            }) = &node.gpu
+            else {
                 return GpuCounts::new();
             };
+            let is_device = |resource: &String| {
+                let devices = devices.as_ref();
+                devices.is_some_and(|d| d.units.contains_key(resource))
+            };
             let mut free = allocatable.clone();
+            // Pods that share a claim hold the same devices
+            let mut devices_in_use = HashSet::new();
             let name = Some(node.resource_ref.name.as_str());
             let on_node = pods.iter().filter(|p| p.node_name.as_deref() == name);
-            for facts in on_node
+            for (pod, facts) in on_node
                 .filter(|p| !gone.contains(&p.resource_ref.uid))
-                .filter_map(|p| active_pod(p))
+                .filter_map(|p| Some((p, active_pod(p)?)))
             {
                 for (resource, count) in &facts.requests {
-                    *free.entry(resource.clone()).or_default() -= count;
+                    if !is_device(resource) {
+                        *free.entry(resource.clone()).or_default() -= count;
+                    }
                 }
+                let namespace = &pod.resource_ref.namespace;
+                let held = facts.devices.iter().filter(|d| is_device(&d.resource));
+                devices_in_use.extend(held.map(|d| (namespace, &d.claim, &d.name, &d.resource)));
+            }
+            for (_, _, _, resource) in devices_in_use {
+                *free.entry(resource.clone()).or_default() -= 1;
             }
             free
         };

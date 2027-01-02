@@ -47,7 +47,7 @@ const MODEL_LABELS: [&str; 4] = [
 
 /// Names of the DaemonSets that make GPUs usable, and what each one does. The first match counts:
 /// the chart of the NVIDIA device plugin puts its own name in front of the other names.
-const PLATFORM_ROLES: [(&str, &str); 11] = [
+const PLATFORM_ROLES: [(&str, &str); 16] = [
     ("gpu-feature-discovery", "Feature discovery"),
     ("mps-control-daemon", "MPS"),
     ("nvidia-device-plugin", "Device plugin"),
@@ -55,6 +55,11 @@ const PLATFORM_ROLES: [(&str, &str); 11] = [
     ("amdgpu-device-plugin", "Device plugin"),
     ("amd-gpu-device-plugin", "Device plugin"),
     ("intel-gpu-plugin", "Device plugin"),
+    ("nvidia-dra-driver", "DRA driver"),
+    ("dra-driver-nvidia-gpu", "DRA driver"),
+    ("gpu-dra-driver", "DRA driver"),
+    ("intel-gpu-resource-driver", "DRA driver"),
+    ("dra-example-driver", "DRA driver"),
     ("nvidia-driver", "Driver"),
     ("nvidia-container-toolkit", "Container toolkit"),
     ("nvidia-dcgm-exporter", "Metrics exporter"),
@@ -113,6 +118,7 @@ fn node_slots(node: &ResourceSummary, pods: PodsRead<'_>) -> Vec<GpuSlots> {
     let Some(GpuFacts::Node {
         capacity,
         allocatable,
+        devices,
     }) = &node.gpu
     else {
         return Vec::new();
@@ -125,14 +131,21 @@ fn node_slots(node: &ResourceSummary, pods: PodsRead<'_>) -> Vec<GpuSlots> {
     }
     let count = |counts: &GpuCounts, resource: &str| counts.get(resource).copied().unwrap_or(0);
     let resources: BTreeSet<&String> = capacity.keys().chain(held.keys()).collect();
+    let device = |resource: &String| {
+        let devices = devices.as_ref()?;
+        Some((devices, *devices.units.get(resource)?))
+    };
     resources
         .into_iter()
         .map(|resource| GpuSlots {
             resource: resource.clone(),
-            unit: unit(node, resource),
+            unit: device(resource).map_or_else(|| unit(node, resource), |(_, unit)| unit),
             capacity: count(capacity, resource),
             allocatable: count(allocatable, resource),
-            requested: pods.all().map(|_| count(&held, resource)),
+            requested: match device(resource) {
+                Some((devices, _)) => devices.held.as_ref().map(|held| count(held, resource)),
+                None => pods.all().map(|_| count(&held, resource)),
+            },
         })
         // Pods keep what they hold after the device plugin is gone
         .filter(|s| s.capacity > 0 || count(&held, &s.resource) > 0)
@@ -182,13 +195,12 @@ fn gpu_totals(nodes: &[ResourceSummary], pods: PodsRead<'_>) -> GpuTotals {
             .filter(move |s| (s.unit == GpuUnit::Gpu) == whole)
             .map(|s| (s.allocatable - s.requested.unwrap_or(0)).max(0))
     };
+    let requested: Option<i64> = pods.all().and_then(|_| slots().map(|s| s.requested).sum());
     GpuTotals {
         allocatable: slots().map(|s| s.allocatable).sum(),
-        requested: pods
-            .all()
-            .map(|_| slots().filter_map(|s| s.requested).sum()),
-        largest_free: pods.all().map(|_| free(true).max().unwrap_or(0)),
-        free_shares: pods.all().map(|_| free(false).sum()),
+        requested,
+        largest_free: requested.map(|_| free(true).max().unwrap_or(0)),
+        free_shares: requested.map(|_| free(false).sum()),
     }
 }
 
@@ -426,6 +438,7 @@ fn gpu_pod(pod: &ResourceSummary, facts: &PodGpuFacts, service: Option<String>) 
         service,
         gpus: gpu_total(&facts.requests),
         requests: facts.requests.clone(),
+        devices: facts.devices.clone(),
         ready: is_ready(pod),
         health: shown_health(pod),
         status_label: pod.status_label.clone(),
@@ -437,9 +450,11 @@ fn is_gpu_or_ai_pod(facts: &PodGpuFacts) -> bool {
     !facts.requests.is_empty() || facts.server.is_some()
 }
 
-/// Whether a Node has GPUs, or a Pod uses them or runs an AI server.
+/// Whether a Node has GPUs, or a Pod uses them, runs an AI server or has a claim that can be for a GPU.
 pub fn uses_gpu(object: &ResourceSummary) -> bool {
-    is_gpu_node(object, PodsRead::Unread) || active_pod(object).is_some_and(is_gpu_or_ai_pod)
+    is_gpu_node(object, PodsRead::Unread)
+        || active_pod(object)
+            .is_some_and(|facts| is_gpu_or_ai_pod(facts) || !facts.claims.is_empty())
 }
 
 /// One node as in the overview. `pods` are the ones on this node.
@@ -508,6 +523,10 @@ fn describe_node(node: &ResourceSummary, pods: PodsRead<'_>, held: Vec<GpuPod>) 
     let text = |key: &str| label(node, key).map(String::from);
     let number = |key: &str| label(node, key)?.parse::<i64>().ok();
     let slots = node_slots(node, pods);
+    let devices = match &node.gpu {
+        Some(GpuFacts::Node { devices, .. }) => devices.as_ref(),
+        _ => None,
+    };
     // GKE reports only how many Pods share one GPU
     let gke_gpu_count = || {
         let per_gpu =
@@ -518,7 +537,10 @@ fn describe_node(node: &ResourceSummary, pods: PodsRead<'_>, held: Vec<GpuPod>) 
     let gpu_count = if offers_partitions_as_gpus(node) {
         None
     } else {
-        number("nvidia.com/gpu.count").or_else(gke_gpu_count)
+        devices
+            .and_then(|d| d.gpu_count)
+            .or_else(|| number("nvidia.com/gpu.count"))
+            .or_else(gke_gpu_count)
     };
     GpuNode {
         target: node.resource_ref.clone(),
@@ -526,14 +548,21 @@ fn describe_node(node: &ResourceSummary, pods: PodsRead<'_>, held: Vec<GpuPod>) 
         status_label: node.status_label.clone(),
         accepts_pods: accepts_pods(node),
         sharing: sharing(node, &slots),
-        model: model_label(node).map(|p| p.trim_end_matches("-SHARED").replace(['-', '_'], " ")),
+        uses_dra: devices.is_some(),
+        model: model_label(node)
+            .map(|p| p.trim_end_matches("-SHARED").replace(['-', '_'], " "))
+            .or_else(|| devices?.model.clone()),
         family: text("nvidia.com/gpu.family").or_else(|| text("amd.com/gpu.family")),
-        memory_mib: number("nvidia.com/gpu.memory").or_else(|| {
-            let gib = label(node, "amd.com/gpu.vram")?;
-            Some(gib.trim_end_matches('G').parse::<i64>().ok()? * 1024)
-        }),
-        driver_version: text("nvidia.com/cuda.driver-version.full"),
-        cuda_version: text("nvidia.com/cuda.runtime-version.full"),
+        memory_mib: number("nvidia.com/gpu.memory")
+            .or_else(|| {
+                let gib = label(node, "amd.com/gpu.vram")?;
+                Some(gib.trim_end_matches('G').parse::<i64>().ok()? * 1024)
+            })
+            .or_else(|| devices?.memory_mib),
+        driver_version: text("nvidia.com/cuda.driver-version.full")
+            .or_else(|| devices?.driver_version.clone()),
+        cuda_version: text("nvidia.com/cuda.runtime-version.full")
+            .or_else(|| devices?.cuda_version.clone()),
         gpu_count,
         slots,
         pods: held,
@@ -544,7 +573,7 @@ fn describe_node(node: &ResourceSummary, pods: PodsRead<'_>, held: Vec<GpuPod>) 
 fn sharing(node: &ResourceSummary, slots: &[GpuSlots]) -> Option<GpuSharing> {
     if slots
         .iter()
-        .any(|s| s.unit == GpuUnit::Partition && s.resource.starts_with("nvidia.com/"))
+        .any(|s| s.unit == GpuUnit::Partition && s.resource.contains("nvidia.com/"))
     {
         return Some(GpuSharing::Mig);
     }

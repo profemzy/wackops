@@ -501,7 +501,48 @@ describe('GPU & AI view', () => {
     expect(await card('GPUs in use')).toHaveTextContent('1 / 0Held, but no longer offered to new Pods');
     const node = within(screen.getByRole('region', { name: 'GPU node gpu-1' }));
     expect(node.getByText('trainer')).toBeInTheDocument();
-    expect(node.getByText(/Check the device plugin/)).toBeInTheDocument();
+    expect(node.getByText(/Check its device plugin or DRA driver/)).toBeInTheDocument();
+  });
+
+  it('says what is free on a node with whole and split GPUs', async () => {
+    show({
+      ...empty,
+      nodes: [
+        gpuNode({
+          usesDra: true,
+          slots: [
+            { resource: 'gpu.example.com/partition', unit: 'partition', capacity: 8, allocatable: 8, requested: 2 },
+            { resource: 'nvidia.com/gpu', unit: 'gpu', capacity: 2, allocatable: 2, requested: 1 },
+          ],
+        }),
+      ],
+    });
+    const node = within(await screen.findByRole('region', { name: 'GPU node gpu-1' }));
+    expect(node.getByText('6 partitions free')).toBeInTheDocument();
+    expect(node.getByText('1 GPU free')).toBeInTheDocument();
+  });
+
+  it('shows a GPU that two Pods share through DRA once, and names it', async () => {
+    const shared = (otherPods: number) => [{ name: 'gpu-0', resource: 'nvidia.com/gpu', claim: 'both', otherPods }];
+    show({
+      ...empty,
+      totals: { allocatable: 3, requested: 1, largestFree: 2, freeShares: 0 },
+      nodes: [
+        gpuNode({
+          usesDra: true,
+          sharing: null,
+          slots: [{ resource: 'nvidia.com/gpu', unit: 'gpu', capacity: 4, allocatable: 3, requested: 1 }],
+          pods: [gpuPod('chat-a', { devices: shared(1) }), gpuPod('chat-b', { devices: shared(1) })],
+        }),
+      ],
+    });
+    expect(await card('GPUs in use')).toHaveTextContent('1 / 3Up to 2 free on one node');
+    const node = within(screen.getByRole('region', { name: 'GPU node gpu-1' }));
+    const tile = node.getByRole('button', { name: /chat-a/ });
+    expect(tile).toHaveTextContent('1 GPU, shared');
+    expect(tile.title).toContain('gpu-0 (shared with 1 other Pod)');
+    expect(node.getByText('2 free')).toBeInTheDocument();
+    expect(node.getByText('A taint keeps new Pods away')).toBeInTheDocument();
   });
 });
 

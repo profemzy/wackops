@@ -1,3 +1,4 @@
+use crate::dra::device_object;
 use crate::gpu::{condition, node_facts, pod_facts, service_facts, template_facts};
 use crate::keda::{scaler_facts, scaler_status};
 use crate::kueue::{cluster_queue, local_queue, workload};
@@ -1039,6 +1040,9 @@ pub fn project_dynamic_object(
                 _ => local_queue(data),
             };
             (status_label, health, gpu) = (label.to_string(), state_health, facts);
+        }
+        _ if api_version.starts_with("resource.k8s.io/") => {
+            (status_label, health, gpu) = device_object(&kind, data);
         }
         "ScaledObject" if api_version.starts_with("keda.sh/") => {
             let facts = scaler_facts(data, &annotations);

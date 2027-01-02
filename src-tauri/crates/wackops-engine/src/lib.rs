@@ -1189,7 +1189,8 @@ impl WackOpsEngine {
                 generation,
                 scope,
                 ResourceDetail {
-                    uses_gpu: uses_gpu(&detail.summary),
+                    uses_gpu: uses_gpu(&detail.summary)
+                        || self.has_devices(&detail.summary.resource_ref).await,
                     ..detail
                 },
                 start.elapsed().as_millis() as u64,
@@ -2959,7 +2960,7 @@ impl WackOpsEngine {
     ) -> HomeOverview {
         let (
             gpu_faults,
-            nodes_res,
+            mut nodes_res,
             mut pods_res,
             deps_res,
             sts_res,
@@ -2967,7 +2968,8 @@ impl WackOpsEngine {
             cj_res,
             jobs_res,
             events_res,
-            ai_services,
+            mut ai_services,
+            slices,
         ) = tokio::join!(
             self.gpu_faults(context_id),
             self.list_resources(
@@ -3003,6 +3005,7 @@ impl WackOpsEngine {
             self.list_resources(context_id, generation, "jobs", Some("batch/v1"), scope),
             self.list_events_scoped(context_id, generation, scope),
             self.known_ai_services(context_id, scope),
+            self.read_slices(context_id),
         );
 
         let (ctx_name, is_demo, k8s_ver, conn_state, last_contact, ctx_err) = self
@@ -3149,6 +3152,14 @@ impl WackOpsEngine {
             .or(deps_res.last_success_at)
             .or(last_contact);
 
+        let unread_devices = self
+            .add_devices(
+                context_id,
+                slices,
+                nodes_res.data.as_deref_mut().unwrap_or_default(),
+                pods_res.data.as_deref_mut().unwrap_or_default(),
+            )
+            .await;
         let gpus = {
             let (services, unread_services) = &ai_services;
             let nodes = nodes_res.data.as_deref();
@@ -3165,6 +3176,7 @@ impl WackOpsEngine {
                 unread_services.is_empty(),
             )
         };
+        ai_services.1.extend(unread_devices);
 
         let (findings, unread) = find_incidents(
             &mut pods_res,
@@ -3424,7 +3436,7 @@ impl WackOpsEngine {
         scope: &NamespaceScope,
     ) -> ScopedResponse<IncidentReport> {
         let start = Instant::now();
-        let (gpu_faults, nodes, mut pods, deps, jobs, events, services) = tokio::join!(
+        let (gpu_faults, mut nodes, mut pods, deps, jobs, events, mut services, slices) = tokio::join!(
             self.gpu_faults(context_id),
             self.list_resources(
                 context_id,
@@ -3444,8 +3456,18 @@ impl WackOpsEngine {
             self.list_resources(context_id, generation, "jobs", Some("batch/v1"), scope),
             self.list_events_scoped(context_id, generation, scope),
             self.known_ai_services(context_id, scope),
+            self.read_slices(context_id),
         );
 
+        let unread_devices = self
+            .add_devices(
+                context_id,
+                slices,
+                nodes.data.as_deref_mut().unwrap_or_default(),
+                pods.data.as_deref_mut().unwrap_or_default(),
+            )
+            .await;
+        services.1.extend(unread_devices);
         let (findings, unread) =
             find_incidents(&mut pods, nodes, deps, jobs, &events, services, gpu_faults);
         let report = findings.map(|findings| IncidentReport { findings, unread });

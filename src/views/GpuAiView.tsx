@@ -366,8 +366,8 @@ export function GpuAiView({
           <h2>Kubernetes reports no GPUs</h2>
           <p>
             No node offers a GPU, no Pod asks for one, and there are no known AI services or servers in{' '}
-            {scopeLabel(scope)}. If a node does have a GPU, install the device plugin of its vendor so that
-            Kubernetes can see it.
+            {scopeLabel(scope)}. If a node does have a GPU, install the device plugin or the DRA driver of its
+            vendor so that Kubernetes can see it.
           </p>
           <div className="toolbar-row" style={{ marginTop: 6 }}>
             <button type="button" className="btn" onClick={() => onNavigate('nodes')}>

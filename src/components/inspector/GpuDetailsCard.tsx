@@ -6,11 +6,13 @@ import { GpuNodeBody } from '@/components/GpuNodeBody';
 import { StartTimeline } from '@/components/GpuStartTimeline';
 import {
   SHARING,
+  describeDevices,
   describeHeld,
   describeHeldHardware,
   describeNode,
   isSharedSlot,
   listRequests,
+  sharesDevice,
 } from '@/components/gpuText';
 import { useGpuLive } from '@/components/useGpuLive';
 import type { Generation, GpuDetails, GpuNode, GpuPod, GpuPodDetails, ResourceDetail, ResourceRef } from '@/types/ipc';
@@ -46,7 +48,7 @@ export function GpuDetailsCard({ detail, generation, onSelect }: GpuDetailsCardP
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [detail]);
 
-  if (gpu && !gpu.node && !gpu.pod) return null;
+  if (gpu && !gpu.node && !gpu.pod && gpu.unread.length === 0) return null;
   const isAiOnly = gpu?.pod?.pod.gpus === 0;
   return (
     <section className="card gpu-node" style={{ padding: 12 }} aria-label={isAiOnly ? 'AI server' : 'GPU'}>
@@ -93,7 +95,7 @@ function Live({ node, pod, generation }: { node: GpuNode; pod?: GpuPod; generati
         node={node.target.name}
         live={live}
         pod={pod && `${pod.target.namespace}/${pod.target.name}`}
-        isShared={pod && node.slots.some((s) => isSharedSlot(s) && s.resource in pod.requests)}
+        isShared={pod && (sharesDevice(pod) || node.slots.some((s) => isSharedSlot(s) && s.resource in pod.requests))}
       />
       <div className="gpu-details-live">
         <LiveSwitch live={live} onTurn={(on) => void turn(on)} />
@@ -141,7 +143,15 @@ function PodGpus({
         {node.target.name}
       </button>,
     ]);
-    facts.push(['Sharing', node.sharing ? SHARING[node.sharing].label : 'Not reported']);
+    if (node.sharing || !node.usesDra) {
+      facts.push(['Sharing', node.sharing ? SHARING[node.sharing].label : 'Not reported']);
+    }
+  }
+  const devices = describeDevices(pod);
+  if (devices) {
+    const claims = [...new Set(pod.devices.map((d) => d.claim))];
+    facts.push([claims.length > 1 ? 'Claims' : 'Claim', <span key="claims" className="mono">{claims.join(', ')}</span>]);
+    facts.push([pod.devices.length > 1 ? 'Devices' : 'Device', <span key="devices" className="mono">{devices}</span>]);
   }
   if (server) facts.push(['AI server', server]);
   if (pod.service) facts.push(['AI service', <span key="service" className="mono">{pod.service}</span>]);
@@ -160,7 +170,7 @@ function PodGpus({
         <p className="gpu-node-note warning">
           <TriangleAlert size={13} aria-hidden="true" />
           Its node does not offer this to new Pods any more. The Pod keeps it, but may not get it back after a restart.
-          Check the device plugin.
+          {node.usesDra ? 'A taint keeps new Pods away.' : 'Check the device plugin.'}
         </p>
       )}
       {pod.unscheduledReason && (

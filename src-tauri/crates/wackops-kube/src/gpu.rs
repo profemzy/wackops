@@ -1,5 +1,6 @@
 //! Reads GPU facts from Nodes, Pods and AI services.
 
+use crate::dra::claims_of;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use wackops_domain::{
@@ -74,6 +75,7 @@ pub fn node_facts(data: &Value) -> GpuFacts {
     GpuFacts::Node {
         capacity: gpu_counts(data.pointer("/status/capacity")),
         allocatable: gpu_counts(data.pointer("/status/allocatable")),
+        devices: None,
     }
 }
 
@@ -83,6 +85,9 @@ pub fn pod_facts(data: &Value) -> GpuFacts {
     let server = containers(data, "containers").iter().find_map(server_of);
     GpuFacts::Pod(PodGpuFacts {
         requests: pod_requests(data),
+        claims: claims_of(data),
+        devices: Vec::new(),
+        is_selective: false,
         finished: matches!(text("/status/phase"), Some("Succeeded" | "Failed")),
         ready: condition(data, "Ready").and_then(|c| c.get("status")?.as_str()) == Some("True"),
         runtime_class: text("/spec/runtimeClassName").map(String::from),

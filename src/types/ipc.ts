@@ -574,11 +574,22 @@ export interface GpuSlots {
 }
 
 /** A Pod that holds GPUs or waits for them. */
+/** A device that a Pod got through a ResourceClaim. */
+export interface HeldDevice {
+  name: string;
+  resource: string;
+  claim: string;
+  /** Other Pods that use the same claim, and so the same device. */
+  otherPods: number;
+}
+
 export interface GpuPod {
   target: ResourceRef;
   service: string | null;
   gpus: number;
   requests: Record<string, number>;
+  /** Only known if the Pod got them through Dynamic Resource Allocation (DRA). */
+  devices: HeldDevice[];
   ready: boolean;
   health: HealthStatus;
   statusLabel: string;
@@ -608,6 +619,8 @@ export interface GpuNode {
   /** Physical GPUs. The slots can be more if Pods share GPUs. */
   gpuCount: number | null;
   sharing: GpuSharing | null;
+  /** A DRA driver offers the GPUs, and not a device plugin. */
+  usesDra: boolean;
   slots: GpuSlots[];
   pods: GpuPod[];
   platform: GpuPlatformPod[];

@@ -23,6 +23,7 @@ To try it without a cluster of your own, press "Launch Demo Sandbox" on the firs
 
 - Shows who holds the GPUs, what waits for them and why, and what is free on one node.
 - Knows whole GPUs, shares (time-slicing and MPS) and MIG partitions.
+- Reads GPUs from device plugins and from Dynamic Resource Allocation (DRA, Kubernetes 1.34 or newer), also if both are in one cluster.
 - Follows the start of a model server: copying model files, loading the model, ready or failed.
 - Lists KServe, NVIDIA NIM and Ray services, what KEDA does with them, and the GPU queues of Kueue.
 - Shows live memory, load, temperature, power and errors from NVIDIA's DCGM exporter, if you turn it on.

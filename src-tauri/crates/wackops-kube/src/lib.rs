@@ -1,5 +1,6 @@
 pub mod access;
 pub mod client;
+mod dra;
 pub mod gitops;
 mod gpu;
 pub mod gpu_live;

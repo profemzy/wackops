@@ -17,6 +17,8 @@ pub enum GpuFacts {
     Node {
         capacity: GpuCounts,
         allocatable: GpuCounts,
+        /// Set if a DRA driver offers GPUs here. `capacity` and `allocatable` then count them too.
+        devices: Option<NodeDevices>,
     },
     Pod(PodGpuFacts),
     Service {
@@ -36,6 +38,122 @@ pub enum GpuFacts {
     /// A Kueue LocalQueue, with the name of its ClusterQueue.
     LocalQueue(String),
     Queued(QueuedFacts),
+    DeviceSlice(DeviceSlice),
+    DeviceClaim(DeviceClaim),
+    DeviceClass(DeviceClass),
+    DeviceTaint(DeviceTaint),
+}
+
+/// The GPUs that a DRA driver offers in one ResourceSlice. Dynamic Resource Allocation (DRA) gives
+/// Pods certain devices, where a device plugin only counts them.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DeviceSlice {
+    pub driver: String,
+    pub pool: String,
+    /// Slices of older generations no longer count.
+    pub generation: i64,
+    /// What the devices of the pool can take from the GPUs that they are parts of.
+    pub counters: Counters,
+    pub devices: Vec<Device>,
+}
+
+/// Amounts by the name of a counter set and of a counter in it.
+pub type Counters = BTreeMap<(String, String), i64>;
+
+/// A GPU or a part of one. A driver can offer the same GPU as a whole and in parts.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Device {
+    pub name: String,
+    pub node: String,
+    pub unit: GpuUnit,
+    /// Size of a partition, such as `1g.10gb`.
+    pub profile: Option<String>,
+    /// Devices with the same value are on the same GPU. `None` for a partition of an unknown GPU.
+    pub gpu: Option<String>,
+    pub model: Option<String>,
+    pub memory_mib: Option<i64>,
+    pub driver_version: Option<String>,
+    pub cuda_version: Option<String>,
+    pub uses: Counters,
+    /// What claims can take from a device that several of them can have at the same time.
+    pub shared_capacity: BTreeMap<String, i64>,
+    /// New Pods do not get it, unless they tolerate the taint.
+    pub tainted: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DeviceClaim {
+    /// Empty until the scheduler picked the devices.
+    pub devices: Vec<ClaimedDevice>,
+    pub asks: Vec<DeviceAsk>,
+    /// Uids of the Pods that use the claim.
+    pub pods: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClaimedDevice {
+    pub driver: String,
+    pub pool: String,
+    pub device: String,
+    pub used_capacity: BTreeMap<String, i64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeviceAsk {
+    pub class: String,
+    pub count: i64,
+    /// It has conditions of its own, next to the ones of its class.
+    pub is_selective: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeviceClass {
+    pub driver: String,
+    /// Pods that ask for this resource get a device of the class.
+    pub extended_resource: Option<String>,
+}
+
+/// A DeviceTaintRule that keeps new Pods away. `None` stands for any.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeviceTaint {
+    pub driver: Option<String>,
+    pub pool: Option<String>,
+    pub device: Option<String>,
+}
+
+/// The GPUs of a node that a DRA driver offers.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NodeDevices {
+    /// How many of each resource claims hold. Pods can share a claim, so their requests can add up
+    /// to more. `None` if the claims could not be read.
+    pub held: Option<GpuCounts>,
+    /// What a Pod gets for each resource that `held` counts.
+    pub units: BTreeMap<String, GpuUnit>,
+    pub gpu_count: Option<i64>,
+    pub model: Option<String>,
+    pub memory_mib: Option<i64>,
+    pub driver_version: Option<String>,
+    pub cuda_version: Option<String>,
+}
+
+/// A device that a Pod got through a ResourceClaim.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HeldDevice {
+    pub name: String,
+    /// What it counts as in the requests of the Pod.
+    pub resource: String,
+    pub claim: String,
+    /// Other Pods that use the same claim.
+    pub other_pods: usize,
+}
+
+/// A ResourceClaim that a Pod uses.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClaimUse {
+    pub name: String,
+    /// Kubernetes made the claim because the Pod asks for these resources.
+    pub stands_for: Vec<String>,
 }
 
 /// What a KEDA ScaledObject does now.
@@ -161,6 +279,10 @@ pub struct WorkloadScaler {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PodGpuFacts {
     pub requests: GpuCounts,
+    pub claims: Vec<ClaimUse>,
+    pub devices: Vec<HeldDevice>,
+    /// It waits for devices that only certain conditions describe, which WackOps does not check.
+    pub is_selective: bool,
     /// The Pod ended, so it no longer holds its GPUs.
     pub finished: bool,
     /// What the Pod itself reports. Its containers can still look ready after their node died.
@@ -246,6 +368,8 @@ pub struct GpuPod {
     pub service: Option<String>,
     pub gpus: i64,
     pub requests: GpuCounts,
+    /// Only known if the Pod got them through DRA.
+    pub devices: Vec<HeldDevice>,
     pub ready: bool,
     pub health: HealthStatus,
     pub status_label: String,
@@ -278,6 +402,8 @@ pub struct GpuNode {
     /// Physical GPUs, if known. The slots can be more if Pods share GPUs.
     pub gpu_count: Option<i64>,
     pub sharing: Option<GpuSharing>,
+    /// A DRA driver offers the GPUs, and not a device plugin.
+    pub uses_dra: bool,
     pub slots: Vec<GpuSlots>,
     pub pods: Vec<GpuPod>,
     pub platform: Vec<GpuPlatformPod>,
