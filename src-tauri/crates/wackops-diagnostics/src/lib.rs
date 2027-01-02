@@ -840,8 +840,12 @@ fn redact_json_inner(
                 let lower = k.to_ascii_lowercase();
 
                 // Long fields and random IDs say nothing about the state
-                let is_runtime_id = (k == "uid" && has_cluster_uid)
-                    || (k == "containerID" && v.as_str().is_some_and(|id| id.contains("://")));
+                let is_runtime_id = v.as_str().is_some_and(|id| match k.as_str() {
+                    "uid" => has_cluster_uid,
+                    "containerID" => id.contains("://"),
+                    "machineID" | "systemUUID" | "bootID" => map.contains_key("kubeletVersion"),
+                    _ => false,
+                });
                 if opts.strip_k8s_metadata_bloat
                     && (lower == "managedfields"
                         || lower == "kubectl.kubernetes.io/last-applied-configuration"
@@ -1165,14 +1169,20 @@ mod tests {
         let id = "containerd://4be0e1afc2ad5b7d90c3f6a8127ed45b90aa63f1c2d4e5f60718293a4b5c6d7e";
         let uid = "7f3c1b52-98d4-4e1a-b0c7-2d5e8f9a6b31";
         let image = "ghcr.io/example/api@sha256:4be0e1afc2ad5b7d90c3f6a8127ed45b90aa63f1c2d4e5f60718293a4b5c6d7e";
+        // A reference as a schema describes it, and IDs that an app has chosen
+        let app = json!({
+            "properties": { "apiVersion": {}, "kind": {}, "name": {}, "uid": { "type": "string" } },
+            "datasource": { "name": "metrics", "type": "prometheus", "uid": uid },
+            "containerID": "main", "machineID": "press-7"
+        });
         let pod = json!({
             "kind": "Pod",
             "metadata": {
                 "name": "api-0", "uid": uid, "creationTimestamp": "2026-12-30T19:00:02Z",
                 "ownerReferences": [{ "apiVersion": "apps/v1", "kind": "ReplicaSet", "name": "api", "uid": uid }]
             },
-            "spec": { "datasource": { "type": "prometheus", "uid": uid }, "containerID": "main" },
-            "status": { "containerStatuses": [{
+            "spec": app.clone(),
+            "status": { "nodeInfo": { "kubeletVersion": "v1.33.0", "machineID": "a", "systemUUID": "b", "bootID": "c" }, "containerStatuses": [{
                 "name": "api", "containerID": id, "imageID": image,
                 "lastState": { "terminated": { "exitCode": 137, "containerID": id } }
             }] }
@@ -1185,7 +1195,7 @@ mod tests {
             redact_json_value_with_stats(&pod, &opts, &mut Pseudonymizer::new())
         };
         let sent = sanitized(true);
-        assert_eq!(sent.stats.stripped_k8s_fields, 4);
+        assert_eq!(sent.stats.stripped_k8s_fields, 7);
         assert_eq!(
             sent.sanitized,
             json!({
@@ -1194,8 +1204,8 @@ mod tests {
                     "name": "api-0", "creationTimestamp": "2026-12-30T19:00:02Z",
                     "ownerReferences": [{ "apiVersion": "apps/v1", "kind": "ReplicaSet", "name": "api" }]
                 },
-                "spec": { "datasource": { "type": "prometheus", "uid": uid }, "containerID": "main" },
-                "status": { "containerStatuses": [{
+                "spec": app,
+                "status": { "nodeInfo": { "kubeletVersion": "v1.33.0" }, "containerStatuses": [{
                     "name": "api", "imageID": image,
                     "lastState": { "terminated": { "exitCode": 137 } }
                 }] }
