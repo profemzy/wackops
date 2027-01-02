@@ -1382,10 +1382,22 @@ mod tests {
         // One of another workload
         let other = |pods: Vec<Object>| [new_first(vec![pod("a")]), pods].concat();
         assert_eq!(restart(&other(vec![leaving("x")]), &[open("n1", 2)]), one);
-        let mut without_gpu = leaving("y");
-        without_gpu.node_name = None;
-        let both = vec![leaving("x"), without_gpu];
-        assert_eq!(restart(&other(both), &[open("n1", 2)]), one);
+        // Others that stop, but free no GPU that the new Pod can use
+        let mut waits = leaving("y");
+        waits.node_name = None;
+        let mut other_gpu = leaving("z");
+        if let Some(GpuFacts::Pod(facts)) = &mut other_gpu.gpu {
+            facts.requests = [("amd.com/gpu".to_string(), 1)].into();
+        }
+        let many = vec![leaving("x"), waits, other_gpu, on("n2", leaving("v"))];
+        let nodes = [open("n1", 2), closed("n2", 1)];
+        assert_eq!(restart(&other(many), &nodes), one);
+        // Its replacement waits for the same GPU
+        let next = vec![leaving("x"), waiting("x2", 1)];
+        let first = format!("{one} Pod x2 in shop also waits for a GPU and can take it first.");
+        assert_eq!(restart(&other(next), &[open("n1", 2)]), first);
+        let too_big = vec![leaving("x"), waiting("x2", 3)];
+        assert_eq!(restart(&other(too_big), &[open("n1", 2)]), one);
         assert_eq!(restart(&other(vec![leaving("x")]), &[open("n1", 3)]), "");
         assert_says(
             &restart(&other(vec![leaving("x")]), &[open("n1", 1)]),

@@ -44,13 +44,20 @@ pub fn gpu_warning(
     if let Some(warning) = warning_among(need, nodes, &staying) {
         return Some(warning);
     }
-    let holds_gpus = |pod: &&&ResourceSummary| {
-        pod.node_name.is_some()
+    warning_among(need, nodes, &pods.iter().collect::<Vec<_>>())?;
+    let open: HashSet<_> = nodes
+        .iter()
+        .filter(|n| accepts_pods(n))
+        .map(|n| n.resource_ref.name.as_str())
+        .collect();
+    let frees_gpus = |pod: &&&ResourceSummary| {
+        pod.node_name
+            .as_deref()
+            .is_some_and(|node| open.contains(node))
             && active_pod(pod)
                 .is_some_and(|facts| facts.requests.keys().any(|r| need.per_pod.contains_key(r)))
     };
-    let holders = leaving.iter().filter(holds_gpus).count();
-    warning_among(need, nodes, &pods.iter().collect::<Vec<_>>())?;
+    let holders = leaving.iter().filter(frees_gpus).count();
     let new = match need.started {
         1 => "The new Pod",
         _ => "New Pods",
@@ -59,8 +66,11 @@ pub fn gpu_warning(
         1 => "a Pod that is",
         _ => "Pods that are",
     };
+    let gone = need.stopped.union(&need.replaced).cloned().collect();
+    let rival = rival_of(need, &Room::new(nodes, &staying, &gone), &staying, &gone);
+    let rival = rival.map(|r| format!(" {r}")).unwrap_or_default();
     Some(format!(
-        "{new} may have to wait for GPUs of {old} already stopping."
+        "{new} may have to wait for GPUs of {old} already stopping.{rival}"
     ))
 }
 
@@ -106,25 +116,7 @@ fn warning_among(
         });
     }
 
-    let rival = pods.iter().find(|pod| {
-        let waits = active_pod(pod).is_some_and(|facts| {
-            !facts.held_back
-                && facts.requests.keys().any(|r| need.per_pod.contains_key(r))
-                && after.pods_that_fit(&facts.requests) > 0
-        });
-        waits
-            && pod.node_name.is_none()
-            && !pod.relations.terminating
-            && !gone.contains(&pod.resource_ref.uid)
-    });
-    let rival = rival.map(|pod| {
-        let pod = &pod.resource_ref;
-        let namespace = pod.namespace.as_deref().unwrap_or_default();
-        format!(
-            "Pod {} in {namespace} also waits for a GPU and can take it first.",
-            pod.name
-        )
-    });
+    let rival = rival_of(need, &after, pods, &gone);
     if update_waits {
         let rival = rival.map(|r| format!(" But {r}")).unwrap_or_default();
         let why = match fits_now {
@@ -151,6 +143,32 @@ fn warning_among(
     let rival = rival.filter(|_| fits_now == 0)?;
     Some(format!(
         "The new Pod may have to wait: no node has {wanted} free until the old one stops. {rival}"
+    ))
+}
+
+/// A Pod that waits for a GPU too, and fits into `after`.
+fn rival_of(
+    need: &GpuNeed,
+    after: &Room,
+    pods: &[&ResourceSummary],
+    gone: &HashSet<String>,
+) -> Option<String> {
+    let rival = pods.iter().find(|pod| {
+        let waits = active_pod(pod).is_some_and(|facts| {
+            !facts.held_back
+                && facts.requests.keys().any(|r| need.per_pod.contains_key(r))
+                && after.pods_that_fit(&facts.requests) > 0
+        });
+        waits
+            && pod.node_name.is_none()
+            && !pod.relations.terminating
+            && !gone.contains(&pod.resource_ref.uid)
+    })?;
+    let rival = &rival.resource_ref;
+    let namespace = rival.namespace.as_deref().unwrap_or_default();
+    Some(format!(
+        "Pod {} in {namespace} also waits for a GPU and can take it first.",
+        rival.name
     ))
 }
 
