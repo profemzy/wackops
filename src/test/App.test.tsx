@@ -5,7 +5,6 @@ import { resetApiClient, setApiClientForTesting, type WackOpsApi } from '@/api/c
 import { HomeView } from '@/views/HomeView';
 import { RbacView, type ExternalRbacDenialTrigger } from '@/views/RbacView';
 import type {
-  AiStreamEnvelope,
   ContextInfo,
   HomeOverview,
   IncidentFinding,
@@ -16,6 +15,7 @@ import type {
   ResourceDetail,
   ResourceSummary,
   ScopedResponse,
+  AiStreamEnvelope,
   UserPreferences,
   WriteModeState,
 } from '@/types/ipc';
