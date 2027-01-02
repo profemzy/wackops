@@ -85,9 +85,11 @@ export function RbacView({
   const [checking, setChecking] = useState(false);
   const [result, setResult] = useState<RbacCheckResult | null>(null);
   const [checkerExpanded, setCheckerExpanded] = useState(true);
-  const [aiTitle, setAiTitle] = useState('');
   const handledExternalSeqRef = useRef(0);
   const namespace = ns.trim();
+  // From the request, because "Dismiss" brings the earlier question back
+  const askedAccess = aiSession.lastRequest()?.attachments.find((a) => a.kind === 'namespaceAccess');
+  const aiTitle = askedAccess ? `Access in namespace ${askedAccess.namespace}` : 'RBAC Least-Privilege Diagnosis';
 
   const triggerRbacAi = (denial: {
     verb: string;
@@ -99,7 +101,6 @@ export function RbacView({
     reason: string;
   }) => {
     if (!aiReady || !context) return;
-    setAiTitle('RBAC Least-Privilege Diagnosis');
     void aiSession.prepare({
       contextId: context.id,
       generation: effectiveAiGen,
@@ -120,9 +121,10 @@ export function RbacView({
     });
   };
 
+  const isReading = aiSession.state.preparing && !aiSession.state.manifest;
+
   const askWhoCanDoWhat = () => {
     if (!context) return;
-    setAiTitle(`Access in namespace ${namespace}`);
     void aiSession.prepare({
       contextId: context.id,
       generation: effectiveAiGen,
@@ -249,6 +251,7 @@ export function RbacView({
                 <button
                   type="button"
                   className="btn btn-ai"
+                  style={{ whiteSpace: 'normal', overflowWrap: 'anywhere' }}
                   disabled={!context || !namespace || aiSession.state.preparing || aiSession.state.streaming}
                   title={namespace ? undefined : 'Enter a namespace first'}
                   onClick={askWhoCanDoWhat}
@@ -302,6 +305,17 @@ export function RbacView({
             )}
 
             {aiReady && <AiConversation turns={aiSession.state.turns} onStartOver={() => void aiSession.clear()} />}
+
+            {aiReady && (
+              <div className="ai-preparing">
+                <span role="status">{isReading && 'Reading what the answer needs...'}</span>
+                {isReading && (
+                  <button type="button" className="btn btn-quiet" onClick={() => void aiSession.cancelQuestion()}>
+                    Cancel
+                  </button>
+                )}
+              </div>
+            )}
 
             {aiReady &&
               aiSession.state.manifest &&

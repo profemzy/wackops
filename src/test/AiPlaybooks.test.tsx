@@ -1083,6 +1083,9 @@ describe('ready-made questions in the details panel', () => {
     const { request } = await buildResourceQuestion({ target, detail, generation: 1, question });
     const added = request.attachments.filter((a) => a.kind === 'namespaceAccess');
     expect(added).toEqual(expected ? [{ kind: 'namespaceAccess', namespace: 'shop' }] : []);
+    const own = [{ kind: 'namespaceAccess' as const, namespace: 'other' }];
+    const again = await buildResourceQuestion({ target, detail, generation: 1, question, extraAttachments: own });
+    expect(again.request.attachments.filter((a) => a.kind === 'namespaceAccess')).toEqual(own);
   });
 
   describe('logs for a question about a workload', () => {

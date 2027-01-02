@@ -5,12 +5,14 @@ import { resetApiClient, setApiClientForTesting, type WackOpsApi } from '@/api/c
 import { HomeView } from '@/views/HomeView';
 import { RbacView, type ExternalRbacDenialTrigger } from '@/views/RbacView';
 import type {
+  AiStreamEnvelope,
   ContextInfo,
   HomeOverview,
   IncidentFinding,
   LogLine,
   NamespaceScope,
   PrepareAiPromptRequest,
+  PreparedPromptManifest,
   ResourceDetail,
   ResourceSummary,
   ScopedResponse,
@@ -547,6 +549,9 @@ afterEach(() => {
   resetApiClient();
 });
 
+const ALL_NAMESPACES: NamespaceScope = { kind: 'allNamespaces' };
+const DENIAL: ExternalRbacDenialTrigger = { seq: 1, verb: 'get', group: '', resource: 'pods', namespace: null, reason: '' };
+
 describe('WackOps UI truthfulness and safety invariants', () => {
   it('renders the product name, defaults to Read-Only, and never shows 0 when offline', async () => {
     setApiClientForTesting(buildMockApi({ offline: true }));
@@ -786,6 +791,50 @@ describe('WackOps UI truthfulness and safety invariants', () => {
     expect(await screen.findByText('Access in namespace argocd')).toBeInTheDocument();
     rerender(view('ready', { seq: 1, verb: 'get', group: '', resource: 'pods', namespace: null, reason: '' }));
     expect(await screen.findByText('RBAC Least-Privilege Diagnosis')).toBeInTheDocument();
+  });
+
+  it('keeps the title with its answer when another question is dropped', async () => {
+    const api = buildMockApi({ offline: false });
+    let release = (_: PreparedPromptManifest) => {};
+    const manifest = { manifestId: 'm', generation: 1, egressPolicy: 'allow', attachments: [] } as unknown as PreparedPromptManifest;
+    const prepareAiPrompt = vi
+      .fn<WackOpsApi['prepareAiPrompt']>()
+      .mockResolvedValueOnce(manifest)
+      .mockImplementationOnce(() => new Promise((resolve) => (release = resolve)));
+    const sendAiPrompt: WackOpsApi['sendAiPrompt'] = async (_id, onEvent) => {
+      onEvent({ contextId: 'ctx-1', generation: 1, payload: { type: 'delta', text: 'You lack a Role.' } } as AiStreamEnvelope);
+      onEvent({ contextId: 'ctx-1', generation: 1, payload: { type: 'cancelled', partialText: '' } } as AiStreamEnvelope);
+      return 's';
+    };
+    setApiClientForTesting({ ...api, prepareAiPrompt, sendAiPrompt });
+    const noop = () => {};
+    render(
+      <RbacView
+        context={{ id: 'ctx-1' } as ContextInfo}
+        generation={1}
+        scope={ALL_NAMESPACES}
+        writeModeActive={false}
+        selectedUid={null}
+        density="comfortable"
+        aiAvailability="ready"
+        externalDenial={DENIAL}
+        onSelectResource={noop}
+        onPreviewMutation={noop}
+        onOpenDiagnostics={noop}
+      />,
+    );
+    expect(await screen.findByText('You lack a Role.')).toBeInTheDocument();
+    expect(screen.getByText('RBAC Least-Privilege Diagnosis')).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('Namespace'), { target: { value: 'shop' } });
+    const ask = screen.getByRole('button', { name: 'Who can do what in shop?' });
+    fireEvent.click(ask);
+    expect(await screen.findByText('Reading what the answer needs...')).toBeInTheDocument();
+    expect(ask).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(await screen.findByText('You lack a Role.')).toBeInTheDocument();
+    expect(screen.getByText('RBAC Least-Privilege Diagnosis')).toBeInTheDocument();
+    expect(screen.queryByText('Reading what the answer needs...')).not.toBeInTheDocument();
+    release(manifest);
   });
 
   it('shows Access denied on Helm 403 instead of a misleading 0 releases', async () => {

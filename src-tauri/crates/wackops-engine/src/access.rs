@@ -2,6 +2,7 @@
 
 use crate::ai_orchestrator::left_out;
 use crate::{WackOpsEngine, is_current};
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use wackops_domain::{
@@ -63,46 +64,91 @@ struct Binding<'a> {
     object: &'a ResourceSummary,
     role: RoleKey<'a>,
     subjects: &'a [AccessSubject],
-    /// `None` if the role is not known.
-    powers: Option<Vec<&'static str>>,
+    powers: Powers,
+}
+
+/// What a role gives.
+enum Powers {
+    /// The rights that matter most, the most dangerous first.
+    Known(Vec<&'static str>),
+    Missing,
+    Unread,
 }
 
 impl Binding<'_> {
-    /// Name and subjects.
-    fn describe(&self) -> String {
+    /// Name and subjects. No name is followed by a colon, because the redaction takes the text
+    /// after `my-token:` for a credential.
+    fn describe(&self, max_subjects: usize) -> String {
         let mut names: Vec<String> = self.subjects.iter().map(subject).collect();
-        let more = names.len().saturating_sub(MAX_SUBJECTS);
-        names.truncate(MAX_SUBJECTS);
+        let more = names.len().saturating_sub(max_subjects);
+        names.truncate(max_subjects);
         if more > 0 {
             names.push(format!("and {more} more"));
         }
-        format!("{} to {}", self.object.resource_ref.name, names.join(", "))
+        let name = plain(&self.object.resource_ref.name);
+        format!("{name} to {}", names.join(", "))
     }
 
     /// Kind and name of the role, with the rights that matter most.
     fn describe_role(&self) -> String {
-        let (kind, name) = self.role;
-        match self.powers.as_deref() {
-            None => format!("{kind} {name} (not found, so its rights are unknown)"),
-            Some([]) => format!("{kind} {name}"),
-            Some(powers) => format!("{kind} {name} (notable: {})", powers.join(", ")),
+        let role = format!("{} {}", self.role.0, plain(self.role.1));
+        match &self.powers {
+            Powers::Unread => format!("{role} (its rules could not be read)"),
+            Powers::Missing => {
+                format!("{role} (does not exist, so it gives nothing until somebody creates it)")
+            }
+            Powers::Known(marks) if marks.is_empty() => role,
+            Powers::Known(marks) => format!("{role} (notable: {})", marks.join(", ")),
         }
     }
 
-    fn strength(&self) -> usize {
-        match self.powers.as_deref() {
-            Some([EVERYTHING]) => usize::MAX,
+    /// The marks in their order, so one dangerous right counts more than several others.
+    fn strength(&self) -> Vec<usize> {
+        match &self.powers {
             // It can be anything
-            None => usize::MAX - 1,
-            Some(powers) => powers.len(),
+            Powers::Unread => vec![usize::MAX - 1],
+            Powers::Missing => vec![1],
+            Powers::Known(marks) => marks
+                .iter()
+                .map(|mark| match MARKS.iter().position(|known| known == mark) {
+                    Some(place) => MARKS.len() + 1 - place,
+                    None => usize::MAX,
+                })
+                .collect(),
         }
     }
+}
+
+/// Fewer if there are many bindings, so that a long list does not push out the others.
+fn max_subjects(bindings: usize) -> usize {
+    if bindings > 20 { 4 } else { MAX_SUBJECTS }
+}
+
+/// Kubernetes allows almost any character in these names. One that could look like another part of
+/// this text comes in quotes.
+fn plain(name: &str) -> Cow<'_, str> {
+    let is_plain = |c: char| c.is_alphanumeric() || (c.is_ascii_graphic() && !",;()\"".contains(c));
+    if !name.is_empty() && name.chars().all(is_plain) {
+        return Cow::Borrowed(name);
+    }
+    let is_kept = |c: char| c.is_alphanumeric() || (c.is_ascii_graphic() && c != '"');
+    let kept: String = name
+        .chars()
+        .map(|c| if is_kept(c) { c } else { ' ' })
+        .collect();
+    Cow::Owned(format!("\"{kept}\""))
+}
+
+fn plain_list(names: &[String]) -> String {
+    let names: Vec<_> = names.iter().map(|name| plain(name)).collect();
+    names.join(", ")
 }
 
 fn access_text(namespace: &str, reads: [(&str, Read); 4]) -> AccessText {
     let mut lines = vec![
         format!("Access rights in namespace {namespace}, from RBAC"),
-        "A RoleBinding gives rights only in this namespace, also if it names a ClusterRole, and none on cluster-wide resources such as nodes. A ClusterRoleBinding gives them in every namespace.".to_string(),
+        "A RoleBinding gives rights only in this namespace, also if it names a ClusterRole. It gives none on cluster-wide resources such as nodes, except on the namespace itself. A ClusterRoleBinding gives them in every namespace.".to_string(),
+        "The notable rights are only the ones that WackOps looks for. Other rules can matter too.".to_string(),
         "Who can start Pods can also use the Secrets and ServiceAccounts of the namespace.".to_string(),
         "Not known from this: who belongs to a group, and rights from elsewhere than RBAC, such as the IAM of a cloud provider.".to_string(),
     ];
@@ -113,6 +159,8 @@ fn access_text(namespace: &str, reads: [(&str, Read); 4]) -> AccessText {
             lines.push(format!("{kind}: could not be read, so this is incomplete"));
         }
     }
+    let [has_bindings, _, has_roles, has_cluster_roles] =
+        [0, 1, 2, 3].map(|index| is_current(reads[index].1.state));
     let [bindings, cluster_bindings, roles, cluster_roles] =
         reads.map(|(_, read)| read.data.unwrap_or_default());
 
@@ -122,38 +170,51 @@ fn access_text(namespace: &str, reads: [(&str, Read); 4]) -> AccessText {
             rules.insert((&role.resource_ref.kind, &role.resource_ref.name), found);
         }
     }
-    let read_bindings = |objects, in_cluster| {
-        let mut found = bindings_of(objects, &rules, in_cluster);
+    let read_bindings = |objects, only_in| {
+        let mut found = bindings_of(objects, |role| match rules.get(role) {
+            Some(rules) => Powers::Known(powers(rules, only_in)),
+            None if role.0 == "Role" && has_roles => Powers::Missing,
+            None if role.0 == "ClusterRole" && has_cluster_roles => Powers::Missing,
+            None => Powers::Unread,
+        });
         found.sort_by_key(|binding| Reverse(binding.strength()));
         found
     };
-    let here = read_bindings(&bindings, false);
-    let (own, everywhere): (Vec<_>, Vec<_>) = read_bindings(&cluster_bindings, true)
+    let here = read_bindings(&bindings, Some(namespace));
+    let (own, everywhere): (Vec<_>, Vec<_>) = read_bindings(&cluster_bindings, None)
         .into_iter()
-        .partition(is_of_kubernetes);
-    let (strong, weak): (Vec<_>, Vec<_>) = everywhere.into_iter().partition(|b| b.strength() > 0);
+        .partition(|binding| is_of_kubernetes(binding, rules.get(&binding.role).copied()));
+    let (strong, weak): (Vec<_>, Vec<_>) = everywhere
+        .into_iter()
+        .partition(|binding| !binding.strength().is_empty());
 
     lines.push(format!(
         "RoleBindings, only in this namespace ({}):",
         here.len()
     ));
+    if here.is_empty() && has_bindings {
+        lines.push("  - none, as for a namespace that does not exist".to_string());
+    }
     for binding in here.iter().take(MAX_BINDINGS) {
         lines.push(format!(
-            "  - RoleBinding {}: {}",
-            binding.describe(),
+            "  - RoleBinding {} gives {}",
+            binding.describe(max_subjects(here.len())),
             binding.describe_role()
         ));
     }
     lines.extend(left_out(here.len(), MAX_BINDINGS));
 
     lines.push(format!(
-        "ClusterRoleBindings, in every namespace, with notable or unknown rights ({}), strongest first:",
+        "ClusterRoleBindings, in every namespace, with notable, unknown or missing roles ({}), strongest first:",
         strong.len()
     ));
     for same_role in by_role(&strong[..strong.len().min(MAX_BINDINGS)]) {
-        let given: Vec<String> = same_role.iter().map(|b| b.describe()).collect();
+        let given: Vec<String> = same_role
+            .iter()
+            .map(|b| b.describe(max_subjects(strong.len())))
+            .collect();
         lines.push(format!(
-            "  - {}: {}",
+            "  - {} is given by {}",
             same_role[0].describe_role(),
             given.join("; ")
         ));
@@ -163,7 +224,7 @@ fn access_text(namespace: &str, reads: [(&str, Read); 4]) -> AccessText {
         let given: Vec<String> = weak
             .iter()
             .take(MAX_BINDINGS)
-            .map(Binding::describe)
+            .map(|b| b.describe(max_subjects(weak.len())))
             .collect();
         lines.push(format!(
             "ClusterRoleBindings, in every namespace, without notable rights ({}): {}",
@@ -191,7 +252,7 @@ fn access_text(namespace: &str, reads: [(&str, Read); 4]) -> AccessText {
             continue;
         };
         shown.push(*role);
-        lines.push(format!("  - {} {}:", role.0, role.1));
+        lines.push(format!("  - {} {}", role.0, plain(role.1)));
         if rules.is_empty() {
             lines.push("    - none".to_string());
         }
@@ -226,8 +287,7 @@ fn access_text(namespace: &str, reads: [(&str, Read); 4]) -> AccessText {
 /// The ones that give rights to somebody.
 fn bindings_of<'a>(
     objects: &'a [ResourceSummary],
-    rules: &BTreeMap<RoleKey<'a>, &[AccessRule]>,
-    in_cluster: bool,
+    powers_of: impl Fn(&RoleKey<'a>) -> Powers,
 ) -> Vec<Binding<'a>> {
     let all = objects
         .iter()
@@ -242,7 +302,7 @@ fn bindings_of<'a>(
                     object,
                     role,
                     subjects,
-                    powers: rules.get(&role).map(|rules| powers(rules, in_cluster)),
+                    powers: powers_of(&role),
                 })
             }
             _ => None,
@@ -266,20 +326,44 @@ fn by_role<'a, 'b>(bindings: &'b [Binding<'a>]) -> Vec<Vec<&'b Binding<'a>>> {
 }
 
 /// Whether it is one of the bindings that Kubernetes makes in every cluster, and nobody gave it to
-/// more than its own parts.
-fn is_of_kubernetes(binding: &Binding) -> bool {
+/// more than its own parts. Anybody who may create bindings can use the same label and prefix.
+fn is_of_kubernetes(binding: &Binding, rules: Option<&[AccessRule]>) -> bool {
     let object = binding.object;
     let label = object.labels.get("kubernetes.io/bootstrapping");
-    let is_default = label.is_some_and(|value| value == "rbac-defaults");
-    let is_harmless = binding.powers.as_ref().is_some_and(Vec::is_empty);
-    object.resource_ref.name.starts_with("system:")
-        && is_default
-        && binding.subjects.iter().all(|subject| match &*subject.kind {
-            "ServiceAccount" => subject.namespace.as_deref() == Some("kube-system"),
-            _ => {
-                subject.name.starts_with("system:")
-                    && (is_harmless || group_meaning(&subject.name).is_none())
+    let Some(own_name) = object.resource_ref.name.strip_prefix("system:") else {
+        return false;
+    };
+    let does_everything = matches!(&binding.powers, Powers::Known(marks) if marks == &[EVERYTHING]);
+    if label.is_none_or(|value| value != "rbac-defaults") || does_everything {
+        return false;
+    }
+    let account = own_name.rsplit(':').next();
+    // What everybody may do: read the version and the API, and ask for their own rights
+    let is_harmless = rules.is_some_and(|rules| {
+        rules.iter().all(|rule| {
+            let asks = |group: &String| {
+                group == "authorization.k8s.io" || group == "authentication.k8s.io"
+            };
+            !rule.urls.is_empty() || rule.groups.iter().all(asks)
+        })
+    });
+    binding
+        .subjects
+        .iter()
+        .all(|subject| match (&*subject.kind, &*subject.name) {
+            ("ServiceAccount", name) => {
+                subject.namespace.as_deref() == Some("kube-system") && Some(name) == account
             }
+            (
+                "User",
+                "system:kube-scheduler" | "system:kube-controller-manager" | "system:kube-proxy",
+            ) => true,
+            ("Group", "system:masters" | "system:nodes" | "system:monitoring") => true,
+            (
+                "Group",
+                "system:authenticated" | "system:unauthenticated" | "system:serviceaccounts",
+            ) => is_harmless,
+            _ => false,
         })
 }
 
@@ -292,7 +376,7 @@ fn group_meaning(name: &str) -> Option<String> {
         "system:serviceaccounts" => "every ServiceAccount of the cluster".into(),
         _ => {
             let namespace = name.strip_prefix("system:serviceaccounts:")?;
-            format!("every ServiceAccount of namespace {namespace}")
+            format!("every ServiceAccount of namespace {}", plain(namespace))
         }
     })
 }
@@ -303,43 +387,73 @@ fn subject(subject: &AccessSubject) -> String {
         name,
         namespace,
     } = subject;
-    match (kind.as_str(), namespace) {
-        ("ServiceAccount", Some(namespace)) => format!("ServiceAccount {namespace}/{name}"),
-        ("Group", _) => match group_meaning(name) {
-            Some(meaning) => format!("Group {name} ({meaning})"),
-            None => format!("Group {name}"),
-        },
-        _ => format!("{kind} {name}"),
+    let shown = plain(name);
+    let meaning = match kind.as_str() {
+        "ServiceAccount" => {
+            let namespace = plain(namespace.as_deref().unwrap_or_default());
+            return format!("ServiceAccount {namespace}/{shown}");
+        }
+        "Group" => group_meaning(name),
+        _ if name == "system:anonymous" => Some("everybody, also without a login".into()),
+        _ => name
+            .strip_prefix("system:serviceaccount:")
+            .map(|_| "a ServiceAccount, as namespace and name".into()),
+    };
+    match meaning {
+        Some(meaning) => format!("{kind} {shown} ({meaning})"),
+        None => format!("{kind} {shown}"),
     }
 }
 
 fn rule(rule: &AccessRule) -> String {
-    let verbs = rule.verbs.join(", ");
+    let verbs = plain_list(&rule.verbs);
     if !rule.urls.is_empty() {
-        return format!("{verbs} on the URLs {}", rule.urls.join(", "));
+        return format!("{verbs} on the URLs {}", plain_list(&rule.urls));
     }
-    let groups: Vec<&str> = rule
+    let groups: Vec<_> = rule
         .groups
         .iter()
-        .map(|group| if group.is_empty() { "core" } else { group })
+        .map(|group| match group.is_empty() {
+            true => "core".into(),
+            false => plain(group),
+        })
         .collect();
     let only = match rule.names.is_empty() {
         true => String::new(),
-        false => format!(", only those named {}", rule.names.join(", ")),
+        false => format!(", only those named {}", plain_list(&rule.names)),
     };
-    format!(
-        "{verbs} on {} ({}){only}",
-        rule.resources.join(", "),
-        groups.join(", ")
-    )
+    let resources = plain_list(&rule.resources);
+    format!("{verbs} on {resources} ({}){only}", groups.join(", "))
 }
 
 const EVERYTHING: &str = "can do everything";
 
-/// Rights that matter most for security, in plain words. A RoleBinding gives none on resources
-/// that belong to no namespace.
-fn powers(rules: &[AccessRule], in_cluster: bool) -> Vec<&'static str> {
+/// Rights that matter most for security, in plain words. The most dangerous ones come first.
+const MARKS: [&str; 14] = [
+    "can change access rights",
+    "can act as somebody else",
+    "can create tokens of ServiceAccounts",
+    "can approve certificates, which can be logins",
+    "can read and change what others send to the API server",
+    "can reach every Pod through the kubelet of its node",
+    "can run commands in Pods",
+    "can start or change Pods",
+    "can read Secrets",
+    "can delete objects of every kind",
+    "can change or delete namespaces",
+    "can change or delete this namespace",
+    "may run commands in Pods",
+    "can read some Secrets by name",
+];
+
+/// The `MARKS` of a role. In a RoleBinding it counts `only_in` one namespace, and gives nothing on
+/// resources that belong to none, except on this namespace itself.
+fn powers(rules: &[AccessRule], only_in: Option<&str>) -> Vec<&'static str> {
     const WRITE: &[&str] = &["create", "update", "patch"];
+    const CHANGE: &[&str] = &["update", "patch"];
+    const READ: &[&str] = &["get", "list", "watch"];
+    const CERTIFICATES: &str = "certificates.k8s.io";
+    const WEBHOOKS: &str = "admissionregistration.k8s.io";
     const WORKLOADS: &[(&str, &str)] = &[
         ("", "pods"),
         ("", "replicationcontrollers"),
@@ -351,7 +465,16 @@ fn powers(rules: &[AccessRule], in_cluster: bool) -> Vec<&'static str> {
         ("batch", "cronjobs"),
     ];
     let allowed = |verbs: &[&str], group: &str, resource: &str| {
-        rules.iter().any(|rule| rule.allows(verbs, group, resource))
+        rules.iter().any(|rule| {
+            // A new object has no name yet when Kubernetes checks the rights
+            let has_no_create = !rule.names.is_empty() && !resource.contains('/');
+            let verbs: Vec<&str> = verbs
+                .iter()
+                .copied()
+                .filter(|verb| !(has_no_create && *verb == "create"))
+                .collect();
+            rule.allows(&verbs, group, resource)
+        })
     };
     let unnamed = |verbs: &[&str], group: &str, resource: &str| {
         let mut all = rules.iter().filter(|rule| rule.names.is_empty());
@@ -367,54 +490,50 @@ fn powers(rules: &[AccessRule], in_cluster: bool) -> Vec<&'static str> {
     if rules.iter().any(does_all) {
         return vec![EVERYTHING];
     }
-    let changes_bindings = allowed(WRITE, RBAC, "rolebindings")
-        || (in_cluster && allowed(WRITE, RBAC, "clusterrolebindings"));
-    let changes_roles =
-        allowed(WRITE, RBAC, "roles") || (in_cluster && allowed(WRITE, RBAC, "clusterroles"));
+    let in_cluster = only_in.is_none();
     let acts_as = |who| allowed(&["impersonate"], "", who);
-    let secrets: &[&str] = &["get", "list", "watch"];
     let shells = |verbs| {
         let mut ways = ["pods/exec", "pods/attach"].iter();
         ways.any(|way| allowed(verbs, "", way))
     };
-    [
-        (
-            changes_bindings || changes_roles,
-            "can change access rights",
-        ),
-        (
-            acts_as("serviceaccounts") || (in_cluster && (acts_as("users") || acts_as("groups"))),
-            "can act as somebody else",
-        ),
-        (
-            allowed(&["create"], "", "serviceaccounts/token"),
-            "can create tokens of ServiceAccounts",
-        ),
-        (unnamed(secrets, "", "secrets"), "can read Secrets"),
-        (
-            !unnamed(secrets, "", "secrets") && allowed(secrets, "", "secrets"),
-            "can read some Secrets by name",
-        ),
-        (shells(&["create"]), "can run commands in Pods"),
-        (
-            // Older versions of Kubernetes allow it with this right too
-            !shells(&["create"]) && shells(&["get"]),
-            "may run commands in Pods",
-        ),
-        (
-            in_cluster && allowed(&["create", "get"], "", "nodes/proxy"),
-            "can reach every Pod through the kubelet of its node",
-        ),
-        (
-            WORKLOADS
-                .iter()
-                .any(|(group, kind)| allowed(WRITE, group, kind)),
-            "can start or change Pods",
-        ),
-    ]
-    .into_iter()
-    .filter_map(|(has, text)| has.then_some(text))
-    .collect()
+    let changes_webhooks = ["mutating", "validating"].iter().any(|kind| {
+        let resource = format!("{kind}webhookconfigurations");
+        allowed(WRITE, WEBHOOKS, &resource)
+    });
+    let changes_namespaces = |rule: &AccessRule| {
+        let counts = |name: &str| rule.names.is_empty() || rule.names.iter().any(|n| n == name);
+        only_in.is_none_or(counts) && rule.allows(&["update", "patch", "delete"], "", "namespaces")
+    };
+    let changes_namespaces = rules.iter().any(changes_namespaces);
+    let has: [bool; MARKS.len()] = [
+        allowed(WRITE, RBAC, "rolebindings")
+            || allowed(WRITE, RBAC, "roles")
+            || (in_cluster
+                && (allowed(WRITE, RBAC, "clusterrolebindings")
+                    || allowed(WRITE, RBAC, "clusterroles"))),
+        acts_as("serviceaccounts") || (in_cluster && (acts_as("users") || acts_as("groups"))),
+        allowed(&["create"], "", "serviceaccounts/token"),
+        in_cluster
+            && allowed(CHANGE, CERTIFICATES, "certificatesigningrequests/approval")
+            && allowed(&["approve"], CERTIFICATES, "signers"),
+        in_cluster && changes_webhooks,
+        in_cluster && allowed(&["create", "get"], "", "nodes/proxy"),
+        shells(&["create"]) || allowed(CHANGE, "", "pods/ephemeralcontainers"),
+        WORKLOADS
+            .iter()
+            .any(|(group, kind)| allowed(WRITE, group, kind)),
+        unnamed(READ, "", "secrets"),
+        unnamed(&["delete", "deletecollection"], "*", "*"),
+        in_cluster && changes_namespaces,
+        !in_cluster && changes_namespaces,
+        // Older versions of Kubernetes allow it with this right too
+        !shells(&["create"]) && shells(&["get"]),
+        !unnamed(READ, "", "secrets") && allowed(READ, "", "secrets"),
+    ];
+    let marks = MARKS.into_iter().zip(has);
+    marks
+        .filter_map(|(mark, has)| has.then_some(mark))
+        .collect()
 }
 
 #[cfg(test)]
@@ -609,31 +728,31 @@ mod tests {
     #[tokio::test]
     async fn tells_who_can_do_what_in_a_namespace() {
         let AccessText { text, refs } = connect(some_lists()).await.access().await;
-        let lines: Vec<&str> = text.lines().skip(4).collect();
+        let lines: Vec<&str> = text.lines().skip(5).collect();
         assert_eq!(
             lines,
             [
                 "RoleBindings, only in this namespace (4):",
-                "  - RoleBinding lost to Group devs: Role gone (not found, so its rights are unknown)",
-                "  - RoleBinding deployers to Group devs, User anna: ClusterRole ops (notable: can read Secrets)",
-                "  - RoleBinding viewers to ServiceAccount ci/bot: Role viewer",
-                "  - RoleBinding without to ServiceAccount ci/bot: Role empty",
-                "ClusterRoleBindings, in every namespace, with notable or unknown rights (5), strongest first:",
-                "  - ClusterRole cluster-admin (notable: can do everything): cluster-admin to Group system:masters (administrators, RBAC does not limit them)",
-                "  - ClusterRole ops (notable: can read Secrets, can reach every Pod through the kubelet of its node): metrics to ServiceAccount monitoring/agent; system:moved to ServiceAccount ci/bot; system:opened to Group system:authenticated (everybody who is logged in, and every ServiceAccount); system:stolen to User mallory",
+                "  - RoleBinding deployers to Group devs, User anna gives ClusterRole ops (notable: can read Secrets)",
+                "  - RoleBinding lost to Group devs gives Role gone (does not exist, so it gives nothing until somebody creates it)",
+                "  - RoleBinding viewers to ServiceAccount ci/bot gives Role viewer",
+                "  - RoleBinding without to ServiceAccount ci/bot gives Role empty",
+                "ClusterRoleBindings, in every namespace, with notable, unknown or missing roles (5), strongest first:",
+                "  - ClusterRole cluster-admin (notable: can do everything) is given by cluster-admin to Group system:masters (administrators, RBAC does not limit them)",
+                "  - ClusterRole ops (notable: can reach every Pod through the kubelet of its node, can read Secrets) is given by metrics to ServiceAccount monitoring/agent; system:moved to ServiceAccount ci/bot; system:opened to Group system:authenticated (everybody who is logged in, and every ServiceAccount); system:stolen to User mallory",
                 "ClusterRoleBindings, in every namespace, without notable rights (1): system:own to ServiceAccount kube-system/other",
                 "Not listed: 2 default bindings of Kubernetes for its own parts (system:...)",
                 "Rules of these roles:",
-                "  - ClusterRole ops:",
+                "  - ClusterRole ops",
                 "    - get on secrets (core)",
                 "    - get on nodes/proxy (core)",
-                "  - Role viewer:",
+                "  - Role viewer",
                 "    - get, list on pods (core), only those named web",
-                "  - Role empty:",
+                "  - Role empty",
                 "    - none",
-                "  - ClusterRole cluster-admin:",
+                "  - ClusterRole cluster-admin",
                 "    - * on * (*)",
-                "  - ClusterRole basic:",
+                "  - ClusterRole basic",
                 "    - get on the URLs /version",
             ]
         );
@@ -643,6 +762,153 @@ mod tests {
         assert!(has("ClusterRoleBinding", "metrics", None));
         assert!(has("Role", "viewer", Some("argocd")));
         assert!(!has("Role", "gone", Some("argocd")));
+    }
+
+    /// The text if these are all ClusterRoleBindings, with the roles `cluster-admin`, `ops`,
+    /// `basic` and `cleaner`.
+    async fn with_cluster_bindings(bindings: Vec<Value>) -> String {
+        let mut lists = some_lists();
+        let cleaner = rights(&["delete"], "*", &["*"]);
+        let roles = lists[3].as_mut().unwrap();
+        roles.push(role("ClusterRole", "cleaner", json!([cleaner])));
+        lists[1] = Some(bindings);
+        connect(lists).await.access().await.text
+    }
+
+    #[tokio::test]
+    async fn no_binding_can_pass_for_a_default_one() {
+        let admin = ("ClusterRole", "cluster-admin");
+        let ops = ("ClusterRole", "ops");
+        let user = |name: &str| json!([{ "kind": "User", "name": name }]);
+        for (role, subjects, shown) in [
+            (
+                admin,
+                user("system:anonymous"),
+                "User system:anonymous (everybody, also without a login)",
+            ),
+            (
+                admin,
+                user("system:kube-scheduler"),
+                "User system:kube-scheduler",
+            ),
+            (
+                admin,
+                account("kube-system", "x"),
+                "ServiceAccount kube-system/x",
+            ),
+            (
+                ops,
+                user("system:anonymous"),
+                "User system:anonymous (everybody, also without a login)",
+            ),
+            (
+                ops,
+                user("system:serviceaccount:ci:bot"),
+                "User system:serviceaccount:ci:bot (a ServiceAccount, as namespace and name)",
+            ),
+            (
+                ops,
+                account("kube-system", "default"),
+                "ServiceAccount kube-system/default",
+            ),
+            (
+                ops,
+                group("system:serviceaccounts:ci"),
+                "Group system:serviceaccounts:ci (every ServiceAccount of namespace ci)",
+            ),
+            (
+                ("ClusterRole", "cleaner"),
+                group("system:authenticated"),
+                "Group system:authenticated (everybody who is logged in, and every ServiceAccount)",
+            ),
+        ] {
+            let text =
+                with_cluster_bindings(vec![of_kubernetes(binding("system:x", role, subjects))])
+                    .await;
+            assert!(
+                text.contains(&format!(" is given by system:x to {shown}\n")),
+                "{text}"
+            );
+            assert!(!text.contains("Not listed"), "{text}");
+        }
+        for (name, role, subjects) in [
+            ("system:kube-scheduler", ops, user("system:kube-scheduler")),
+            ("system:controller:job", ops, account("kube-system", "job")),
+            ("system:node-proxier", ops, group("system:nodes")),
+            (
+                "system:info",
+                ("ClusterRole", "basic"),
+                group("system:unauthenticated"),
+            ),
+        ] {
+            let text =
+                with_cluster_bindings(vec![of_kubernetes(binding(name, role, subjects))]).await;
+            assert!(text.contains("Not listed: 1 default bindings"), "{text}");
+        }
+        let scheduler = || user("system:kube-scheduler");
+        for listed in [
+            binding("system:kube-scheduler", ops, scheduler()),
+            of_kubernetes(binding("kube-scheduler", ops, scheduler())),
+            of_kubernetes(binding("system:controller:job", ops, account("ci", "job"))),
+        ] {
+            let text = with_cluster_bindings(vec![listed]).await;
+            assert!(!text.contains("Not listed"), "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_most_dangerous_roles_come_first() {
+        let mut lists = some_lists();
+        let roles = lists[3].as_mut().unwrap();
+        let change = rights(&["patch"], RBAC, &["clusterroles"]);
+        roles.push(role("ClusterRole", "changer", json!([change])));
+        lists[1] = Some(
+            ["gone", "ops", "changer", "cluster-admin"]
+                .iter()
+                .enumerate()
+                .map(|(n, name)| binding(&format!("b{n}"), ("ClusterRole", name), group("devs")))
+                .collect(),
+        );
+        let order = |text: &str| {
+            let given = text.lines().filter(|line| line.contains(" is given by "));
+            let names = given.map(|line| line.split(' ').nth(4).unwrap().to_string());
+            names.collect::<Vec<_>>()
+        };
+        let text = connect(lists.clone()).await.access().await.text;
+        let expected = ["cluster-admin", "changer", "ops", "gone"];
+        assert_eq!(order(&text), expected, "{text}");
+        lists[3] = None;
+        let text = connect(lists).await.access().await.text;
+        assert_eq!(order(&text).len(), 4, "{text}");
+        assert!(
+            !text.contains("does not exist, so it gives nothing until somebody creates it) is"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_name_cannot_pass_for_another_part_of_the_text() {
+        let mut lists = some_lists();
+        let name = "x\n  - RoleBinding fake to Group all gives Role \"everything\"";
+        let subjects = json!([
+            { "kind": "User", "name": "anna, Group system:masters" }, { "kind": "User", "name": "Zoë" }
+        ]);
+        lists[0] = Some(vec![binding(name, ("Role", "a (notable"), subjects)]);
+        let text = connect(lists).await.access().await.text;
+        let line = "  - RoleBinding \"x   - RoleBinding fake to Group all gives Role  everything \" to User \"anna, Group system:masters\", User Zoë gives Role \"a (notable\" (does not exist, so it gives nothing until somebody creates it)";
+        assert!(text.lines().any(|found| found == line), "{text}");
+    }
+
+    #[tokio::test]
+    async fn no_bindings_can_mean_that_the_namespace_does_not_exist() {
+        let note = "(0):\n  - none, as for a namespace that does not exist\n";
+        let mut lists = some_lists();
+        lists[0] = Some(vec![]);
+        let text = connect(lists.clone()).await.access().await.text;
+        assert!(text.contains(note), "{text}");
+        lists[0] = None;
+        let text = connect(lists).await.access().await.text;
+        assert!(!text.contains(note), "{text}");
     }
 
     #[tokio::test]
@@ -655,8 +921,10 @@ mod tests {
             assert!(text.contains(&note), "{text}");
         }
         assert!(!text.contains("\nRoles: could"), "{text}");
-        let unknown = "deployers to Group devs, User anna: ClusterRole ops (not found, so its rights are unknown)";
+        let unknown = "deployers to Group devs, User anna gives ClusterRole ops (its rules could not be read)";
         assert!(text.contains(unknown), "{text}");
+        let missing = "lost to Group devs gives Role gone (does not exist";
+        assert!(text.contains(missing), "{text}");
     }
 
     #[tokio::test]
@@ -669,7 +937,10 @@ mod tests {
             text.contains("\nRoles: old, the latest read failed\n"),
             "{text}"
         );
-        assert!(text.contains("viewers to ServiceAccount ci/bot"), "{text}");
+        assert!(
+            text.contains("viewers to ServiceAccount ci/bot gives Role viewer\n"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -699,27 +970,32 @@ mod tests {
         let roles = vec![role("Role", "viewer", rules)];
         let lists = [Some(bindings), Some(vec![]), Some(roles), Some(vec![])];
         let text = connect(lists).await.access().await.text;
-        assert!(text.contains("u11, and 2 more: Role viewer\n"), "{text}");
+        assert!(
+            text.contains("to User u0, User u1, User u2, User u3, and 10 more gives Role viewer\n"),
+            "{text}"
+        );
         assert!(text.contains("\n  - (1 more, not listed)\n"), "{text}");
         assert!(text.ends_with("\n    - (3 more, not listed)"), "{text}");
-        assert_eq!(text.matches("\n  - Role viewer:\n").count(), 1);
+        assert_eq!(text.matches("\n  - Role viewer\n").count(), 1);
     }
 
     #[test]
     fn names_the_rights_that_matter_most() {
-        const IN_CLUSTER: bool = true;
-        let found = |rules: Vec<Value>, in_cluster| {
+        const IN_CLUSTER: Option<&str> = None;
+        const HERE: Option<&str> = Some("argocd");
+        let found = |rules: Vec<Value>, only_in| {
             let object = json!({ "rules": rules });
             let facts =
                 wackops_kube::access::access_facts("rbac.authorization.k8s.io/v1", "Role", &object);
             match facts {
-                Some(AccessFacts::Role(rules)) => powers(&rules, in_cluster).join("; "),
+                Some(AccessFacts::Role(rules)) => powers(&rules, only_in).join("; "),
                 other => panic!("{other:?}"),
             }
         };
         let change = "can change access rights";
         let act = "can act as somebody else";
         let start = "can start or change Pods";
+        let hook = "can read and change what others send to the API server";
         for (verbs, api, resource, in_namespace, in_cluster) in [
             (["get"], "", "pods", "", ""),
             (["patch"], RBAC, "rolebindings", change, change),
@@ -767,29 +1043,139 @@ mod tests {
             (["create"], "apps", "deployments", start, start),
             (["patch"], "batch", "cronjobs", start, start),
             (["create"], "example.com", "deployments", "", ""),
+            (
+                ["patch"],
+                "",
+                "pods/ephemeralcontainers",
+                "can run commands in Pods",
+                "can run commands in Pods",
+            ),
+            (
+                ["patch"],
+                "admissionregistration.k8s.io",
+                "mutatingwebhookconfigurations",
+                "",
+                hook,
+            ),
+            (
+                ["create"],
+                "admissionregistration.k8s.io",
+                "validatingwebhookconfigurations",
+                "",
+                hook,
+            ),
+            (
+                ["deletecollection"],
+                "*",
+                "*",
+                "can delete objects of every kind",
+                "can delete objects of every kind",
+            ),
+            (
+                ["delete"],
+                "",
+                "namespaces",
+                "can change or delete this namespace",
+                "can change or delete namespaces",
+            ),
+            (["create"], "", "namespaces", "", ""),
+            (
+                ["update"],
+                "certificates.k8s.io",
+                "certificatesigningrequests/approval",
+                "",
+                "",
+            ),
         ] {
             let rule = rights(&verbs, api, &[resource]);
-            assert_eq!(found(vec![rule.clone()], false), in_namespace, "{resource}");
+            assert_eq!(found(vec![rule.clone()], HERE), in_namespace, "{resource}");
             assert_eq!(found(vec![rule], IN_CLUSTER), in_cluster, "{resource}");
+        }
+        let approve = || {
+            let change = rights(
+                &["update"],
+                "certificates.k8s.io",
+                &["certificatesigningrequests/approval"],
+            );
+            vec![
+                change,
+                rights(&["approve"], "certificates.k8s.io", &["signers"]),
+            ]
+        };
+        assert_eq!(
+            found(approve(), IN_CLUSTER),
+            "can approve certificates, which can be logins"
+        );
+        assert_eq!(found(approve(), HERE), "");
+        for (verb, resource, name, expected) in [
+            ("create", "pods", "web", ""),
+            ("patch", "pods", "web", start),
+            ("create", "pods/exec", "web", "can run commands in Pods"),
+            (
+                "delete",
+                "namespaces",
+                "argocd",
+                "can change or delete this namespace",
+            ),
+            ("delete", "namespaces", "other", ""),
+        ] {
+            let mut rule = rights(&[verb], "", &[resource]);
+            rule["resourceNames"] = json!([name]);
+            assert_eq!(
+                found(vec![rule], HERE),
+                expected,
+                "{verb} {resource} {name}"
+            );
         }
         let mut named = rights(&["get"], "", &["secrets"]);
         named["resourceNames"] = json!(["tls"]);
         assert_eq!(
-            found(vec![named.clone()], false),
+            found(vec![named.clone()], HERE),
             "can read some Secrets by name"
         );
         let mut all_named = rights(&["*"], "*", &["*"]);
         all_named["resourceNames"] = json!(["tls"]);
         assert!(!found(vec![all_named], IN_CLUSTER).contains(EVERYTHING));
         let both = vec![named, rights(&["get"], "", &["*"])];
-        assert!(found(both, false).starts_with("can read Secrets"));
-        let all_of_core = found(vec![rights(&["*"], "", &["*"])], false);
-        assert_eq!(all_of_core.split("; ").count(), 5, "{all_of_core}");
+        assert!(found(both, HERE).starts_with("can read Secrets"));
+        let all_of_core = found(vec![rights(&["*"], "", &["*"])], HERE);
+        assert_eq!(all_of_core.split("; ").count(), 6, "{all_of_core}");
     }
 
     #[tokio::test]
     async fn a_question_can_include_the_access_rights() {
-        let connected = connect(some_lists()).await;
+        let mut lists = some_lists();
+        for (list, name, role, subjects) in [
+            (
+                1,
+                "a",
+                ("ClusterRole", "cluster-admin"),
+                account("sec", "ext-authorization"),
+            ),
+            (
+                1,
+                "my-token",
+                ("ClusterRole", "cluster-admin"),
+                account("vault", "vault-token"),
+            ),
+            (
+                0,
+                "password",
+                ("Role", "db-secret"),
+                account("ci", "api-key"),
+            ),
+            (0, "b", ("Role", "authorization"), group("credentials")),
+        ] {
+            let bindings = lists[list].as_mut().unwrap();
+            bindings.push(binding(name, role, subjects));
+        }
+        let roles = lists[2].as_mut().unwrap();
+        for name in ["db-secret", "authorization"] {
+            let secrets = rights(&["get"], "", &["secrets"]);
+            roles.push(role("Role", name, json!([secrets])));
+        }
+        let text = connect(lists.clone()).await.access().await.text;
+        let connected = connect(lists).await;
         connected
             .engine
             .save_ai_profile(ai_profile("http://127.0.0.1:11434/v1"))
@@ -810,14 +1196,11 @@ mod tests {
             scrub_network_and_pii: None,
         };
         let prepared = connected.engine.prepare_ai_prompt(request).await.unwrap();
-        let prepared = serde_json::to_string(&prepared).unwrap();
-        assert!(
-            prepared.contains("Access rights in namespace argocd"),
-            "{prepared}"
-        );
-        assert!(
-            prepared.contains("RoleBinding deployers to Group devs, User anna: ClusterRole ops"),
-            "{prepared}"
+        // The redaction takes nothing out, also if a name ends like the one of a credential
+        assert_eq!(prepared.attachments[0].redacted_preview, text);
+        assert_eq!(
+            prepared.attachments[0].label,
+            "Access rights in namespace argocd"
         );
     }
 }
