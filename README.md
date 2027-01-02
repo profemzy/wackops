@@ -191,3 +191,11 @@ For a Windows release, `scripts/build-windows.ps1` emits:
 
 Unless a signing tool is configured with `WACKOPS_SIGN_TOOL`, release artifacts are explicitly labeled `UNSIGNED`.
 Windows Defender SmartScreen may warn on unsigned executables; verify `SHA256SUMS.txt` with `Get-FileHash -Algorithm SHA256` before installation.
+
+## License
+
+WackOps is open source under the [Apache License 2.0](LICENSE).
+You may use, change and share it, also commercially.
+If you share it, include the license and the notices in [NOTICE](NOTICE), and mark the files you changed.
+The [LICENSE](LICENSE) has the exact terms.
+The license gives no right to use the names and logos of WackOps and InfoTitans as trademarks.
