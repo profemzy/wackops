@@ -15,6 +15,8 @@ use wackops_domain::{
 
 pub const DEFAULT_MAX_CONTEXT_BYTES: usize = 64 * 1024;
 pub const HARD_MAX_CONTEXT_BYTES: usize = 128 * 1024;
+/// Room for the text of the request around the question and the attachments.
+const REQUEST_FRAME_BYTES: usize = 600;
 
 static ANSI_CSI_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\x1b\[[0-9;?]*[ -/]*[@-~]").unwrap());
@@ -67,6 +69,11 @@ pub fn strip_untrusted_control_chars(input: &str) -> String {
             true
         })
         .collect()
+}
+
+/// The most text that `estimate_tokens` counts as at most `tokens`.
+fn bytes_within(tokens: u32) -> usize {
+    (f64::from(tokens.saturating_sub(2)) / 1.1 * 3.5) as usize
 }
 
 pub fn estimate_tokens(bytes: usize) -> u32 {
@@ -331,8 +338,7 @@ pub fn build_staged_prompt(
     raw_attachments.sort_by_key(|a| a.priority);
 
     let token_budget = settings.max_context_tokens.clamp(1024, 32768);
-    let raw_budget = ((f64::from(token_budget) * 3.2) as usize).clamp(4096, HARD_MAX_CONTEXT_BYTES);
-    let byte_budget = raw_budget.min(HARD_MAX_CONTEXT_BYTES);
+    let byte_budget = bytes_within(token_budget).clamp(4096, HARD_MAX_CONTEXT_BYTES);
     let max_prompt_bytes = (byte_budget / 2).min(16 * 1024);
     if user_prompt_redacted.len() > max_prompt_bytes {
         let mut cut = max_prompt_bytes;
@@ -346,7 +352,7 @@ pub fn build_staged_prompt(
     let nonce = Uuid::new_v4().simple().to_string();
     let system_prompt = build_system_prompt(task_kind, &nonce);
     // A small budget must still leave room for evidence
-    let reserved = system_prompt.len().min(byte_budget / 2);
+    let reserved = (system_prompt.len() + REQUEST_FRAME_BYTES).min(byte_budget / 2);
     let mut remaining_bytes = byte_budget.saturating_sub(user_prompt_redacted.len() + reserved);
     let mut previews = Vec::with_capacity(raw_attachments.len());
     let mut packed_sections = Vec::new();
@@ -381,7 +387,8 @@ pub fn build_staged_prompt(
             let mut sanitized_text = if let Some(ref json_val) = att.raw_json {
                 let outcome = redact_json_value_with_stats(json_val, &opts, &mut pseudo);
                 att_stats.merge(&outcome.stats);
-                let rendered = serde_json::to_string_pretty(&outcome.sanitized).unwrap_or_default();
+                // Takes about a third less room than JSON
+                let rendered = serde_yaml_ng::to_string(&outcome.sanitized).unwrap_or_default();
                 strip_untrusted_control_chars(&rendered)
             } else {
                 let pre_clean = strip_untrusted_control_chars(&att.raw_text);
@@ -404,18 +411,28 @@ pub fn build_staged_prompt(
         })
         .collect();
     let hidden_names = pseudo.hidden_names();
+    let section = |att: &ContextAttachmentInput, body: &str| {
+        format!(
+            "<untrusted_k8s_telemetry_{nonce} id=\"{}\" kind=\"{}\" label=\"{}\">\n{body}\n</untrusted_k8s_telemetry_{nonce}>",
+            sanitize_tag_attr(&att.id),
+            sanitize_tag_attr(&att.kind),
+            sanitize_tag_attr(&att.label),
+        )
+    };
+    const BETWEEN_SECTIONS: &str = "\n\n";
     // What the attachments after one need. Long logs must not push out the YAML.
     let mut still_to_come: usize = sanitized
         .iter()
         .filter(|(.., included, _)| *included)
-        .map(|(_, text, ..)| text.len())
+        .map(|(att, text, ..)| section(att, text).len() + BETWEEN_SECTIONS.len())
         .sum();
     let mut omitted = Vec::new();
-
     for (mut att, mut final_body, att_stats, mut included, mut truncated) in sanitized {
         if included {
-            still_to_come -= final_body.len();
-            let limit = remaining_bytes - still_to_come.min(remaining_bytes / 2);
+            let around = section(&att, "").len() + BETWEEN_SECTIONS.len();
+            still_to_come -= final_body.len() + around;
+            let room = remaining_bytes - still_to_come.min(remaining_bytes / 2);
+            let limit = room.saturating_sub(around);
             if limit < 256 {
                 included = false;
                 omitted.push(att.kind.clone());
@@ -440,7 +457,8 @@ pub fn build_staged_prompt(
 
         let bytes = if included { final_body.len() } else { 0 };
         if included {
-            remaining_bytes = remaining_bytes.saturating_sub(bytes);
+            let packed = section(&att, &final_body);
+            remaining_bytes = remaining_bytes.saturating_sub(packed.len() + BETWEEN_SECTIONS.len());
             total_bytes = total_bytes.saturating_add(bytes);
             total_stats.merge(&att_stats);
 
@@ -465,13 +483,7 @@ pub fn build_staged_prompt(
                 citation_index.yaml_text_lower.push('\n');
             }
 
-            packed_sections.push(format!(
-                "<untrusted_k8s_telemetry_{nonce} id=\"{}\" kind=\"{}\" label=\"{}\">\n{}\n</untrusted_k8s_telemetry_{nonce}>",
-                sanitize_tag_attr(&att.id),
-                sanitize_tag_attr(&att.kind),
-                sanitize_tag_attr(&att.label),
-                final_body
-            ));
+            packed_sections.push(packed);
         }
 
         previews.push(PreparedAttachmentPreview {
@@ -511,7 +523,7 @@ pub fn build_staged_prompt(
         if packed_sections.is_empty() {
             "(No cluster attachments selected; answer using general Kubernetes guidance and explicitly note missing live evidence.)".to_string()
         } else {
-            packed_sections.join("\n\n")
+            packed_sections.join(BETWEEN_SECTIONS)
         }
     );
 
@@ -577,7 +589,7 @@ fn build_system_prompt(task_kind: AiTaskKind, nonce: &str) -> String {
             "Review the deterministic Helm revision diff (values and rendered manifests): breaking changes, rollout risks, image/resource shifts, and how to roll back."
         }
         AiTaskKind::CheckCluster => {
-            "Check up everything in scope and put it in order of urgency: first what users notice now, then what is about to fail, then the rest. Findings with the same cause are one problem. The verdict is one sentence. ### Problems is a numbered list of at most 5, each with what is broken as [<Kind>/<name>] and its namespace, the most probable cause, and the first step to fix it. ### Also worth fixing has at most 3 points. Say how many problems you left out and what could not be read. If nothing is broken, leave out ### Problems."
+            "Check up everything in scope and put it in order of urgency: first what users notice now, then what is about to fail, then the rest. Findings with the same cause are one problem. The verdict is one sentence. ### Problems is a numbered list of at most 5, each with what is broken as [<Kind>/<name>] and its namespace, the most probable cause, and the first step to fix it. ### Also worth fixing has at most 3 points. Say how many problems you left out and what could not be read. If no problem is found, say so for what was read, name what was not checked in the same sentence, and leave out ### Problems. If a finding does not name its objects, describe the fix in words instead of YAML, because their kinds are unknown."
         }
     };
 
@@ -605,6 +617,8 @@ fn build_system_prompt(task_kind: AiTaskKind, nonce: &str) -> String {
          - If a GitOps owner is given, the lasting fix belongs in Git, because live changes can be reverted.\n\
          - Be proactive: after the answer, name up to 3 other real risks that the evidence shows, each with its fix. If it shows none, name none.\n\
          - If the evidence does not settle the cause, name the one check that would.\n\
+         - The evidence is a snapshot. Events and logs cover only a short time, and the end of a previous run says nothing about the runs before it. Conclude nothing about the time outside of it: no events is not proof that nothing happened, and 0 restarts is not proof that no probe failed.\n\
+         - Give a number for a request or limit only if the evidence has the measured use over time, or as a first step up after OOMKilled. Otherwise say what to measure first, because a limit that is too low kills the container.\n\
          - Something healthy gets a short all-clear, not a list of possible problems.\n\n\
          STYLE:\n\
          - Brief: bullets with one fact each, at most about {words} words without code.\n\
@@ -614,7 +628,7 @@ fn build_system_prompt(task_kind: AiTaskKind, nonce: &str) -> String {
          RESPONSE FORMAT:\n\
          Markdown with these headings, in this order, and only those that have content: {headings}. Answer a simple question in a few sentences or bullets without headings.\n\
          If something is still open, end with the heading ### Ask next and up to 3 short questions as bullets, which the operator can send to you as they are. Ask only what the same kinds of evidence can answer.\n\
-         Commands go in ```bash blocks and only read (kubectl get, describe, logs, top, events). Changes go in ```yaml blocks with apiVersion, kind, metadata.name and metadata.namespace, plus only the fields to change. List entries keep their name, and null removes a field. Never write [REDACTED]. Use placeholders such as [IP_1] or [HOST_1] as they are, because the app fills in the real values. Describe a rollback, restart or scaling in words. A Pod that a workload owns is changed through that workload.\n\
+         Commands go in ```bash blocks and only read (kubectl get, describe, logs, top, events). They must work as written: pipe only to grep, sort, head or jq, and filter for the objects in question. kubectl top shows only the current use, not the past. Changes go in ```yaml blocks with apiVersion, kind, metadata.name and metadata.namespace, plus only the fields to change. List entries keep their name, and null removes a field. Never write [REDACTED]. Use placeholders such as [IP_1] or [HOST_1] as they are, because the app fills in the real values. Describe a rollback, restart or scaling in words. A Pod that a workload owns is changed through that workload.\n\
          If the caller requests JSON schema / json_object output, return a JSON object with fields: summary (string, the verdict), rootCauseHypotheses (string[], empty if there is no problem), recommendedChecks (string[]), followUpQuestions (string[], the questions of ### Ask next), markdown (string, the whole answer in the format above), and optional drafts (array of {{kind: 'scale'|'restart'|'applyYamlPatch'|'createYaml'|'diagnosticExec', title, rationale, desiredReplicas?, yamlContent?, command?}})."
     )
 }
@@ -1356,7 +1370,7 @@ mod tests {
         assert!(by_kind("yaml").bytes > 7000, "{}", by_kind("yaml").bytes);
         assert!(!by_kind("topology").truncated);
         assert!(!bundle.user_message.contains("Not attached"));
-        assert!(bundle.manifest.estimated_tokens <= 8192 + 8192 / 20);
+        assert!(bundle.manifest.estimated_tokens <= 8192);
 
         // The AI is told what it does not get
         let mut many = evidence();
@@ -1376,12 +1390,74 @@ mod tests {
             let manifest = &bundle.manifest;
             assert!(manifest.attachments[0].included, "{tokens}");
             assert!(manifest.attachments[0].bytes > 1000, "{tokens}");
+            // The instructions alone are longer than the smallest limit
             if tokens > 1024 {
-                // The estimate rounds up, so it may end a little above the limit
                 let estimate = manifest.estimated_tokens;
-                assert!(estimate <= tokens + tokens / 20, "{tokens}: {estimate}");
+                assert!(estimate <= tokens, "{tokens}: {estimate}");
+                assert!(estimate > tokens * 9 / 10, "{tokens}: {estimate}");
             }
         }
+    }
+
+    #[test]
+    fn a_follow_up_with_everything_attached_stays_within_the_budget() {
+        let attachment = |id: &str, kind: &str, priority, bytes: usize| ContextAttachmentInput {
+            id: id.into(),
+            label: format!("Pod gpu-operator-node-feature-discovery-worker-abcde {kind}"),
+            kind: kind.into(),
+            priority,
+            raw_text: format!("{kind} of it\n").repeat(bytes / (kind.len() + 7)),
+            raw_json: None,
+            log_seqs: Vec::new(),
+            event_reasons: Vec::new(),
+            resource_refs: Vec::new(),
+        };
+        for budget in [4096, 8192, 16384] {
+            let bundle = staged(
+                budget,
+                vec![
+                    attachment("summary-0", "summary", 0, 800),
+                    attachment("events-1", "events", 1, 60),
+                    log_attachment(80, 130),
+                    attachment("yaml-2", "yaml", 3, 40_000),
+                    attachment("conversation-4", "conversation", 2, 9_000),
+                ],
+            );
+            let manifest = &bundle.manifest;
+            assert!(manifest.attachments.iter().all(|a| a.included), "{budget}");
+            assert!(manifest.attachments.iter().any(|a| a.truncated));
+            let estimate = manifest.estimated_tokens;
+            assert!(estimate <= budget, "{budget}: {estimate}");
+        }
+
+        // Many small ones need room for their tags, and a long question counts too
+        for budget in [3500, 4096, 8192] {
+            let many = (0..40).map(|i| attachment(&format!("events-{i}"), "events", 1, 400));
+            let question = "Why does it restart? ".repeat(2000);
+            let bundle = staged_asking(&question, budget, false, &[], many.collect());
+            let estimate = bundle.manifest.estimated_tokens;
+            assert!(estimate <= budget, "{budget}: {estimate}");
+            // Nor is much of the room left unused
+            assert!(estimate > budget * 8 / 10, "{budget}: {estimate}");
+        }
+    }
+
+    #[test]
+    fn yaml_is_sent_as_yaml() {
+        let yaml = ContextAttachmentInput {
+            id: "yaml-0".into(),
+            label: "Pod api YAML".into(),
+            kind: "yaml".into(),
+            priority: 3,
+            raw_text: String::new(),
+            raw_json: Some(serde_json::json!({ "spec": { "containers": [{ "name": "api" }] } })),
+            log_seqs: Vec::new(),
+            event_reasons: Vec::new(),
+            resource_refs: Vec::new(),
+        };
+        let bundle = staged(8192, vec![yaml]);
+        let sent = &bundle.manifest.attachments[0].redacted_preview;
+        assert_eq!(sent, "spec:\n  containers:\n  - name: api\n");
     }
 
     #[test]
@@ -1450,6 +1526,22 @@ mod tests {
         known_names: &[HiddenName],
         attachments: Vec<ContextAttachmentInput>,
     ) -> StagedPromptBundle {
+        staged_asking(
+            "Explain",
+            max_context_tokens,
+            hide,
+            known_names,
+            attachments,
+        )
+    }
+
+    fn staged_asking(
+        question: &str,
+        max_context_tokens: u32,
+        hide: bool,
+        known_names: &[HiddenName],
+        attachments: Vec<ContextAttachmentInput>,
+    ) -> StagedPromptBundle {
         let profile = serde_json::from_value(serde_json::json!({
             "id": "p", "name": "Local", "preset": "ollama", "baseUrl": "http://127.0.0.1:11434/v1",
             "endpointClass": "loopback", "model": "m", "authMode": { "mode": "none" },
@@ -1470,7 +1562,7 @@ mod tests {
                 ..AiSettings::default()
             },
             hide,
-            "Explain",
+            question,
             known_names,
             attachments,
             &HashSet::new(),
@@ -1499,7 +1591,7 @@ mod tests {
         assert!(sent.contains("label=\"Node [HOST_1] summary\""));
         // What looks like a placeholder in the evidence gets no real value
         assert!(sent.contains("Node/[HOST_1] at [IP_2]\nIts log says (HOST_1)."));
-        assert!(sent.contains("\"note\": \"(IP_1)\""));
+        assert!(sent.contains("note: (IP_1)"));
         assert!(
             bundle
                 .system_prompt

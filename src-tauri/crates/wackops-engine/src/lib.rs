@@ -5266,13 +5266,21 @@ mod tests {
                 &NamespaceScope::AllNamespaces,
             )
             .await;
+        let pods = pods.data.unwrap();
+        let all_pods: Vec<_> = pods.iter().map(|p| p.resource_ref.clone()).collect();
         let pod = pods
-            .data
-            .unwrap()
             .into_iter()
             .find(|p| p.status_label == "CrashLoopBackOff")
             .unwrap()
             .resource_ref;
+        let mut quiet = None;
+        for other in all_pods {
+            let detail = engine.get_detail(&other, gen1).await.data.unwrap();
+            if detail.events.is_empty() && detail.events_error.is_none() {
+                quiet = Some(other);
+                break;
+            }
+        }
         let log_line = |seq, text: &str| wackops_domain::LogLine {
             seq,
             timestamp: None,
@@ -5292,7 +5300,14 @@ mod tests {
                 task_kind: AiTaskKind::ExplainResource,
                 profile_id: Some(prof.id.clone()),
                 user_prompt: "Explain this resource".into(),
-                attachments: vec![AiAttachmentSpec::ResourceSummary { target: pod }, logs],
+                attachments: vec![
+                    AiAttachmentSpec::ResourceSummary { target: pod },
+                    logs,
+                    AiAttachmentSpec::ResourceEvents {
+                        target: quiet.unwrap(),
+                        max_events: None,
+                    },
+                ],
                 disabled_attachment_ids: Vec::new(),
                 scrub_network_and_pii: None,
             })
@@ -5309,11 +5324,18 @@ mod tests {
                 .redacted_preview
                 .contains("previous run ended: reason=Error, exitCode=1")
         );
-        assert!(
-            summary.attachments[1]
-                .redacted_preview
+        assert!(summary.attachments.iter().any(|a| {
+            a.redacted_preview
                 .contains("the last 2 of the 2 lines loaded in the app")
-        );
+        }));
+
+        // What is known covers only a part of the past
+        let sent = |kind: &str| {
+            let found = summary.attachments.iter().find(|a| a.kind == kind);
+            &found.unwrap().redacted_preview
+        };
+        assert!(sent("summary").contains("how the runs before that one ended is not known"));
+        assert!(sent("events").contains("so this says nothing about earlier"));
 
         // A check-up sends the counts and the findings that the interface has just read
         let scope = NamespaceScope::AllNamespaces;

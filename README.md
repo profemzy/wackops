@@ -2,7 +2,55 @@
 
 By InfoTitans ([wackops.com](https://wackops.com) | [infotitans.com](https://infotitans.com)).
 
-Native desktop Kubernetes operations workbench for Windows, macOS and Linux, built with Rust, Tauri 2, and React/TypeScript.
+WackOps is a native desktop workbench for Kubernetes on Windows, macOS and Linux.
+It is made for clusters that run GPU and AI workloads next to everything else.
+It shows what a change affects before you make it, respects GitOps, and works without an account, an agent in the cluster or an AI service.
+Built with Rust, Tauri 2 and React.
+
+## What It Does
+
+### GPUs and AI services
+
+- Shows who holds the GPUs, what waits for them and why, and what is free on one node.
+- Knows whole GPUs, shares (time-slicing and MPS) and MIG partitions.
+- Follows the start of a model server: copying model files, loading the model, ready or failed.
+- Lists KServe, NVIDIA NIM and Ray services, what KEDA does with them, and the GPU queues of Kueue.
+- Shows live memory, load, temperature, power and errors from NVIDIA's DCGM exporter, if you turn it on.
+
+### Preview of every change
+
+- A change shows its differences, your permissions, a dry run on the server, and what else it affects: Pods, Services, routes, autoscalers and GPUs.
+- Warns if the new Pods of a change may not find a free GPU.
+- The Dependency Map simulates a delete, a restart or scaling to 0 without changing anything.
+
+### GitOps
+
+- Names the Argo CD Application, Flux object or Helm release that manages an object, and warns that it can undo a live change.
+- Turns an edit into a patch for your Git repository, also in Read-Only mode.
+
+### Incidents, with optional AI
+
+- Incident Lens finds problems with fixed rules, shows the evidence and says what to check next.
+- If you connect an OpenAI-compatible model, local or hosted, it can explain incidents, logs, YAML and GPU problems, and cite what it read.
+- AI is off by default and has no access to your cluster.
+  It only gets redacted data, which you can look at first unless you turn that off, and it cannot change anything itself.
+
+### Everyday Kubernetes work
+
+- Workloads, networking, configuration, storage, nodes, events and custom resources.
+- Logs, exec, port forwarding, YAML editing, rollout restarts and scaling.
+- Helm releases and their differences, and "Can I?" checks for RBAC.
+- Several kubeconfig files and clusters, projects, search, and a local record of your actions.
+
+## Why WackOps
+
+| You want to know | Often needs | In WackOps |
+| --- | --- | --- |
+| Why does this Pod not get a GPU? | `kubectl describe` for Pods and nodes, and adding up GPU requests by hand | The GPU & AI page shows how many GPUs are free on each node, who holds them and the reason |
+| What breaks if I restart or delete this? | Following owners, selectors and routes by hand | The preview and the Dependency Map list the affected objects |
+| Will Argo CD or Flux undo my change? | Reading labels and annotations | The object names its owner, and the edit becomes a patch for Git |
+| Is this zero really a zero? | Checking permissions and the connection | Unknown values are shown as unknown, with the reason |
+| Can I use AI without sending Secrets? | Cleaning up the text yourself | Values of Secret objects are never sent, other text is redacted, and you can look at the request first |
 
 ## Core Principles
 
@@ -23,11 +71,12 @@ src-tauri/                       Tauri 2 native host and Cargo workspace
   crates/wackops-kube/           Multi-file kubeconfig, kube-rs/rustls client, Helm v3, RBAC, mutations
   crates/wackops-engine/         Per-context isolated engine, generation guards, fuzzy search, demo sandbox
   crates/wackops-storage/        Bundled SQLite for prefs, Projects, redacted Activity
-  crates/wackops-graph/          Typed Kubernetes dependency graph with provenance and Incident Lens
+  crates/wackops-graph/          Dependency graph, effects of a change, GPUs, Incident Lens
   crates/wackops-diagnostics/    Secret redactor, rolling logs, zip exporter
+  crates/wackops-ai/             Optional client for OpenAI-compatible models, redacted context, citations
 docs/adr/                        Architecture Decision Records
 docs/design/                     Warm Precision design system and accessibility specification
-docs/release/                    Performance budgets, Windows packaging spec, release checklist
+docs/release/                    Performance budgets, packaging, release checklist
 scripts/build-unix.sh            Checks and installers for macOS and Linux
 scripts/build-windows.ps1        Repeatable Windows x64 NSIS build, checksum, and size-budget script
 ```
@@ -65,7 +114,6 @@ scripts/build-unix.sh
 # Windows
 powershell -ExecutionPolicy Bypass -File scripts/build-windows.ps1
 ```
-
 
 ## Where WackOps Keeps Its Data
 

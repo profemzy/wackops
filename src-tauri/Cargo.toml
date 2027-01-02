@@ -47,7 +47,7 @@ zip = { version = "2.4", default-features = false, features = ["deflate"] }
 name = "wackops"
 version.workspace = true
 edition.workspace = true
-description = "WackOps by InfoTitans - native Kubernetes operations desktop app built in Rust, with read-only-by-default guarded writes and optional private AI"
+description = "WackOps by InfoTitans - native Kubernetes desktop workbench in Rust for GPU and AI clusters: preview of what a change affects, patches for GitOps, optional private AI"
 
 [lib]
 name = "wackops_lib"
