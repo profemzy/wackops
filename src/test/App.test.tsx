@@ -642,9 +642,13 @@ describe('WackOps UI truthfulness and safety invariants', () => {
     const { getHomeOverview } = api;
     const late: Array<() => void> = [];
     let waits = false;
+    let fails = false;
     const overview = vi.fn(async (...args: Parameters<WackOpsApi['getHomeOverview']>) => {
       const podsTotal = args[2].kind === 'single' ? 2 : 7;
-      if (waits && podsTotal === 2) await new Promise<void>((resolve) => late.push(resolve));
+      if (waits && podsTotal === 2) {
+        await new Promise<void>((resolve) => late.push(resolve));
+        if (fails) throw new Error('timeout');
+      }
       return { ...(await getHomeOverview(...args)), podsTotal };
     });
     api.getHomeOverview = overview;
@@ -653,7 +657,7 @@ describe('WackOps UI truthfulness and safety invariants', () => {
     const nav = within(await screen.findByRole('navigation', { name: 'Primary' }));
     const choose = async (name: RegExp) => {
       fireEvent.click(screen.getByRole('button', { name: /^Namespace scope|^ns:/ }));
-      fireEvent.click(await screen.findByRole('option', { name }));
+      fireEvent.click((await screen.findAllByRole('option', { name }))[0]!);
     };
     await nav.findByRole('button', { name: 'Pods, 7' });
     const reads = overview.mock.calls.length;
@@ -670,6 +674,50 @@ describe('WackOps UI truthfulness and safety invariants', () => {
     await nav.findByRole('button', { name: 'Pods, 7' });
     await act(async () => late.forEach((answer) => answer()));
     expect(nav.getByRole('button', { name: 'Pods, 7' })).toBeInTheDocument();
+
+    // The namespace that is chosen already
+    await choose(/All namespaces/);
+    expect(nav.getByRole('button', { name: 'Pods, 7' })).toBeInTheDocument();
+
+    // The same with an older read that fails
+    late.length = 0;
+    fails = true;
+    await choose(/payments/);
+    await waitFor(() => expect(late.length).toBeGreaterThan(0));
+    await choose(/All namespaces/);
+    await nav.findByRole('button', { name: 'Pods, 7' });
+    await act(async () => late.forEach((answer) => answer()));
+    expect(nav.getByRole('button', { name: 'Pods, 7' })).toBeInTheDocument();
+  });
+
+  it('does not read the numbers of the cluster that is left behind', async () => {
+    const api = buildMockApi({ offline: false });
+    const [first] = await api.listContexts();
+    const second = { ...first!, id: 'second', name: 'second' };
+    api.listContexts = async () => [first!, second];
+    const { getHomeOverview, syncContext } = api;
+    api.selectContext = async (id) => [
+      id === 'second' ? 20 : 2,
+      id === 'second' ? second : first!,
+      { contextId: id, enabled: false, enabledAt: null, expiresAt: null, reason: null },
+    ];
+    api.syncContext = async (id) => ({ ...(await syncContext(id)), data: id === 'second' ? second : first! });
+    const overview = vi.fn(getHomeOverview);
+    api.getHomeOverview = overview;
+    setApiClientForTesting(api);
+    render(<App />);
+    const nav = within(await screen.findByRole('navigation', { name: 'Primary' }));
+    await nav.findByRole('button', { name: /^Pods, / });
+    fireEvent.click(nav.getByRole('button', { name: /^Events/ }));
+    fireEvent.click(screen.getByRole('button', { name: /^ns:/ }));
+    fireEvent.click(await screen.findByRole('option', { name: /payments/ }));
+    await nav.findByRole('button', { name: /^Pods, / });
+
+    overview.mockClear();
+    fireEvent.click(screen.getByTitle(`Context: ${first!.name}`));
+    fireEvent.click(await screen.findByRole('option', { name: /second/ }));
+    await nav.findByRole('button', { name: /^Pods, / });
+    expect(overview.mock.calls.map(([id]) => id)).not.toContain(first!.id);
   });
 
   it('says on the map which kinds could not be read', async () => {

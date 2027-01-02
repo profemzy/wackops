@@ -383,7 +383,9 @@ export function App() {
 
   // Home reads the numbers of the sidebar itself. Other pages need them too after a sync or a change.
   useEffect(() => {
-    if (!activeContextId || route === 'home' || countsReadForRef.current === countsKey) return;
+    // The ref changes first when another cluster is chosen
+    if (!activeContextId || activeContextIdRef.current !== activeContextId) return;
+    if (route === 'home' || countsReadForRef.current === countsKey) return;
     countsReadForRef.current = countsKey;
     getApi()
       .getHomeOverview(activeContextId, generation, scope)
@@ -733,6 +735,7 @@ export function App() {
   const handleChangeScope = useCallback(
     async (nextScope: NamespaceScope) => {
       setNsMenuOpen(false);
+      if (scopeLabel(nextScope) === scopeLabel(scope)) return;
       setScope(nextScope);
       setNavCounts(null);
       const nextGen = await getApi().setNamespaceScope(nextScope);
@@ -759,7 +762,7 @@ export function App() {
         setLiveAnnouncement(`Inspector cleared: resource is outside namespace ${nextScope.namespace}.`);
       }
     },
-    [selectedResource],
+    [scope, selectedResource],
   );
 
   const handleNavigate = useCallback(
