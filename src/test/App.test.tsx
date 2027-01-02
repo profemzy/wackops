@@ -601,6 +601,44 @@ describe('WackOps UI truthfulness and safety invariants', () => {
     expect(screen.getByText(/Do not delete or move the database/)).toBeInTheDocument();
   });
 
+  it('says on the map which kinds could not be read', async () => {
+    const api = buildMockApi({ offline: false });
+    const liveGraph = api.getDependencyGraph;
+    let kinds = ['secrets', 'nodes'];
+    Object.assign(api, {
+      getDependencyGraph: async (...args: Parameters<WackOpsApi['getDependencyGraph']>) => {
+        const answer = await liveGraph(...args);
+        const unread = kinds.map((resource) => ({
+          resource,
+          error: { code: 'FORBIDDEN', message: `No right to list ${resource}`, retryable: false },
+        }));
+        return { ...answer, data: { ...answer.data!, unread } };
+      },
+    });
+    setApiClientForTesting(api);
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: /^Dependency Map/ }));
+    const note = await screen.findByText(/Objects and connections may be missing or out of date/);
+    const banner = note.closest<HTMLElement>('[role="status"]')!;
+    expect(banner).toHaveTextContent('secrets: No right to list secrets');
+    expect(banner).toHaveTextContent('nodes: No right to list nodes');
+    expect(banner.querySelector('details')).toBeNull();
+    expect(screen.getByText(/found no resources in this scope, but it could not read everything/)).toBeInTheDocument();
+
+    // Many kinds take one line until somebody wants the reasons
+    kinds = ['nodes', 'pods', 'services', 'jobs'];
+    fireEvent.click(screen.getByRole('button', { name: /Refresh|Reload/ }));
+    await screen.findByText(/Could not read: nodes, pods, services, jobs\./);
+    const summary = screen.getByText('Show the reasons');
+    expect(summary.closest('details')).not.toHaveAttribute('open');
+    expect(summary.closest('details')).toHaveTextContent('jobs: No right to list jobs');
+
+    kinds = [];
+    fireEvent.click(screen.getByRole('button', { name: /Refresh|Reload/ }));
+    await waitFor(() => expect(screen.queryByText(/may be missing or out of date/)).not.toBeInTheDocument());
+    expect(screen.getByText('Zero resources found in this scope.')).toBeInTheDocument();
+  });
+
   it('asks about the blast radius of a mapped resource together with its connections', async () => {
     const api = buildMockApi({ offline: false });
     const settings = await api.getAiSettings();

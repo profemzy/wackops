@@ -3,6 +3,7 @@ import { ArrowRight, BrainCircuit, ChevronDown, ChevronRight, Eye, RefreshCw, Sh
 import { getApi } from '@/api/client';
 import { HealthBadge } from '@/components/StatusBadge';
 import { RequestStateBanner } from '@/components/RequestStateBanner';
+import { UnreadBanner } from '@/components/UnreadBanner';
 import { AiContextManifest } from '@/components/ai/AiContextManifest';
 import { AiAnalysisCard } from '@/components/ai/AiAnalysisCard';
 import { buildClusterCheck } from '@/components/ai/evidence';
@@ -21,7 +22,7 @@ import type {
   RequestState,
   ResourceRef,
 } from '@/types/ipc';
-import { allowsNumericCount, formatRelativeTime, incidentGapNote, scopeLabel } from '@/types/ipc';
+import { allowsNumericCount, formatRelativeTime, scopeLabel } from '@/types/ipc';
 
 interface IncidentLensViewProps {
   context: ContextInfo | null;
@@ -229,7 +230,6 @@ export function IncidentLensView({
   const pastOpen = pastShown ?? (categoryFilter === 'past' || search.trim() !== '');
   const totalHygiene = findings.filter((f) => f.category === 'hygiene').length;
 
-  const gapNote = unread.length > 0 ? incidentGapNote(unread.map((u) => u.resource)) : null;
   const askAboutCluster = (question: string, followsUp = false) => {
     if (!context) return;
     void aiSession.prepare(
@@ -365,18 +365,7 @@ export function IncidentLensView({
         onRetry={() => void load()}
       />
 
-      {shown && gapNote && (
-        <div className="state-banner warning" role="status">
-          <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
-            <div>{gapNote}</div>
-            {unread.map((u) => (
-              <div key={u.resource} style={{ marginTop: 4, fontSize: '0.76rem' }}>
-                {u.resource}: {u.error.message}
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
+      {shown && <UnreadBanner unread={unread}>Some incidents may be missing or out of date.</UnreadBanner>}
 
       {aiReady && (
         <div className="ai-preparing">

@@ -6,6 +6,7 @@ import { LiveGpus, LiveSwitch } from '@/components/GpuLiveData';
 import { GpuNodeBody } from '@/components/GpuNodeBody';
 import { StartTimeline } from '@/components/GpuStartTimeline';
 import { RequestStateBanner } from '@/components/RequestStateBanner';
+import { UnreadBanner } from '@/components/UnreadBanner';
 import { HealthBadge } from '@/components/StatusBadge';
 import { useGpuLive, type GpuLiveState } from '@/components/useGpuLive';
 import {
@@ -358,18 +359,7 @@ export function GpuAiView({
         onOpenRbac={() => onNavigate('rbac')}
       />
 
-      {unread.length > 0 && (
-        <div className="state-banner warning" role="status">
-          <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
-            <div>Some information is missing or out of date, because WackOps could not read everything.</div>
-            {unread.map((u) => (
-              <div key={u.resource} style={{ marginTop: 4, fontSize: '0.76rem' }}>
-                {u.resource}: {u.error.message}
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
+      <UnreadBanner unread={unread}>Some information is missing or out of date.</UnreadBanner>
 
       {nothingFound ? (
         <div className="empty-state">
