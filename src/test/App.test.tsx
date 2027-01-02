@@ -17,7 +17,6 @@ import type {
   ResourceDetail,
   ResourceSummary,
   ScopedResponse,
-  AiStreamEnvelope,
   UserPreferences,
   WriteModeState,
 } from '@/types/ipc';
@@ -838,7 +837,7 @@ describe('WackOps UI truthfulness and safety invariants', () => {
     expect(screen.queryByText('Reading what the answer needs...')).not.toBeInTheDocument();
     release(manifest);
     prepareAiPrompt.mockImplementationOnce(() => new Promise(() => {}));
-    fireEvent.click(screen.getByRole('button', { name: /Regenerate/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Ask again' }));
     expect(await screen.findByText('Reading what the answer needs...')).toBeInTheDocument();
   });
 
