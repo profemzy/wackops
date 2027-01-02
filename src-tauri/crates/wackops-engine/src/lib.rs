@@ -3909,37 +3909,59 @@ mod tests {
 
     /// An API server with the Deployment `api`, which has no `spec.replicas`. It answers every
     /// write with the error `code` and `message`.
+    async fn read_complete_http_request(socket: &mut tokio::net::TcpStream) -> Option<String> {
+        use tokio::io::AsyncReadExt;
+        let mut raw = Vec::new();
+        loop {
+            if socket.read_buf(&mut raw).await.unwrap_or(0) == 0 {
+                return None;
+            }
+            if let Some(header_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                let header_text = String::from_utf8_lossy(&raw[..header_end]);
+                let content_len = header_text
+                    .lines()
+                    .find_map(|line| {
+                        let (name, val) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| val.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                if raw.len().saturating_sub(header_end + 4) >= content_len {
+                    return Some(String::from_utf8_lossy(&raw).into_owned());
+                }
+            }
+        }
+    }
+
+    async fn finish_http_response(socket: &mut tokio::net::TcpStream, response: &str) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let _ = socket.write_all(response.as_bytes()).await;
+        let _ = socket.shutdown().await;
+        let mut drain = [0u8; 256];
+        while socket.read(&mut drain).await.unwrap_or(0) > 0 {}
+    }
+
     async fn serve_deployment_and_reject(
         listener: TcpListener,
         may_write: bool,
         code: u16,
         message: &'static str,
     ) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         while let Ok((mut socket, _)) = listener.accept().await {
             tokio::spawn(async move {
-                let mut raw = Vec::new();
-                let complete = |raw: &[u8]| {
-                    let text = String::from_utf8_lossy(raw).to_lowercase();
-                    let (head, body) = text.split_once("\r\n\r\n")?;
-                    let length = head.split("content-length: ").nth(1);
-                    let length = length.and_then(|l| l.lines().next()?.trim().parse().ok());
-                    (body.len() >= length.unwrap_or(0)).then_some(())
+                let Some(request) = read_complete_http_request(&mut socket).await else {
+                    return;
                 };
-                while complete(&raw).is_none() {
-                    if socket.read_buf(&mut raw).await.unwrap_or(0) == 0 {
-                        return;
-                    }
-                }
-                let (status, body) = match raw.split(|b| *b == b' ').next() {
-                    Some(b"POST") => (
+                let (status, body) = match request.split(' ').next() {
+                    Some("POST") => (
                         "201 Created".to_string(),
                         serde_json::json!({
                             "apiVersion": "authorization.k8s.io/v1", "kind": "SelfSubjectAccessReview",
                             "metadata": {}, "spec": {}, "status": { "allowed": may_write }
                         }),
                     ),
-                    Some(b"PATCH") => (
+                    Some("PATCH") => (
                         format!("{code} Error"),
                         serde_json::json!({
                             "apiVersion": "v1", "kind": "Status", "metadata": {}, "status": "Failure",
@@ -3960,7 +3982,7 @@ mod tests {
                     "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
-                let _ = socket.write_all(response.as_bytes()).await;
+                finish_http_response(&mut socket, &response).await;
             });
         }
     }
@@ -4496,19 +4518,11 @@ mod tests {
         overloaded: bool,
         writes: Arc<AtomicUsize>,
     ) {
-        use tokio::io::AsyncWriteExt;
         while let Ok((mut socket, _)) = listener.accept().await {
             let writes = writes.clone();
             tokio::spawn(async move {
-                let mut raw = Vec::new();
-                let request = loop {
-                    if socket.read_buf(&mut raw).await.unwrap_or(0) == 0 {
-                        return;
-                    }
-                    let text = String::from_utf8_lossy(&raw).to_string();
-                    if text.starts_with("GET") || text.ends_with('}') {
-                        break text;
-                    }
+                let Some(request) = read_complete_http_request(&mut socket).await else {
+                    return;
                 };
                 let deletes_dependents = request.contains(r#""propagationPolicy":"Background""#);
                 let (is_write, is_accepted) = match request.split(' ').next() {
@@ -4551,7 +4565,7 @@ mod tests {
                     "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
-                let _ = socket.write_all(response.as_bytes()).await;
+                finish_http_response(&mut socket, &response).await;
             });
         }
     }
@@ -5452,17 +5466,12 @@ mod tests {
         denied: &'static [&'static str],
         lost: Arc<std::sync::Mutex<Vec<&'static str>>>,
     ) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         while let Ok((mut socket, _)) = listener.accept().await {
             let lost = Arc::clone(&lost);
             tokio::spawn(async move {
-                let mut raw = Vec::new();
-                while !raw.ends_with(b"\r\n\r\n") {
-                    if socket.read_buf(&mut raw).await.unwrap_or(0) == 0 {
-                        return;
-                    }
-                }
-                let request = String::from_utf8_lossy(&raw).to_string();
+                let Some(request) = read_complete_http_request(&mut socket).await else {
+                    return;
+                };
                 let path = request.split(' ').nth(1).unwrap_or("");
                 let resource = path.split('?').next().unwrap_or("");
                 if lost.lock().unwrap().iter().any(|l| resource.ends_with(l)) {
@@ -5510,7 +5519,7 @@ mod tests {
                     "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
-                let _ = socket.write_all(response.as_bytes()).await;
+                finish_http_response(&mut socket, &response).await;
             });
         }
     }
