@@ -561,6 +561,12 @@ impl WackOpsEngine {
                                         last.exit_code.map_or("-".into(), |code| code.to_string()),
                                         last.finished_at.as_deref().unwrap_or("-"),
                                     ));
+                                    if c.restarts > 1 {
+                                        lines.push(
+                                            "    how the runs before that one ended is not known"
+                                                .into(),
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -702,7 +708,7 @@ impl WackOpsEngine {
                                 error.code
                             ));
                         } else if lines.is_empty() {
-                            lines.push("No recent Kubernetes Events recorded for this resource.".into());
+                            lines.push("There are no Events for this resource now. A cluster deletes them after some time, by default 1 hour, so this says nothing about earlier.".into());
                         }
                         let count = match detail.events_error {
                             Some(_) => "not read".to_string(),
