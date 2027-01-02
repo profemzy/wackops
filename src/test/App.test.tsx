@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { App } from '@/App';
 import { resetApiClient, setApiClientForTesting, type WackOpsApi } from '@/api/client';
 import { HomeView } from '@/views/HomeView';
+import { RbacView, type ExternalRbacDenialTrigger } from '@/views/RbacView';
 import type {
   ContextInfo,
   HomeOverview,
@@ -744,6 +745,45 @@ describe('WackOps UI truthfulness and safety invariants', () => {
     fireEvent.click(screen.getByRole('button', { name: /^Access \/ RBAC/ }));
     await act(async () => {});
     expect(prepareAiPrompt).toHaveBeenCalledTimes(1);
+  });
+
+  it('asks who can do what in the namespace that is named', async () => {
+    const api = buildMockApi({ offline: false });
+    const prepareAiPrompt = vi.fn(async (_req: PrepareAiPromptRequest) => {
+      throw new Error('no provider');
+    });
+    setApiClientForTesting({ ...api, prepareAiPrompt });
+    const noop = () => {};
+    const view = (aiAvailability: 'ready' | 'unconfigured', externalDenial: ExternalRbacDenialTrigger | null = null) => (
+      <RbacView
+        context={{ id: 'ctx-1' } as ContextInfo}
+        generation={1}
+        scope={{ kind: 'allNamespaces' }}
+        writeModeActive={false}
+        selectedUid={null}
+        density="comfortable"
+        aiAvailability={aiAvailability}
+        externalDenial={externalDenial}
+        onSelectResource={noop}
+        onPreviewMutation={noop}
+        onOpenDiagnostics={noop}
+      />
+    );
+    const { rerender } = render(view('unconfigured'));
+    expect(screen.queryByRole('button', { name: /^Who can do what/ })).not.toBeInTheDocument();
+    rerender(view('ready'));
+    expect(screen.getByRole('button', { name: 'Who can do what in a namespace?' })).toBeDisabled();
+    fireEvent.change(screen.getByLabelText('Namespace'), { target: { value: ' argocd ' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Who can do what in argocd?' }));
+    await waitFor(() => expect(prepareAiPrompt).toHaveBeenCalledTimes(1));
+    expect(prepareAiPrompt.mock.lastCall![0]).toMatchObject({
+      taskKind: 'askQuestion',
+      userPrompt: expect.stringContaining("in the namespace 'argocd'"),
+      attachments: [{ kind: 'namespaceAccess', namespace: 'argocd' }],
+    });
+    expect(await screen.findByText('Access in namespace argocd')).toBeInTheDocument();
+    rerender(view('ready', { seq: 1, verb: 'get', group: '', resource: 'pods', namespace: null, reason: '' }));
+    expect(await screen.findByText('RBAC Least-Privilege Diagnosis')).toBeInTheDocument();
   });
 
   it('shows Access denied on Helm 403 instead of a misleading 0 releases', async () => {

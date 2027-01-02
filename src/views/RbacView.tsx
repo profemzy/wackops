@@ -5,6 +5,7 @@ import { HealthBadge } from '@/components/StatusBadge';
 import { AiContextManifest } from '@/components/ai/AiContextManifest';
 import { AiAnalysisCard } from '@/components/ai/AiAnalysisCard';
 import { AiConversation } from '@/components/ai/AiConversation';
+import { whoCanDoWhat } from '@/components/ai/playbooks';
 import { useAiSession } from '@/components/ai/useAiSession';
 import { ResourceListView } from './ResourceListView';
 import type { InspectorTab } from '@/components/inspector/ResourceInspector';
@@ -84,7 +85,9 @@ export function RbacView({
   const [checking, setChecking] = useState(false);
   const [result, setResult] = useState<RbacCheckResult | null>(null);
   const [checkerExpanded, setCheckerExpanded] = useState(true);
+  const [aiTitle, setAiTitle] = useState('');
   const handledExternalSeqRef = useRef(0);
+  const namespace = ns.trim();
 
   const triggerRbacAi = (denial: {
     verb: string;
@@ -96,6 +99,7 @@ export function RbacView({
     reason: string;
   }) => {
     if (!aiReady || !context) return;
+    setAiTitle('RBAC Least-Privilege Diagnosis');
     void aiSession.prepare({
       contextId: context.id,
       generation: effectiveAiGen,
@@ -113,6 +117,18 @@ export function RbacView({
           reason: denial.reason,
         },
       ],
+    });
+  };
+
+  const askWhoCanDoWhat = () => {
+    if (!context) return;
+    setAiTitle(`Access in namespace ${namespace}`);
+    void aiSession.prepare({
+      contextId: context.id,
+      generation: effectiveAiGen,
+      taskKind: 'askQuestion',
+      userPrompt: whoCanDoWhat(namespace),
+      attachments: [{ kind: 'namespaceAccess', namespace }],
     });
   };
 
@@ -229,6 +245,18 @@ export function RbacView({
               >
                 {checking ? 'Checking...' : 'Can I?'}
               </button>
+              {aiReady && (
+                <button
+                  type="button"
+                  className="btn btn-ai"
+                  disabled={!context || !namespace || aiSession.state.preparing || aiSession.state.streaming}
+                  title={namespace ? undefined : 'Enter a namespace first'}
+                  onClick={askWhoCanDoWhat}
+                >
+                  <BrainCircuit size={13} aria-hidden="true" />
+                  {namespace ? `Who can do what in ${namespace}?` : 'Who can do what in a namespace?'}
+                </button>
+              )}
             </div>
 
             {result && (
@@ -298,7 +326,7 @@ export function RbacView({
                 aiSession.state.streamText ||
                 aiSession.state.errorDetail) && (
                 <AiAnalysisCard
-                  title="RBAC Least-Privilege Diagnosis"
+                  title={aiTitle}
                   question={aiSession.state.turns.length > 0 ? aiSession.state.question : null}
                   names={aiSession.names}
                   modelLabel={aiSession.state.manifest?.model}

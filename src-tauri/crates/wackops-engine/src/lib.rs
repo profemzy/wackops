@@ -1,3 +1,4 @@
+mod access;
 mod ai_gpu;
 pub mod ai_orchestrator;
 mod blast;
@@ -3909,7 +3910,9 @@ mod tests {
         );
     }
 
-    async fn read_complete_http_request(socket: &mut tokio::net::TcpStream) -> Option<String> {
+    pub(crate) async fn read_complete_http_request(
+        socket: &mut tokio::net::TcpStream,
+    ) -> Option<String> {
         use tokio::io::AsyncReadExt;
         let mut raw = Vec::new();
         loop {
@@ -3935,7 +3938,7 @@ mod tests {
     }
 
     /// Waits until the client is done. Windows resets the connection if something is still unread.
-    async fn finish_http_response(socket: &mut tokio::net::TcpStream, response: &str) {
+    pub(crate) async fn finish_http_response(socket: &mut tokio::net::TcpStream, response: &str) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let _ = socket.write_all(response.as_bytes()).await;
         let _ = socket.shutdown().await;
@@ -5458,7 +5461,7 @@ mod tests {
         assert_eq!(blocked.code, "AI_CONTEXT_BLOCKED");
     }
 
-    fn ai_profile(url: &str) -> wackops_domain::AiProviderProfileInput {
+    pub(crate) fn ai_profile(url: &str) -> wackops_domain::AiProviderProfileInput {
         serde_json::from_value(serde_json::json!({
             "id": "p", "name": "Local", "preset": "ollama", "baseUrl": url, "model": "m",
             "authMode": { "mode": "bearer" }, "proxyMode": { "mode": "direct" }, "isDefault": true

@@ -1,5 +1,6 @@
 //! Reads the fields that tell what a change of an object does to other objects.
 
+use crate::access::access_facts;
 use crate::projection::str_at;
 use kube::api::DynamicObject;
 use serde_json::Value;
@@ -55,6 +56,7 @@ pub fn relations(api_version: &str, kind: &str, object: &DynamicObject) -> Relat
             .zip(target("name"))
             .filter(|_| is_scaler),
         uses,
+        access: access_facts(api_version, kind, data),
     }
 }
 

@@ -760,6 +760,22 @@ impl WackOpsEngine {
                         resource_refs: vec![("Pod".into(), pod_name, Some(namespace))],
                     });
                 }
+                AiAttachmentSpec::NamespaceAccess { namespace } => {
+                    let access = self
+                        .namespace_access(&req.context_id, req.generation, &namespace)
+                        .await;
+                    att_inputs.push(ContextAttachmentInput {
+                        id: format!("access-{idx}"),
+                        label: format!("Access rights in namespace {namespace}"),
+                        kind: "access".into(),
+                        priority: 0,
+                        raw_text: access.text,
+                        raw_json: None,
+                        log_seqs: Vec::new(),
+                        event_reasons: Vec::new(),
+                        resource_refs: access.refs,
+                    });
+                }
                 AiAttachmentSpec::ClusterOverview { scope, overview } => {
                     att_inputs.push(ContextAttachmentInput {
                         id: format!("overview-{idx}"),

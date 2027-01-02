@@ -1,6 +1,6 @@
 //! What else a change affects.
 
-use crate::ResourceRef;
+use crate::{AccessFacts, ResourceRef};
 use serde::{Deserialize, Serialize};
 
 /// Fields of an object that tell what a change does to other objects.
@@ -19,6 +19,7 @@ pub struct Relations {
     pub scale_target: Option<(String, String)>,
     /// What a Pod, the Pod template of a workload or an Ingress uses.
     pub uses: Vec<Use>,
+    pub access: Option<AccessFacts>,
 }
 
 /// How a workload replaces its Pods after a change of their template.

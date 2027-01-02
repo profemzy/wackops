@@ -417,6 +417,10 @@ pub enum AiAttachmentSpec {
         to_revision: i32,
         diff: HelmRevisionDiff,
     },
+    /// Who can do what in a namespace.
+    NamespaceAccess {
+        namespace: String,
+    },
     /// Counts of nodes, Pods, workloads and GPUs.
     ClusterOverview {
         scope: NamespaceScope,
