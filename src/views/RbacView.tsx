@@ -121,7 +121,8 @@ export function RbacView({
     });
   };
 
-  const isReading = aiSession.state.preparing && !aiSession.state.manifest;
+  const isReading =
+    aiSession.state.preparing && (!aiSession.state.manifest || aiSession.state.manifestConsumed);
 
   const askWhoCanDoWhat = () => {
     if (!context) return;

@@ -835,6 +835,9 @@ describe('WackOps UI truthfulness and safety invariants', () => {
     expect(screen.getByText('RBAC Least-Privilege Diagnosis')).toBeInTheDocument();
     expect(screen.queryByText('Reading what the answer needs...')).not.toBeInTheDocument();
     release(manifest);
+    prepareAiPrompt.mockImplementationOnce(() => new Promise(() => {}));
+    fireEvent.click(screen.getByRole('button', { name: /Regenerate/ }));
+    expect(await screen.findByText('Reading what the answer needs...')).toBeInTheDocument();
   });
 
   it('shows Access denied on Helm 403 instead of a misleading 0 releases', async () => {

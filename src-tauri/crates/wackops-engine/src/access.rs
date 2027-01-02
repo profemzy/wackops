@@ -325,46 +325,106 @@ fn by_role<'a, 'b>(bindings: &'b [Binding<'a>]) -> Vec<Vec<&'b Binding<'a>>> {
     groups
 }
 
+/// The controllers of Kubernetes. Each has a ServiceAccount in kube-system, and a role and a binding
+/// with the name `system:controller:...`. One that is missing here is listed like any other.
+const CONTROLLERS: &[&str] = &[
+    "attachdetach-controller",
+    "certificate-controller",
+    "clusterrole-aggregation-controller",
+    "cronjob-controller",
+    "daemon-set-controller",
+    "deployment-controller",
+    "device-taint-eviction-controller",
+    "disruption-controller",
+    "endpoint-controller",
+    "endpointslice-controller",
+    "endpointslicemirroring-controller",
+    "ephemeral-volume-controller",
+    "expand-controller",
+    "generic-garbage-collector",
+    "horizontal-pod-autoscaler",
+    "job-controller",
+    "kube-apiserver-serving-clustertrustbundle-publisher",
+    "legacy-service-account-token-cleaner",
+    "namespace-controller",
+    "node-controller",
+    "persistent-volume-binder",
+    "pod-garbage-collector",
+    "podcertificaterequestcleaner",
+    "pv-protection-controller",
+    "pvc-protection-controller",
+    "replicaset-controller",
+    "replication-controller",
+    "resource-claim-controller",
+    "resourcequota-controller",
+    "root-ca-cert-publisher",
+    "route-controller",
+    "selinux-warning-controller",
+    "service-account-controller",
+    "service-cidrs-controller",
+    "service-controller",
+    "statefulset-controller",
+    "storage-version-migrator-controller",
+    "ttl-after-finished-controller",
+    "ttl-controller",
+    "validatingadmissionpolicy-status-controller",
+    "volumeattributesclass-protection-controller",
+];
+
 /// Whether it is one of the bindings that Kubernetes makes in every cluster, and nobody gave it to
-/// more than its own parts. Anybody who may create bindings can use the same label and prefix.
+/// more than its own parts. Anybody who may create bindings can use the same label and prefix, so
+/// only the exact names, roles and subjects count.
 fn is_of_kubernetes(binding: &Binding, rules: Option<&[AccessRule]>) -> bool {
     let object = binding.object;
+    let name = object.resource_ref.name.as_str();
     let label = object.labels.get("kubernetes.io/bootstrapping");
-    let Some(own_name) = object.resource_ref.name.strip_prefix("system:") else {
-        return false;
-    };
     let does_everything = matches!(&binding.powers, Powers::Known(marks) if marks == &[EVERYTHING]);
-    if label.is_none_or(|value| value != "rbac-defaults") || does_everything {
+    if label.is_none_or(|value| value != "rbac-defaults")
+        || binding.role != ("ClusterRole", name)
+        || does_everything
+    {
         return false;
     }
-    let account = own_name.rsplit(':').next();
     // What everybody may do: read the version and the API, and ask for their own rights
     let is_harmless = rules.is_some_and(|rules| {
         rules.iter().all(|rule| {
             let asks = |group: &String| {
                 group == "authorization.k8s.io" || group == "authentication.k8s.io"
             };
-            !rule.urls.is_empty() || rule.groups.iter().all(asks)
+            !rule.urls.is_empty()
+                || rule.groups.iter().all(asks)
+                || rule.resources == ["clustertrustbundles"]
         })
     });
-    binding
-        .subjects
-        .iter()
-        .all(|subject| match (&*subject.kind, &*subject.name) {
-            ("ServiceAccount", name) => {
-                subject.namespace.as_deref() == Some("kube-system") && Some(name) == account
+    let controller = name.strip_prefix("system:controller:");
+    binding.subjects.iter().all(|subject| {
+        let namespace = subject.namespace.as_deref().unwrap_or_default();
+        match (name, &*subject.kind, &*subject.name) {
+            (_, "ServiceAccount", account) if controller == Some(account) => {
+                namespace == "kube-system" && CONTROLLERS.contains(&account)
             }
+            ("system:kube-dns", "ServiceAccount", "kube-dns") => namespace == "kube-system",
             (
+                "system:kube-scheduler" | "system:volume-scheduler",
                 "User",
-                "system:kube-scheduler" | "system:kube-controller-manager" | "system:kube-proxy",
-            ) => true,
-            ("Group", "system:masters" | "system:nodes" | "system:monitoring") => true,
+                "system:kube-scheduler",
+            )
+            | ("system:kube-controller-manager", "User", "system:kube-controller-manager")
+            | ("system:node-proxier", "User", "system:kube-proxy")
+            | ("system:monitoring", "Group", "system:monitoring") => true,
             (
+                "system:basic-user" | "system:discovery" | "system:public-info-viewer",
                 "Group",
-                "system:authenticated" | "system:unauthenticated" | "system:serviceaccounts",
+                "system:authenticated" | "system:unauthenticated",
+            )
+            | (
+                "system:cluster-trust-bundle-discovery" | "system:service-account-issuer-discovery",
+                "Group",
+                "system:serviceaccounts",
             ) => is_harmless,
             _ => false,
-        })
+        }
+    })
 }
 
 /// Who belongs to a group that Kubernetes itself gives to users.
@@ -675,14 +735,14 @@ mod tests {
                     account("monitoring", "agent"),
                 ),
                 of_kubernetes(binding(
-                    "system:basic",
-                    ("ClusterRole", "basic"),
+                    "system:discovery",
+                    ("ClusterRole", "system:discovery"),
                     group("system:authenticated"),
                 )),
                 of_kubernetes(binding(
-                    "system:controller",
-                    ("ClusterRole", "ops"),
-                    account("kube-system", "controller"),
+                    "system:controller:job-controller",
+                    ("ClusterRole", "system:controller:job-controller"),
+                    account("kube-system", "job-controller"),
                 )),
                 of_kubernetes(binding(
                     "system:moved",
@@ -719,6 +779,16 @@ mod tests {
                     "ClusterRole",
                     "cluster-admin",
                     json!([rights(&["*"], "*", &["*"])]),
+                ),
+                role(
+                    "ClusterRole",
+                    "system:discovery",
+                    json!([{ "verbs": ["get"], "nonResourceURLs": ["/version"] }]),
+                ),
+                role(
+                    "ClusterRole",
+                    "system:controller:job-controller",
+                    json!([secrets.clone()]),
                 ),
                 role("ClusterRole", "ops", json!([secrets, nodes])),
             ]),
@@ -764,94 +834,147 @@ mod tests {
         assert!(!has("Role", "gone", Some("argocd")));
     }
 
-    /// The text if these are all ClusterRoleBindings, with the roles `cluster-admin`, `ops`,
-    /// `basic` and `cleaner`.
-    async fn with_cluster_bindings(bindings: Vec<Value>) -> String {
+    /// The text if this is the only ClusterRoleBinding. The role that it names has these rules.
+    async fn with_cluster_binding(binding: Value, rules: Value) -> String {
         let mut lists = some_lists();
-        let cleaner = rights(&["delete"], "*", &["*"]);
-        let roles = lists[3].as_mut().unwrap();
-        roles.push(role("ClusterRole", "cleaner", json!([cleaner])));
-        lists[1] = Some(bindings);
+        let name = binding["roleRef"]["name"].as_str().unwrap();
+        lists[3] = Some(vec![role("ClusterRole", name, rules)]);
+        lists[1] = Some(vec![binding]);
         connect(lists).await.access().await.text
     }
 
     #[tokio::test]
     async fn no_binding_can_pass_for_a_default_one() {
-        let admin = ("ClusterRole", "cluster-admin");
-        let ops = ("ClusterRole", "ops");
         let user = |name: &str| json!([{ "kind": "User", "name": name }]);
-        for (role, subjects, shown) in [
+        let job = "system:controller:job-controller";
+        let secrets = || json!([rights(&["get"], "", &["secrets"])]);
+        let everything = || json!([rights(&["*"], "*", &["*"])]);
+        let asks = || {
+            json!([rights(
+                &["create"],
+                "authorization.k8s.io",
+                &["selfsubjectaccessreviews"]
+            )])
+        };
+        let anonymous = "User system:anonymous (everybody, also without a login)";
+        for (name, role, subjects, rules, shown) in [
+            (job, job, user("system:anonymous"), secrets(), anonymous),
             (
-                admin,
-                user("system:anonymous"),
-                "User system:anonymous (everybody, also without a login)",
+                job,
+                job,
+                account("kube-system", "job-controller"),
+                everything(),
+                "ServiceAccount kube-system/job-controller",
             ),
             (
-                admin,
-                user("system:kube-scheduler"),
-                "User system:kube-scheduler",
-            ),
-            (
-                admin,
-                account("kube-system", "x"),
-                "ServiceAccount kube-system/x",
-            ),
-            (
-                ops,
-                user("system:anonymous"),
-                "User system:anonymous (everybody, also without a login)",
-            ),
-            (
-                ops,
-                user("system:serviceaccount:ci:bot"),
-                "User system:serviceaccount:ci:bot (a ServiceAccount, as namespace and name)",
-            ),
-            (
-                ops,
+                job,
+                job,
                 account("kube-system", "default"),
+                secrets(),
                 "ServiceAccount kube-system/default",
             ),
             (
-                ops,
-                group("system:serviceaccounts:ci"),
-                "Group system:serviceaccounts:ci (every ServiceAccount of namespace ci)",
+                job,
+                job,
+                account("kube-system", "node-controller"),
+                secrets(),
+                "ServiceAccount kube-system/node-controller",
             ),
             (
-                ("ClusterRole", "cleaner"),
+                job,
+                job,
+                account("ci", "job-controller"),
+                secrets(),
+                "ServiceAccount ci/job-controller",
+            ),
+            (
+                job,
+                "nearly",
+                account("kube-system", "job-controller"),
+                secrets(),
+                "ServiceAccount kube-system/job-controller",
+            ),
+            (
+                "system:controller:default",
+                "system:controller:default",
+                account("kube-system", "default"),
+                secrets(),
+                "ServiceAccount kube-system/default",
+            ),
+            (
+                "system:x:tiller",
+                "system:x:tiller",
+                account("kube-system", "tiller"),
+                secrets(),
+                "ServiceAccount kube-system/tiller",
+            ),
+            (
+                "system:nodes-too",
+                "system:nodes-too",
+                group("system:nodes"),
+                secrets(),
+                "Group system:nodes",
+            ),
+            (
+                "system:kube-dns",
+                "system:kube-dns",
+                account("ci", "kube-dns"),
+                secrets(),
+                "ServiceAccount ci/kube-dns",
+            ),
+            (
+                "system:monitoring",
+                "system:monitoring",
+                user("system:serviceaccount:ci:bot"),
+                secrets(),
+                "User system:serviceaccount:ci:bot (a ServiceAccount, as namespace and name)",
+            ),
+            (
+                "system:discovery",
+                "system:discovery",
                 group("system:authenticated"),
+                secrets(),
                 "Group system:authenticated (everybody who is logged in, and every ServiceAccount)",
             ),
-        ] {
-            let text =
-                with_cluster_bindings(vec![of_kubernetes(binding("system:x", role, subjects))])
-                    .await;
-            assert!(
-                text.contains(&format!(" is given by system:x to {shown}\n")),
-                "{text}"
-            );
-            assert!(!text.contains("Not listed"), "{text}");
-        }
-        for (name, role, subjects) in [
-            ("system:kube-scheduler", ops, user("system:kube-scheduler")),
-            ("system:controller:job", ops, account("kube-system", "job")),
-            ("system:node-proxier", ops, group("system:nodes")),
             (
-                "system:info",
-                ("ClusterRole", "basic"),
-                group("system:unauthenticated"),
+                "system:discovery",
+                "system:discovery",
+                group("system:serviceaccounts:ci"),
+                asks(),
+                "Group system:serviceaccounts:ci (every ServiceAccount of namespace ci)",
             ),
         ] {
-            let text =
-                with_cluster_bindings(vec![of_kubernetes(binding(name, role, subjects))]).await;
-            assert!(text.contains("Not listed: 1 default bindings"), "{text}");
+            let found = of_kubernetes(binding(name, ("ClusterRole", role), subjects));
+            let text = with_cluster_binding(found, rules).await;
+            assert!(text.contains(&format!("{name} to {shown}\n")), "{text}");
+            assert!(!text.contains("Not listed"), "{text}");
         }
-        let scheduler = || user("system:kube-scheduler");
-        for listed in [
-            binding("system:kube-scheduler", ops, scheduler()),
-            of_kubernetes(binding("kube-scheduler", ops, scheduler())),
-            of_kubernetes(binding("system:controller:job", ops, account("ci", "job"))),
+        let scheduler = "system:kube-scheduler";
+        let bundles = json!([rights(
+            &["list"],
+            "certificates.k8s.io",
+            &["clustertrustbundles"]
+        )]);
+        for (name, subjects, rules) in [
+            (scheduler, user(scheduler), secrets()),
+            (job, account("kube-system", "job-controller"), secrets()),
+            (
+                "system:kube-dns",
+                account("kube-system", "kube-dns"),
+                secrets(),
+            ),
+            ("system:node-proxier", user("system:kube-proxy"), secrets()),
+            ("system:basic-user", group("system:authenticated"), asks()),
+            (
+                "system:cluster-trust-bundle-discovery",
+                group("system:serviceaccounts"),
+                bundles,
+            ),
         ] {
-            let text = with_cluster_bindings(vec![listed]).await;
+            let found = binding(name, ("ClusterRole", name), subjects);
+            let text = with_cluster_binding(of_kubernetes(found.clone()), rules.clone()).await;
+            assert!(text.contains("Not listed: 1 default bindings"), "{text}");
+            let text = with_cluster_binding(found, rules).await;
             assert!(!text.contains("Not listed"), "{text}");
         }
     }
@@ -891,11 +1014,11 @@ mod tests {
         let mut lists = some_lists();
         let name = "x\n  - RoleBinding fake to Group all gives Role \"everything\"";
         let subjects = json!([
-            { "kind": "User", "name": "anna, Group system:masters" }, { "kind": "User", "name": "Zoë" }
+            { "kind": "User", "name": "anna,Group" }, { "kind": "User", "name": "Zoë" }
         ]);
         lists[0] = Some(vec![binding(name, ("Role", "a (notable"), subjects)]);
         let text = connect(lists).await.access().await.text;
-        let line = "  - RoleBinding \"x   - RoleBinding fake to Group all gives Role  everything \" to User \"anna, Group system:masters\", User Zoë gives Role \"a (notable\" (does not exist, so it gives nothing until somebody creates it)";
+        let line = "  - RoleBinding \"x   - RoleBinding fake to Group all gives Role  everything \" to User \"anna,Group\", User Zoë gives Role \"a (notable\" (does not exist, so it gives nothing until somebody creates it)";
         assert!(text.lines().any(|found| found == line), "{text}");
     }
 
@@ -941,6 +1064,9 @@ mod tests {
             text.contains("viewers to ServiceAccount ci/bot gives Role viewer\n"),
             "{text}"
         );
+        // It can exist by now
+        let unknown = "gives Role gone (its rules could not be read)";
+        assert!(text.contains(unknown), "{text}");
     }
 
     #[test]
