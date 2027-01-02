@@ -2,7 +2,7 @@
   "name": "wackops",
   "private": true,
   "version": "0.1.0",
-  "description": "WackOps by InfoTitans - native Kubernetes desktop workbench in Rust for GPU and AI clusters: preview of what a change affects, GitOps-safe patches, optional private AI",
+  "description": "WackOps by InfoTitans - native Kubernetes desktop workbench in Rust for GPU and AI clusters: preview of what a change affects, patches for GitOps, optional private AI",
   "type": "module",
   "scripts": {
     "dev": "vite",

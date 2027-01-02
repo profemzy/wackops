@@ -65,7 +65,7 @@ export function HelpView() {
             for Git. This also works in Read&#8209;Only mode.
           </li>
           <li>
-            <strong>AI is optional:</strong> It is off until you connect a model in Settings. It gets only redacted data
+            <strong>AI is optional:</strong> It is off until you connect a model and turn it on in Settings. It gets only redacted data
             and cannot change the cluster.
           </li>
         </ul>

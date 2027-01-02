@@ -33,7 +33,7 @@ Built with Rust, Tauri 2 and React.
 - Incident Lens finds problems with fixed rules, shows the evidence and says what to check next.
 - If you connect an OpenAI-compatible model, local or hosted, it can explain incidents, logs, YAML and GPU problems, and cite what it read.
 - AI is off by default and has no access to your cluster.
-  It only gets redacted data that you can look at first, and it cannot change anything itself.
+  It only gets redacted data, which you can look at first unless you turn that off, and it cannot change anything itself.
 
 ### Everyday Kubernetes work
 
@@ -46,7 +46,7 @@ Built with Rust, Tauri 2 and React.
 
 | You want to know | Often needs | In WackOps |
 | --- | --- | --- |
-| Why does this Pod not get a GPU? | `kubectl describe` for Pods and nodes, and adding up GPU requests by hand | The GPU & AI page names the free GPUs, the holders and the reason |
+| Why does this Pod not get a GPU? | `kubectl describe` for Pods and nodes, and adding up GPU requests by hand | The GPU & AI page shows how many GPUs are free on each node, who holds them and the reason |
 | What breaks if I restart or delete this? | Following owners, selectors and routes by hand | The preview and the Dependency Map list the affected objects |
 | Will Argo CD or Flux undo my change? | Reading labels and annotations | The object names its owner, and the edit becomes a patch for Git |
 | Is this zero really a zero? | Checking permissions and the connection | Unknown values are shown as unknown, with the reason |
