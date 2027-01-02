@@ -72,6 +72,9 @@ export function HelmView({
     effectiveAiGen,
     `${selected?.namespace}/${selected?.name} ${selected?.revision} ${fromRev} ${toRev}`,
   );
+  const { preparing, streaming, streamText, result: answer, manifest } = aiSession.state;
+  const aiInUseRef = useRef(false);
+  aiInUseRef.current = preparing || streaming || Boolean(streamText || answer || manifest);
   const [loadingDiff, setLoadingDiff] = useState(false);
   const searchInputRef = useRef<HTMLInputElement>(null);
 
@@ -173,7 +176,14 @@ export function HelmView({
       setState(res.state);
       setError(res.error);
       setResult(res.data);
-      setSelected(null);
+      setSelected((open) => {
+        // A failed read does not say that the release is gone
+        if (!open || !res.data) return open;
+        const found = res.data.releases.find((r) => r.namespace === open.namespace && r.name === open.name);
+        const isOutside = scope.kind === 'single' && scope.namespace !== open.namespace;
+        // Keeps the AI answer, which belongs to the release and not to the namespace filter
+        return found ?? (isOutside && aiInUseRef.current ? open : null);
+      });
       if (res.state !== 'unauthorized') {
         onFreshness?.(targetCtxId, res.state, res.lastSuccessAt, res.error);
       }
@@ -548,10 +558,7 @@ export function HelmView({
                 usage={aiSession.state.usage}
                 durationMs={aiSession.state.durationMs}
                 answerEnd={aiSession.state.answerEnd}
-                isStaleGeneration={
-                  aiSession.state.startedGeneration !== null &&
-                  aiSession.state.startedGeneration !== effectiveAiGen
-                }
+                reviewFirst={aiSession.state.manifest?.egressPolicy === 'ask'}
                 onStop={() => void aiSession.stopStream()}
                 onRegenerate={() => void aiSession.regenerate()}
                 onClear={() => void aiSession.clear()}

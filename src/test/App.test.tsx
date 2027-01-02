@@ -982,7 +982,10 @@ describe('WackOps UI truthfulness and safety invariants', () => {
     });
     expect(await screen.findByText('Access in namespace argocd')).toBeInTheDocument();
     rerender(view('ready', { seq: 1, verb: 'get', group: '', resource: 'pods', namespace: null, reason: '' }));
-    expect(await screen.findByText('RBAC Least-Privilege Diagnosis')).toBeInTheDocument();
+    expect(await screen.findByText('RBAC Least-Privilege Diagnosis: get pods in the whole cluster')).toBeInTheDocument();
+    rerender(view('ready', { seq: 2, verb: 'list', group: '', resource: 'secrets', namespace: 'payments', reason: '' }));
+    const title = 'RBAC Least-Privilege Diagnosis: list secrets in namespace payments';
+    expect(await screen.findByText(title)).toBeInTheDocument();
   });
 
   it('keeps the title with its answer when another question is dropped', async () => {
@@ -1016,7 +1019,7 @@ describe('WackOps UI truthfulness and safety invariants', () => {
       />,
     );
     expect(await screen.findByText('You lack a Role.')).toBeInTheDocument();
-    expect(screen.getByText('RBAC Least-Privilege Diagnosis')).toBeInTheDocument();
+    expect(screen.getByText('RBAC Least-Privilege Diagnosis: get pods in the whole cluster')).toBeInTheDocument();
     fireEvent.change(screen.getByLabelText('Namespace'), { target: { value: 'shop' } });
     const ask = screen.getByRole('button', { name: 'Who can do what in shop?' });
     fireEvent.click(ask);
@@ -1024,7 +1027,7 @@ describe('WackOps UI truthfulness and safety invariants', () => {
     expect(ask).toBeDisabled();
     fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
     expect(await screen.findByText('You lack a Role.')).toBeInTheDocument();
-    expect(screen.getByText('RBAC Least-Privilege Diagnosis')).toBeInTheDocument();
+    expect(screen.getByText('RBAC Least-Privilege Diagnosis: get pods in the whole cluster')).toBeInTheDocument();
     expect(screen.queryByText('Reading what the answer needs...')).not.toBeInTheDocument();
     release(manifest);
     prepareAiPrompt.mockImplementationOnce(() => new Promise(() => {}));
@@ -1642,10 +1645,10 @@ describe('WackOps UI truthfulness and safety invariants', () => {
       expect(screen.queryByText('This answer is incomplete.')).not.toBeInTheDocument();
       return;
     }
-    // The engine cancels what is running
-    act(() => emit({ type: 'cancelled', partialText: '' }));
-    expect(await screen.findByText('This answer is incomplete.')).toBeInTheDocument();
-    expect(screen.getByText('The Pod is heal')).toBeInTheDocument();
+    expect(screen.queryByText('This answer is incomplete.')).not.toBeInTheDocument();
+    act(() => emit({ type: 'delta', text: 'thy, all good.' }));
+    expect(await screen.findByText('The Pod is healthy, all good.')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Stop generating' })).toBeInTheDocument();
     expect(screen.getByText(/stay open to keep the AI answer, but the resource is outside namespace monitoring/)).toBeInTheDocument();
   });
 

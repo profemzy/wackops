@@ -37,7 +37,7 @@ interface AiAnalysisCardProps {
   modelLabel?: string | null;
   endpointHost?: string | null;
   streaming: boolean;
-  /** The answer ended early, because the user or a change of the namespace stopped it. */
+  /** The answer ended early, because something stopped it. */
   stopped?: boolean;
   streamText: string;
   result: AiAnalysisStructuredResult | null;
@@ -46,7 +46,8 @@ interface AiAnalysisCardProps {
   usage: AiTokenUsage | null;
   durationMs: number | null;
   answerEnd: AiAnswerEnd | null;
-  isStaleGeneration: boolean;
+  /** The user sees the context of each question before it is sent. */
+  reviewFirst?: boolean;
   gitOpsOwner?: GitOpsOwner | null;
   onStop: () => void;
   onRegenerate: () => void;
@@ -102,7 +103,7 @@ export function AiAnalysisCard({
   usage,
   durationMs,
   answerEnd,
-  isStaleGeneration,
+  reviewFirst = false,
   gitOpsOwner = null,
   onStop,
   onRegenerate,
@@ -354,9 +355,6 @@ export function AiAnalysisCard({
               {modelLabel}
             </span>
           )}
-          {isStaleGeneration && (
-            <span className="status-pill warning">Stale - cluster scope refreshed</span>
-          )}
         </div>
 
         <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
@@ -373,11 +371,15 @@ export function AiAnalysisCard({
                     type="button"
                     className="btn btn-quiet"
                     style={{ padding: '3px 7px' }}
-                    title="Ask the same question again"
+                    title={
+                      reviewFirst
+                        ? 'Shows the context of the same question again. Nothing is sent before you press Send.'
+                        : 'Sends the same question again'
+                    }
                     onClick={onRegenerate}
                   >
                     <RotateCw size={13} aria-hidden="true" />
-                    Ask again
+                    {reviewFirst ? 'Review and ask again' : 'Ask again'}
                   </button>
                   <button
                     type="button"

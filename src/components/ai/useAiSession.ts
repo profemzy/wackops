@@ -35,7 +35,7 @@ export interface AiSessionState {
   manifest: PreparedPromptManifest | null;
   manifestConsumed: boolean;
   streaming: boolean;
-  /** The answer ended early, because the user or a change of the namespace stopped it. */
+  /** The answer ended early, because something stopped it. */
   stopped: boolean;
   streamText: string;
   result: AiAnalysisStructuredResult | null;
@@ -45,7 +45,6 @@ export interface AiSessionState {
   durationMs: number | null;
   /** Null while there is no answer. */
   answerEnd: AiAnswerEnd | null;
-  startedGeneration: Generation | null;
 }
 
 const INITIAL_STATE: AiSessionState = {
@@ -66,7 +65,6 @@ const INITIAL_STATE: AiSessionState = {
   usage: null,
   durationMs: null,
   answerEnd: null,
-  startedGeneration: null,
 };
 
 /** `same` repeats or changes the current request. `followUp` continues the conversation. */
@@ -197,7 +195,6 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
       usage: null,
       durationMs: null,
       answerEnd: null,
-      startedGeneration: manifest.generation,
     }));
 
     try {
@@ -417,7 +414,9 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
     const unbuilt = unbuiltRef.current;
     if (!prevReq && unbuilt) await prepare(unbuilt.build, { mode: unbuilt.mode });
     if (!prevReq) return;
-    await prepare({ ...prevReq, generation: activeGenRef.current }, { mode: 'same' });
+    // Whoever reviewed the context before sending does so again, also if the policy changed since
+    const autoSend = stateRef.current.manifest?.egressPolicy !== 'ask';
+    await prepare({ ...prevReq, generation: activeGenRef.current }, { mode: 'same', autoSend });
   }, [prepare]);
 
   /** Asks another question about the same evidence. */
