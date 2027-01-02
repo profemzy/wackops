@@ -7,6 +7,14 @@ It is made for clusters that run GPU and AI workloads next to everything else.
 It shows what a change affects before you make it, respects GitOps, and works without an account, an agent in the cluster or an AI service.
 Built with Rust, Tauri 2 and React.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/gpu-dark.webp">
+  <img src="docs/images/gpu-light.webp" alt="The GPU and AI page: 3 of 4 GPUs in use, a Kueue queue, a Pod that waits for 4 GPUs with the reason, and a node that shows which model holds which GPU">
+</picture>
+
+All pictures show the demo cluster that comes with WackOps.
+To try it without a cluster of your own, press "Launch Demo Sandbox" on the first page.
+
 ## What It Does
 
 ### GPUs and AI services
@@ -23,6 +31,33 @@ Built with Rust, Tauri 2 and React.
 - Warns if the new Pods of a change may not find a free GPU.
 - The Dependency Map simulates a delete, a restart or scaling to 0 without changing anything.
 
+**Before you scale `checkout-api` to 0:** Argo CD can undo it, and the Service and its Ingress have no Pods left.
+You can take the same change to Git as a patch instead.
+
+<table>
+  <tr>
+    <td valign="top">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/images/preview-dark.webp">
+        <img src="docs/images/preview-light.webp" alt="Preview of scaling a Deployment to 0: managed by Argo CD, permission and dry run passed, and the Service, the Ingress and the Pods that it affects">
+      </picture>
+    </td>
+    <td valign="top">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/images/patch-dark.webp">
+        <img src="docs/images/patch-light.webp" alt="The same change as a Kustomize patch for Git, with tabs for a JSON Patch and the text of a pull request">
+      </picture>
+    </td>
+  </tr>
+</table>
+
+**The same change as a simulation on the Dependency Map:** it marks what the change affects, and changes nothing.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/map-dark.webp">
+  <img src="docs/images/map-light.webp" alt="Part of the Dependency Map: the Deployment checkout-api is selected, its Ingress, Service and two Pods are marked, and the rest is dimmed">
+</picture>
+
 ### GitOps
 
 - Names the Argo CD Application, Flux object or Helm release that manages an object, and warns that it can undo a live change.
@@ -34,6 +69,13 @@ Built with Rust, Tauri 2 and React.
 - If you connect an OpenAI-compatible model, local or hosted, it can explain incidents, logs, YAML and GPU problems, and cite what it read.
 - AI is off by default and has no access to your cluster.
   It only gets redacted data, which you can look at first unless you turn that off, and it cannot change anything itself.
+
+**An incident with its evidence, and what the AI would get:** each attachment has a preview, and you can leave it out.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/incident-dark.webp">
+  <img src="docs/images/incident-light.webp" alt="Incident Lens shows why a Pod finds no node with 4 free GPUs. Next to it, the AI request lists its 5 attachments, the local model and the number of tokens, with the buttons Dismiss and Send">
+</picture>
 
 ### Everyday Kubernetes work
 
