@@ -1235,7 +1235,8 @@ describe('WackOps UI truthfulness and safety invariants', () => {
     expect(await screen.findByRole('heading', { name: 'No Pods in empty-ns' })).toBeInTheDocument();
   });
 
-  it.each([true, false])('keeps the details on a change of the namespace only for an AI answer (%s)', async (asks) => {
+  it.each(['no', 'a running', 'a finished'])('keeps the details on a change of the namespace for %s AI answer', async (answer) => {
+    const asks = answer !== 'no';
     const base = buildMockApi({ offline: false });
     const { getAiSettings } = base;
     const now = new Date().toISOString();
@@ -1295,11 +1296,22 @@ describe('WackOps UI truthfulness and safety invariants', () => {
       act(() => emit({ type: 'delta', text: 'The Pod is heal' }));
       await screen.findByText('The Pod is heal');
     }
+    if (answer === 'a finished') {
+      const result = { rawMarkdown: 'The Pod is healthy.', citations: [], followUps: [], drafts: [] };
+      act(() => emit({ type: 'completed', result, usage: null, durationMs: 1, end: 'finished' }));
+      await screen.findByText('The Pod is healthy.');
+    }
 
     await switchNamespace('monitoring');
     await screen.findByText('prom-0');
     if (!asks) {
       await waitFor(() => expect(screen.queryByRole('tab', { name: 'AI' })).not.toBeInTheDocument());
+      return;
+    }
+    if (answer === 'a finished') {
+      expect(await screen.findByText(/stay open to keep the AI answer/)).toBeInTheDocument();
+      expect(screen.getByText('The Pod is healthy.')).toBeInTheDocument();
+      expect(screen.queryByText('This answer is incomplete.')).not.toBeInTheDocument();
       return;
     }
     // The engine cancels what is running

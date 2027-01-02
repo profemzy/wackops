@@ -122,6 +122,7 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
   const activeContextRef = useRef<ContextId | null>(contextId);
   const activeGenRef = useRef<Generation>(generation);
   const runSeqRef = useRef(0);
+  const stoppedSeqRef = useRef<number | null>(null);
   const stateRef = useRef(state);
   /** The last answer and its request, which come back if the next question is cancelled. */
   const answeredRef = useRef<{ state: AiSessionState; request: PrepareAiPromptRequest } | null>(null);
@@ -140,6 +141,12 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
     }
     setState((prev) => (prev.streaming ? { ...prev, streaming: false, stopped: true } : prev));
   }, []);
+
+  /** The user may stop before the engine has given the stream an id. */
+  const stop = useCallback(() => {
+    stoppedSeqRef.current = runSeqRef.current;
+    return stopStream();
+  }, [stopStream]);
 
   const clear = useCallback(async () => {
     runSeqRef.current += 1;
@@ -205,7 +212,7 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
         }
         const p = env.payload;
         if (p.type === 'started') {
-          setState((prev) => ({ ...prev, streaming: true }));
+          setState((prev) => ({ ...prev, streaming: !prev.stopped }));
         } else if (p.type === 'delta') {
           setState((prev) => ({
             ...prev,
@@ -216,6 +223,7 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
           setState((prev) => ({
             ...prev,
             streaming: false,
+            stopped: false,
             result: p.result,
             usage: p.usage ?? null,
             durationMs: p.durationMs,
@@ -242,6 +250,10 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
       });
 
       if (seq !== runSeqRef.current) {
+        await getApi().cancelAiAnalysis(sid).catch(() => {});
+        return;
+      }
+      if (stoppedSeqRef.current === seq) {
         await getApi().cancelAiAnalysis(sid).catch(() => {});
         return;
       }
@@ -440,7 +452,7 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
     lastRequest,
     prepare,
     sendManifest,
-    stopStream,
+    stopStream: stop,
     toggleAttachment,
     toggleScrubPii,
     regenerate,
