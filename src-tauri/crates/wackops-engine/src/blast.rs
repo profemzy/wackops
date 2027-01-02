@@ -8,7 +8,6 @@ use wackops_domain::{
     ResourceSummary, SimulatedChange,
 };
 use wackops_graph::{Change, Template, blast_radius, gpu_need, gpu_warning};
-use wackops_kube::KubeError;
 use wackops_kube::client::list_dynamic_resources;
 
 /// API group, plural and shown name of what is read.
@@ -145,12 +144,12 @@ impl WackOpsEngine {
         Ok(Some(radius))
     }
 
-    /// What a change would affect. Only reads.
+    /// What a change would affect. Only reads. `None` if the object is already like this.
     pub async fn simulate_change(
         &self,
         target: &ResourceRef,
         change: SimulatedChange,
-    ) -> Result<BlastRadius, ErrorDetail> {
+    ) -> Result<Option<BlastRadius>, ErrorDetail> {
         let (has_replicas, rolls_out) = pods_of(target);
         let scales_to_zero = change == SimulatedChange::ScaleToZero;
         let pods = |scale_to, template| Some(Change::Pods { scale_to, template });
@@ -171,19 +170,15 @@ impl WackOpsEngine {
         };
         // The map can be older than the object
         match self.read_summary(target).await {
-            Err(KubeError::NotFound(_)) => Err(ErrorDetail::new(
+            Err(e) if e.to_request_state() == RequestState::NotFound => Err(ErrorDetail::new(
                 "NOT_FOUND",
                 "This object no longer exists. Refresh the map.",
                 None,
                 false,
                 None,
             )),
-            Ok(object) if scales_to_zero && object.replicas_desired == Some(0) => Ok(BlastRadius {
-                facts: vec!["It is already set to 0, so nothing changes.".into()],
-                namespace: target.namespace.clone(),
-                ..Default::default()
-            }),
-            _ => Ok(self.radius_of(target, change, true).await),
+            Ok(object) if scales_to_zero && object.replicas_desired == Some(0) => Ok(None),
+            _ => Ok(Some(self.radius_of(target, change, true).await)),
         }
     }
 

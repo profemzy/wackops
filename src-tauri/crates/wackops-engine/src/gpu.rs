@@ -2023,7 +2023,7 @@ mod tests {
             let warnings = radius.unwrap().warnings;
             if kind == MutationKind::Restart {
                 let simulated = engine.simulate_change(&target, SimulatedChange::Restart);
-                assert_eq!(simulated.await.unwrap().warnings, warnings);
+                assert_eq!(simulated.await.unwrap().unwrap().warnings, warnings);
             }
             warnings.join(" ")
         };
@@ -2044,6 +2044,45 @@ mod tests {
         let resources = json!({ "limits": { "cpu": "1" } });
         let fewer = edited(json!({ "name": "main", "image": "app:2", "resources": resources }));
         assert_eq!(fewer.await, "");
+    }
+
+    #[tokio::test]
+    async fn a_simulation_reads_the_object_first() {
+        let deployment = |name: &str, replicas: i64| {
+            json!({
+                "metadata": { "name": name, "namespace": "ai", "uid": name },
+                "spec": { "replicas": replicas }
+            })
+        };
+        let cluster = |denied| Cluster {
+            deployments: Some(vec![deployment("chat", 1), deployment("asleep", 0)]),
+            denied,
+            ..gpu_cluster(vec![of_deployment(
+                pod("ai", "chat-old", "gpu-1", gpus("1")),
+                "chat",
+                "v1",
+            )])
+        };
+        let simulate = async |denied, name: &str, change| {
+            let connected = cluster(denied).connect().await;
+            let mut target = connected.target("Deployment", Some("ai"), name);
+            (target.api_version, target.uid) = ("apps/v1".into(), name.into());
+            connected.engine.simulate_change(&target, change).await
+        };
+        for change in [
+            SimulatedChange::Delete,
+            SimulatedChange::Restart,
+            SimulatedChange::ScaleToZero,
+        ] {
+            let gone = simulate(vec![], "gone", change).await.unwrap_err();
+            assert!(gone.message.contains("no longer exists"), "{gone:?}");
+            // Without the right to read it, the lists still tell something
+            let path = "/apis/apps/v1/namespaces/ai/deployments/chat";
+            let found = simulate(vec![path], "chat", change).await.unwrap();
+            assert!(found.is_some(), "{change:?}");
+            let asleep = simulate(vec![], "asleep", change).await.unwrap();
+            assert_eq!(asleep.is_none(), change == SimulatedChange::ScaleToZero);
+        }
     }
 
     #[tokio::test]
