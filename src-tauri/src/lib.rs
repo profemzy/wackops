@@ -344,7 +344,7 @@ async fn simulate_change(
     state: State<'_, AppState>,
     target: ResourceRef,
     change: SimulatedChange,
-) -> Result<BlastRadius, ErrorDetail> {
+) -> Result<Option<BlastRadius>, ErrorDetail> {
     state.engine.simulate_change(&target, change).await
 }
 

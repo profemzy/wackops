@@ -65,7 +65,8 @@ export function BlastRadiusReport({
         <p className="blast-radius-note">
           {!state && 'Checking...'}
           {state?.status === 'failed' && `Could not be checked: ${state.error}`}
-          {state?.status === 'ready' && state.radius && summaryOf(state.radius)}
+          {state?.status === 'ready' &&
+            (state.radius ? summaryOf(state.radius) : 'The object is already like this, so nothing changes.')}
         </p>
         {state?.status === 'ready' && state.radius && <Warnings of={state.radius} />}
       </div>
