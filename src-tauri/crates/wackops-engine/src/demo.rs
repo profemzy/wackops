@@ -4,8 +4,8 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use wackops_domain::{
     ApiResourceDescriptor, AuthMode, ConditionSummary, ConfigRefTarget, ContainerSummary,
-    ContainerTermination, ContextId, ContextInfo, EventSummary, GpuNodeReadings, GpuReading,
-    HealthStatus, HelmListResult, HelmReleaseSummary, MaskedSecretKey, NamespaceScope,
+    ContainerTermination, ContextId, ContextInfo, EventSummary, GpuFacts, GpuNodeReadings,
+    GpuReading, HealthStatus, HelmListResult, HelmReleaseSummary, MaskedSecretKey, NamespaceScope,
     OwnerRefSummary, RbacVerdict, RequestState, ResourceDetail, ResourceRef, ResourceSummary, Use,
     UseKind,
 };
@@ -45,25 +45,50 @@ impl DemoCluster {
         if !self.resources.iter().any(|r| r.resource_ref.name == node) {
             return Vec::new();
         }
-        let chat = Some("ai-serving/chat-70b-predictor-5d9f7c-x2kqp");
-        let gpus = [
-            (74_310, 91, 64, 352, chat),
-            (74_296, 88, 62, 347, chat),
-            (
-                21_774,
-                0,
-                41,
-                88,
-                Some("ai-serving/embeddings-predictor-84b6d9-7hwzn"),
-            ),
-            (4, 0, 33, 57, None),
+        let exporter = "nvidia-dcgm-exporter-7c2lx";
+        if !self
+            .resources
+            .iter()
+            .any(|r| r.resource_ref.name == exporter)
+        {
+            return Vec::new();
+        }
+        // Memory in MiB, load in %, temperature and power. The first ones keep their GPUs.
+        let known = [
+            ("chat-70b", 0, (74_310, 91, 64, 352)),
+            ("chat-70b", 1, (74_296, 88, 62, 347)),
+            ("embeddings", 2, (21_774, 0, 41, 88)),
         ];
+        let mut gpus = [((4, 0, 33, 57), None); 4];
+        let mut others = Vec::new();
+        for pod in &self.resources {
+            let Some(GpuFacts::Pod(facts)) = &pod.gpu else {
+                continue;
+            };
+            if pod.node_name.as_deref() != Some(node) {
+                continue;
+            }
+            let mine = known
+                .iter()
+                .filter(|(start, ..)| pod.resource_ref.name.starts_with(start));
+            for (_, index, reading) in mine.clone() {
+                gpus[*index] = (*reading, Some(pod));
+            }
+            if mine.count() == 0 {
+                let count = facts.requests.get("nvidia.com/gpu").copied().unwrap_or(0);
+                others.extend((0..count).map(|_| pod));
+            }
+        }
+        let free = gpus.iter_mut().filter(|gpu| gpu.1.is_none());
+        for (gpu, pod) in free.zip(others) {
+            *gpu = ((18_420, 37, 48, 140), Some(pod));
+        }
         let gpus = gpus.into_iter().enumerate();
         vec![GpuNodeReadings {
             node: node.into(),
-            exporter: "monitoring/nvidia-dcgm-exporter-7c2lx".into(),
+            exporter: format!("monitoring/{exporter}"),
             gpus: gpus
-                .map(|(i, (used, load, temperature, power, pod))| GpuReading {
+                .map(|(i, ((used, load, temperature, power), pod))| GpuReading {
                     id: format!("demo-gpu-{i}"),
                     name: format!("GPU {i}"),
                     memory_used_mib: Some(used),
@@ -71,7 +96,10 @@ impl DemoCluster {
                     load_percent: Some(load),
                     temperature_celsius: Some(temperature),
                     power_watts: Some(power),
-                    pods: pod.map(String::from).into_iter().collect(),
+                    pods: pod
+                        .map(|pod| format!("ai-serving/{}", pod.resource_ref.name))
+                        .into_iter()
+                        .collect(),
                     ..Default::default()
                 })
                 .collect(),
@@ -507,7 +535,28 @@ impl DemoCluster {
             ("demo-dep-checkout".into(), placed(pod1)),
             ("demo-dep-ledger".into(), placed(pod2)),
             ("demo-sts-prom".into(), placed(pod3)),
-            ("demo-ai-transcribe".into(), transcribe_pod(&ctx_id, now)),
+            (
+                "demo-ai-transcribe".into(),
+                gpu_pod(
+                    &ctx_id,
+                    now,
+                    "main",
+                    "vllm/vllm-openai:v0.11.0",
+                    1,
+                    Some("transcribe"),
+                ),
+            ),
+            (
+                "demo-ai-finetune-weekly-9k4tz".into(),
+                gpu_pod(
+                    &ctx_id,
+                    now,
+                    "trainer",
+                    "ghcr.io/wackops-demo/finetune:2.3",
+                    4,
+                    None,
+                ),
+            ),
         ]);
 
         let mut pod_default = base_resource(
@@ -695,7 +744,7 @@ impl DemoCluster {
                 involved_name: "ledger-worker-7c4d9-x9q2".into(),
                 involved_namespace: Some("payments".into()),
                 source_component: Some("kubelet".into()),
-                involved_api_version: None,
+                involved_api_version: Some("v1".into()),
                 involved_uid: None,
                 is_series: false,
             },
@@ -711,7 +760,7 @@ impl DemoCluster {
                 involved_name: "checkout-api".into(),
                 involved_namespace: Some("payments".into()),
                 source_component: Some("deployment-controller".into()),
-                involved_api_version: None,
+                involved_api_version: Some("apps/v1".into()),
                 involved_uid: None,
                 is_series: false,
             },
@@ -1233,29 +1282,39 @@ fn gpu_resources(ctx_id: &ContextId, now: DateTime<Utc>) -> Vec<ResourceSummary>
         .collect()
 }
 
-/// A Pod of `transcribe`, which has none at first.
-fn transcribe_pod(ctx_id: &ContextId, now: DateTime<Utc>) -> PodTemplate {
+/// A Pod of a Deployment, or one of its own, with and without a node.
+fn gpu_pod(
+    ctx_id: &ContextId,
+    now: DateTime<Utc>,
+    container: &str,
+    image: &str,
+    gpus: u32,
+    deployment: Option<&str>,
+) -> PodTemplate {
     let pod = |status: Value, node: Option<&str>| {
-        let gpu = json!({ "nvidia.com/gpu": "1", "memory": "32Gi" });
-        let object = json!({
+        let resources = json!({ "nvidia.com/gpu": gpus.to_string(), "memory": "32Gi" });
+        let mut object = json!({
             "metadata": {
-                "name": "transcribe-7b9f4c-new", "namespace": "ai-serving", "uid": "new",
-                "creationTimestamp": now.to_rfc3339(), "resourceVersion": "1001",
-                "labels": { "app": "transcribe" },
-                "ownerReferences": [{ "apiVersion": "apps/v1", "kind": "Deployment", "name": "transcribe",
-                    "uid": "demo-ai-transcribe", "controller": true }]
+                "name": "new", "namespace": "ai-serving", "uid": "new",
+                "creationTimestamp": now.to_rfc3339(), "resourceVersion": "1001"
             },
-            "spec": { "nodeName": node, "containers": [{ "name": "main", "image": "vllm/vllm-openai:v0.11.0",
-                "resources": { "requests": gpu, "limits": gpu } }] },
+            "spec": { "nodeName": node, "containers": [{ "name": container, "image": image,
+                "resources": { "requests": resources, "limits": resources } }] },
             "status": status
         });
+        if let Some(name) = deployment {
+            object["metadata"]["name"] = json!(format!("{name}-7b9f4c-new"));
+            object["metadata"]["labels"] = json!({ "app": name });
+            object["metadata"]["ownerReferences"] = json!([{ "apiVersion": "apps/v1", "kind": "Deployment",
+                "name": name, "uid": format!("demo-ai-{name}"), "controller": true }]);
+        }
         let object = serde_json::from_value(object).expect("demo objects are valid");
         project_dynamic_object(ctx_id, "v1", "Pod", "pods", &object)
     };
     let running = json!({
         "phase": "Running", "podIP": "10.42.3.10",
         "conditions": [{ "type": "Ready", "status": "True", "lastTransitionTime": now.to_rfc3339() }],
-        "containerStatuses": [{ "name": "main", "image": "vllm/vllm-openai:v0.11.0", "ready": true, "restartCount": 0,
+        "containerStatuses": [{ "name": container, "image": image, "ready": true, "restartCount": 0,
             "state": { "running": { "startedAt": now.to_rfc3339() } } }]
     });
     let waiting = json!({

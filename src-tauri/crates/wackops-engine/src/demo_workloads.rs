@@ -17,14 +17,23 @@ fn is_ready(pod: &ResourceSummary) -> bool {
     pod.status_label == "Running" && pod.health == HealthStatus::Healthy
 }
 
+/// The number at the end of the name of a Pod of a StatefulSet.
+fn number_of(pod: &ResourceSummary) -> Option<u32> {
+    pod.resource_ref.name.rsplit_once('-')?.1.parse().ok()
+}
+
 fn is_same(a: &ResourceRef, b: &ResourceRef) -> bool {
     a.kind == b.kind && a.name == b.name && a.namespace == b.namespace
 }
 
 impl DemoCluster {
+    /// Scaling a ReplicaSet of a Deployment changes nothing, because the Deployment sets it back.
     pub fn scale(&mut self, target: &ResourceRef, wanted: i32) {
-        if let Some(uid) = self.uid_of(target) {
+        if let Some(uid) = self.uid_of(target)
+            && self.root_of(&uid) == uid
+        {
             self.run_pods(&uid, wanted);
+            self.settle();
         }
     }
 
@@ -40,12 +49,11 @@ impl DemoCluster {
         }
         self.resources
             .retain(|r| !gone.contains(&r.resource_ref.uid));
-        let root = self.resources.iter().find(|r| r.resource_ref.uid == root);
-        if let Some((uid, wanted)) =
-            root.and_then(|r| Some((r.resource_ref.uid.clone(), r.replicas_desired?)))
-        {
-            self.run_pods(&uid, wanted);
+        let workload = self.resources.iter().find(|r| r.resource_ref.uid == root);
+        if let Some(wanted) = workload.and_then(|r| r.replicas_desired) {
+            self.run_pods(&root, wanted);
         }
+        self.settle();
     }
 
     fn uid_of(&self, target: &ResourceRef) -> Option<String> {
@@ -84,27 +92,61 @@ impl DemoCluster {
     }
 
     fn run_pods(&mut self, workload: &str, wanted: i32) {
-        // A ReplicaSet of a Deployment has the same Pods
-        let root = self.root_of(workload);
-        let family = self.family(&root);
-        let is_pod = |r: &ResourceSummary| {
-            r.resource_ref.kind == "Pod" && family.contains(&r.resource_ref.uid)
-        };
-        // A ReplicaSet stops the Pods that are not ready first, then the newest ones
-        let mut pods: Vec<_> = self.resources.iter().filter(|r| is_pod(r)).collect();
-        pods.sort_by_key(|pod| !is_ready(pod));
+        let family = self.family(workload);
+        let (mut pods, mut has_numbers) = (Vec::new(), false);
+        for object in &mut self.resources {
+            if !family.contains(&object.resource_ref.uid) {
+                continue;
+            }
+            if object.resource_ref.kind == "Pod" {
+                pods.push(&*object);
+            } else {
+                object.replicas_desired = Some(wanted);
+                has_numbers |= object.resource_ref.kind == "StatefulSet";
+            }
+        }
+        if has_numbers {
+            pods.sort_by_key(|pod| number_of(pod));
+        } else {
+            // A ReplicaSet stops the Pods that are not ready first, then the newest ones
+            pods.sort_by_key(|pod| !is_ready(pod));
+        }
         let extra = pods.iter().skip(wanted as usize);
         let extra: HashSet<_> = extra.map(|pod| pod.resource_ref.uid.clone()).collect();
         let missing = (wanted as usize).saturating_sub(pods.len());
         self.resources
             .retain(|r| !extra.contains(&r.resource_ref.uid));
         for _ in 0..missing {
-            if let Some(pod) = self.new_pod(&root) {
+            if let Some(pod) = self.new_pod(workload) {
                 self.resources.push(pod);
             }
         }
+    }
 
-        let family = self.family(&root);
+    /// What the scheduler and the controllers do after a change.
+    fn settle(&mut self) {
+        for index in 0..self.resources.len() {
+            let pod = &self.resources[index];
+            if pod.resource_ref.kind != "Pod" || pod.status_label != "Pending" {
+                continue;
+            }
+            let template = self.pod_templates.get(&self.root_of(&pod.resource_ref.uid));
+            if let Some(template) = template.filter(|t| self.has_gpus_for(&t.placed)) {
+                self.resources[index] = ResourceSummary {
+                    resource_ref: pod.resource_ref.clone(),
+                    created_at: pod.created_at,
+                    age_seconds: pod.age_seconds,
+                    ..template.placed.clone()
+                };
+            }
+        }
+        for workload in self.pod_templates.keys().cloned().collect::<Vec<_>>() {
+            self.count_pods(&workload);
+        }
+    }
+
+    fn count_pods(&mut self, workload: &str) {
+        let family = self.family(workload);
         let (mut pods, mut workloads) = (Vec::new(), Vec::new());
         for object in &mut self.resources {
             if family.contains(&object.resource_ref.uid) {
@@ -116,14 +158,9 @@ impl DemoCluster {
         }
         let ready = pods.iter().filter(|ready| **ready).count() as i32;
         for workload in workloads {
-            workload.replicas_desired = Some(wanted);
+            let wanted = workload.replicas_desired.unwrap_or(0);
             workload.replicas_ready = Some(ready);
-            for count in [
-                &mut workload.replicas_available,
-                &mut workload.replicas_updated,
-            ] {
-                *count = count.map(|_| ready);
-            }
+            workload.replicas_available = workload.replicas_available.map(|_| ready);
             workload.replicas_updated = workload.replicas_updated.map(|_| pods.len() as i32);
             if let Some(shown) = workload.summary_fields.get_mut("Replicas") {
                 *shown = format!("{ready}/{wanted}");
@@ -274,6 +311,15 @@ mod tests {
                 Some("demo-rs-checkout")
             );
         }
+        let deployment = named(&demo, "Deployment", "checkout-api");
+        assert_eq!(
+            (deployment.replicas_available, deployment.replicas_updated),
+            (Some(40), Some(40))
+        );
+        let all = pods(&demo, "checkout-api");
+        let addresses: HashSet<_> = all.iter().map(|pod| &pod.pod_ip).collect();
+        assert_eq!(addresses.len(), 40);
+        assert!(all.iter().all(|pod| pod.age_seconds == Some(0)));
         // The oldest Pod stays
         let kept = scaled("checkout-api", "Deployment", &[1]);
         assert_eq!(pods(&kept, "checkout")[0].resource_ref.uid, "demo-pod-1");
@@ -285,6 +331,11 @@ mod tests {
         let unavailable = ("Unavailable".into(), HealthStatus::Danger);
         assert_eq!(state(&demo, "Deployment", "ledger-worker"), unavailable);
         assert_eq!(pods(&demo, "ledger-worker")[1].restarts, Some(1));
+        let deployment = named(&demo, "Deployment", "ledger-worker");
+        assert_eq!(
+            (deployment.replicas_available, deployment.replicas_updated),
+            (Some(0), Some(2))
+        );
     }
 
     #[test]
@@ -295,6 +346,110 @@ mod tests {
             .map(|p| p.resource_ref.name.as_str())
             .collect();
         assert_eq!(names, ["prometheus-core-0", "prometheus-core-1"]);
+    }
+
+    #[test]
+    fn a_stateful_set_keeps_the_lowest_numbers() {
+        let mut demo = scaled("prometheus-core", "StatefulSet", &[3]);
+        demo.delete(
+            &named(&demo, "Pod", "prometheus-core-0")
+                .resource_ref
+                .clone(),
+        );
+        demo.scale(
+            &named(&demo, "StatefulSet", "prometheus-core")
+                .resource_ref
+                .clone(),
+            1,
+        );
+        let left = pods(&demo, "prometheus-core");
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].resource_ref.name, "prometheus-core-0");
+    }
+
+    #[test]
+    fn a_deployment_sets_its_replica_set_back() {
+        let mut demo = DemoCluster::primary();
+        let set = named(&demo, "ReplicaSet", "checkout-api-6f9c8d")
+            .resource_ref
+            .clone();
+        demo.scale(&set, 5);
+        assert_eq!(pods(&demo, "checkout-api").len(), 2);
+        assert_eq!(
+            named(&demo, "ReplicaSet", "checkout-api-6f9c8d").replicas_desired,
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn a_waiting_pod_gets_a_gpu_that_becomes_free() {
+        let gpu = |demo: &DemoCluster| {
+            let readings = demo.gpu_readings();
+            let pods = readings[0].gpus.iter().map(|gpu| gpu.pods.first().cloned());
+            pods.map(|pod| {
+                pod.map(|p| p.split('/').nth(1).unwrap()[..6].to_string())
+                    .unwrap_or_default()
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+        };
+        let mut demo = scaled("transcribe", "Deployment", &[2]);
+        assert_eq!(gpu(&demo), "chat-7,chat-7,embedd,transc");
+        let waiting = pods(&demo, "transcribe")[1].clone();
+        assert!(waiting.node_name.is_none());
+        let other = pods(&demo, "embeddings")[0].resource_ref.clone();
+        demo.delete(&other);
+        let placed = named(&demo, "Pod", &waiting.resource_ref.name);
+        assert!(is_ready(placed));
+        assert_eq!(placed.resource_ref, waiting.resource_ref);
+        assert_eq!(placed.created_at, waiting.created_at);
+        let healthy = ("Healthy".into(), HealthStatus::Healthy);
+        assert_eq!(state(&demo, "Deployment", "transcribe"), healthy);
+        assert_eq!(gpu(&demo), "chat-7,chat-7,transc,transc");
+
+        // The job needs all four
+        for name in ["chat-70b", "transcribe"] {
+            assert!(!is_ready(pods(&demo, "finetune")[0]));
+            match name {
+                "transcribe" => {
+                    demo.scale(&named(&demo, "Deployment", name).resource_ref.clone(), 0)
+                }
+                _ => demo.delete(&pods(&demo, name)[0].resource_ref.clone()),
+            }
+        }
+        assert!(is_ready(pods(&demo, "finetune")[0]));
+        assert_eq!(gpu(&demo), "finetu,finetu,finetu,finetu");
+    }
+
+    #[tokio::test]
+    async fn an_incident_ends_with_its_pod() {
+        let engine = crate::WackOpsEngine::new_for_test();
+        engine.enable_demo_mode().await;
+        let context_id = wackops_domain::ContextId::new(crate::demo::DEMO_CTX_PRIMARY);
+        let (generation, _, _) = engine.select_context(context_id.clone()).await;
+        let about_worker = async || {
+            let scope = wackops_domain::NamespaceScope::AllNamespaces;
+            let report = engine.get_incidents(&context_id, generation, &scope).await;
+            let found = report.data.unwrap().findings;
+            found
+                .iter()
+                .filter(|f| {
+                    f.category == wackops_domain::FindingCategory::Incident
+                        && f.title.contains("ledger-worker-7c4d9")
+                })
+                .count()
+        };
+        assert!(about_worker().await > 0);
+        let mut demos = engine.demo_clusters.write().await;
+        let demo = demos.get_mut(&context_id).unwrap();
+        demo.scale(
+            &named(demo, "Deployment", "ledger-worker")
+                .resource_ref
+                .clone(),
+            0,
+        );
+        drop(demos);
+        assert_eq!(about_worker().await, 0);
     }
 
     #[test]
@@ -310,18 +465,18 @@ mod tests {
         );
         assert_eq!(pods[1].status_label, "Pending");
 
-        // The new Pod gets the GPU of the deleted one, and the Pod that still waits goes first
-        let mut demo = demo.clone();
+        // The new Pod gets the GPU of the deleted one. The Pod that still waits goes first.
+        let waiting = pods[1].resource_ref.uid.clone();
         let running = pods[0].resource_ref.clone();
+        let mut demo = demo.clone();
         demo.delete(&running);
-        demo.scale(
-            &named(&demo, "Deployment", "transcribe")
-                .resource_ref
-                .clone(),
-            1,
-        );
+        let deployment = named(&demo, "Deployment", "transcribe")
+            .resource_ref
+            .clone();
+        demo.scale(&deployment, 1);
         let left = self::pods(&demo, "transcribe");
-        assert_eq!((left.len(), is_ready(left[0])), (1, true));
+        assert_eq!(left.len(), 1);
+        assert!(is_ready(left[0]) && left[0].resource_ref.uid != waiting);
     }
 
     #[test]
