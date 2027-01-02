@@ -249,17 +249,17 @@ impl DemoCluster {
             Some("payments"),
             "ledger-worker",
             "demo-dep-ledger",
-            "Progressing",
-            HealthStatus::Warning,
+            "Unavailable",
+            HealthStatus::Danger,
             now - Duration::days(6),
         );
-        dep_ledger.replicas_desired = Some(2);
-        dep_ledger.replicas_ready = Some(1);
-        dep_ledger.replicas_available = Some(1);
-        dep_ledger.replicas_updated = Some(2);
+        dep_ledger.replicas_desired = Some(1);
+        dep_ledger.replicas_ready = Some(0);
+        dep_ledger.replicas_available = Some(0);
+        dep_ledger.replicas_updated = Some(1);
         dep_ledger
             .summary_fields
-            .insert("Replicas".into(), "1/2".into());
+            .insert("Replicas".into(), "0/1".into());
         dep_ledger
             .summary_fields
             .insert("Strategy".into(), "RollingUpdate".into());
@@ -393,7 +393,13 @@ impl DemoCluster {
         });
         pod1.summary_fields.insert("Ready".into(), "1/1".into());
         pod1.summary_fields.insert("Restarts".into(), "0".into());
+        let mut other_pod = pod1.clone();
+        other_pod.resource_ref.name = "checkout-api-6f9c8d-c3d4".into();
+        other_pod.resource_ref.uid = "demo-pod-1b".into();
+        other_pod.node_name = Some("k8s-wk-02".into());
+        other_pod.pod_ip = Some("10.42.2.18".into());
         resources.push(pod1);
+        resources.push(other_pod);
 
         let mut pod2 = base_resource(
             &ctx_id,
