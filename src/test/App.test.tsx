@@ -1642,10 +1642,10 @@ describe('WackOps UI truthfulness and safety invariants', () => {
       expect(screen.queryByText('This answer is incomplete.')).not.toBeInTheDocument();
       return;
     }
-    // The engine cancels what is running
-    act(() => emit({ type: 'cancelled', partialText: '' }));
-    expect(await screen.findByText('This answer is incomplete.')).toBeInTheDocument();
-    expect(screen.getByText('The Pod is heal')).toBeInTheDocument();
+    expect(screen.queryByText('This answer is incomplete.')).not.toBeInTheDocument();
+    act(() => emit({ type: 'delta', text: 'thy, all good.' }));
+    expect(await screen.findByText('The Pod is healthy, all good.')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Stop generating' })).toBeInTheDocument();
     expect(screen.getByText(/stay open to keep the AI answer, but the resource is outside namespace monitoring/)).toBeInTheDocument();
   });
 

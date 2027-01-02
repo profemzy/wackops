@@ -356,10 +356,7 @@ export function RbacView({
                   usage={aiSession.state.usage}
                   durationMs={aiSession.state.durationMs}
                   answerEnd={aiSession.state.answerEnd}
-                  isStaleGeneration={
-                    aiSession.state.startedGeneration !== null &&
-                    aiSession.state.startedGeneration !== effectiveAiGen
-                  }
+                  reviewFirst={aiSession.state.manifest?.egressPolicy === 'ask'}
                   onStop={() => void aiSession.stopStream()}
                   onRegenerate={() => void aiSession.regenerate()}
                   onClear={() => void aiSession.clear()}

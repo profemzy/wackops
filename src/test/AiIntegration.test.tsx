@@ -623,7 +623,6 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
         usage={null}
         durationMs={streaming ? null : 7900}
         answerEnd={streaming ? null : end}
-        isStaleGeneration={false}
         onStop={() => {}}
         onRegenerate={() => {}}
         onClear={() => {}}
@@ -655,7 +654,6 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
         usage={null}
         durationMs={null}
         answerEnd={null}
-        isStaleGeneration={false}
         onStop={() => {}}
         onRegenerate={() => {}}
         onClear={() => {}}
@@ -1953,7 +1951,6 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
         usage={null}
         durationMs={1}
         answerEnd="finished"
-        isStaleGeneration={false}
         onStop={() => {}}
         onRegenerate={() => {}}
         onClear={() => {}}

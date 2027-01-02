@@ -126,6 +126,8 @@ pub struct WackOpsEngine {
     pub(crate) active_context: RwLock<Option<ContextId>>,
     active_scope: RwLock<NamespaceScope>,
     generation: RwLock<Generation>,
+    /// The generation in which the active cluster was chosen.
+    cluster_chosen_in: RwLock<Generation>,
     log_streams: RwLock<HashMap<String, ActiveStream>>,
     pub(crate) port_forwards: RwLock<HashMap<String, ActivePortForward>>,
     pending_previews: RwLock<HashMap<String, CachedPreviewEntry>>,
@@ -197,6 +199,7 @@ impl WackOpsEngine {
             active_context: RwLock::new(None),
             active_scope: RwLock::new(NamespaceScope::AllNamespaces),
             generation: RwLock::new(Generation(1)),
+            cluster_chosen_in: RwLock::new(Generation(1)),
             log_streams: RwLock::new(HashMap::new()),
             port_forwards: RwLock::new(HashMap::new()),
             pending_previews: RwLock::new(HashMap::new()),
@@ -232,6 +235,16 @@ impl WackOpsEngine {
         let mut g = self.generation.write().await;
         *g = g.next();
         *g
+    }
+
+    /// Whether the cluster is active and was so since `generation`. The namespace may have changed.
+    pub(crate) async fn is_active_since(
+        &self,
+        context_id: &ContextId,
+        generation: Generation,
+    ) -> bool {
+        self.active_context.read().await.as_ref() == Some(context_id)
+            && generation >= *self.cluster_chosen_in.read().await
     }
 
     /// Loads kubeconfig contexts from KUBECONFIG / ~/.kube/config / extra user paths.
@@ -425,6 +438,7 @@ impl WackOpsEngine {
         *self.active_context.write().await = Some(context_id.clone());
         *self.active_scope.write().await = NamespaceScope::AllNamespaces;
         let next_gen = self.bump_generation().await;
+        *self.cluster_chosen_in.write().await = next_gen;
 
         let mut map = self.contexts.write().await;
         let info = map.get(&context_id).map(|r| r.info.clone());
@@ -446,7 +460,6 @@ impl WackOpsEngine {
 
     pub async fn set_namespace_scope(&self, scope: NamespaceScope) -> Generation {
         *self.active_scope.write().await = scope;
-        self.cancel_all_ai().await;
         self.bump_generation().await
     }
 
@@ -5191,6 +5204,95 @@ mod tests {
             assert!(result.succeeded, "{}", result.message);
             assert!(result.message.starts_with(action), "{}", result.message);
         }
+    }
+
+    #[tokio::test]
+    async fn an_ai_answer_outlives_a_change_of_the_namespace_but_not_of_the_cluster() {
+        use tokio::io::AsyncWriteExt;
+        use wackops_domain::{AiStreamPayload, PrepareAiPromptRequest};
+
+        let engine = WackOpsEngine::new_for_test();
+        engine.enable_demo_mode().await;
+        let cluster = ContextId::new(DEMO_CTX_PRIMARY);
+        let (chosen, _, _) = engine.select_context(cluster.clone()).await;
+        // Answers only when the test says so
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}/v1", server.local_addr().unwrap());
+        let profile = serde_json::json!({
+            "id": null, "name": "Local", "preset": "custom", "baseUrl": address, "model": "m",
+            "authMode": { "mode": "none" }, "proxyMode": { "mode": "direct" },
+            "structuredOutputMode": "promptOnly", "caCertPath": null,
+            "allowInsecureLanHttp": false, "firstByteTimeoutSecs": 30,
+            "maxOutputTokens": 1024, "temperature": 0.1, "isDefault": true
+        });
+        engine
+            .save_ai_profile(serde_json::from_value(profile).unwrap())
+            .await
+            .unwrap();
+        let mut settings = engine.get_ai_settings();
+        settings.enabled = true;
+        engine.save_ai_settings(settings).unwrap();
+        let question = |generation| {
+            let request = serde_json::json!({
+                "contextId": cluster.clone(), "generation": generation,
+                "taskKind": "askQuestion", "userPrompt": "Is it healthy?"
+            });
+            serde_json::from_value::<PrepareAiPromptRequest>(request).unwrap()
+        };
+        let in_payments = NamespaceScope::Single {
+            namespace: "payments".into(),
+        };
+        let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let ask = async |manifest_id: &str| {
+            let events = events.clone();
+            let sent = engine.send_ai_prompt(manifest_id, move |event| {
+                let _ = events.send(event.payload);
+            });
+            sent.await.unwrap();
+            let (mut connection, _) = server.accept().await.unwrap();
+            let _ = connection.read(&mut [0; 1024]).await.unwrap();
+            connection
+        };
+        let mut end = async || loop {
+            match received.recv().await.unwrap() {
+                AiStreamPayload::Started { .. } | AiStreamPayload::Delta { .. } => {}
+                payload => return payload,
+            }
+        };
+
+        // Prepared and sent on both sides of a change of the namespace
+        let prepared = engine.prepare_ai_prompt(question(chosen)).await.unwrap();
+        engine.set_namespace_scope(in_payments).await;
+        let mut connection = ask(&prepared.manifest_id).await;
+        let later = engine
+            .set_namespace_scope(NamespaceScope::AllNamespaces)
+            .await;
+        let body = "data: {\"choices\":[{\"delta\":{\"content\":\"Yes.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        connection.write_all(reply.as_bytes()).await.unwrap();
+        let AiStreamPayload::Completed { result, .. } = end().await else {
+            panic!("the answer did not arrive");
+        };
+        assert_eq!(result.raw_markdown, "Yes.");
+
+        // Leaving the cluster stops the answer, and coming back does not revive a request
+        let waiting = engine.prepare_ai_prompt(question(later)).await.unwrap();
+        let _connection = ask(&waiting.manifest_id).await;
+        let staged = engine.prepare_ai_prompt(question(later)).await.unwrap();
+        let (elsewhere, _, _) = engine
+            .select_context(ContextId::new(DEMO_CTX_RESTRICTED))
+            .await;
+        assert!(matches!(end().await, AiStreamPayload::Cancelled { .. }));
+        let left = engine.prepare_ai_prompt(question(elsewhere)).await;
+        assert_eq!(left.unwrap_err().code, "STALE_CONTEXT_GENERATION");
+        engine.select_context(cluster.clone()).await;
+        let send = engine.send_ai_prompt(&staged.manifest_id, |_| {}).await;
+        assert_eq!(send.unwrap_err().code, "MANIFEST_EXPIRED");
+        let old = engine.prepare_ai_prompt(question(later)).await;
+        assert_eq!(old.unwrap_err().code, "STALE_CONTEXT_GENERATION");
     }
 
     #[tokio::test]
