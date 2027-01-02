@@ -828,9 +828,11 @@ export function DependencyMapView({
                   <p>
                     {connectedOnly
                       ? 'No connected resources matched your filter. Try unchecking "Connected only" or switching to All namespaces.'
-                      : graph.unread.length > 0
-                        ? 'WackOps found no resources in this scope, but it could not read everything.'
-                        : 'Zero resources found in this scope.'}
+                      : graph.nodes.length > 0
+                        ? 'Try another search, kind or namespace.'
+                        : graph.unread.length > 0
+                          ? 'WackOps found no resources in this scope, but it could not read everything.'
+                          : 'Zero resources found in this scope.'}
                   </p>
                   {connectedOnly && (
                     <button type="button" className="btn" onClick={() => setConnectedOnly(false)}>

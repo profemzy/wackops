@@ -8,6 +8,7 @@ import type {
   AiProviderProfile,
   AiStreamEnvelope,
   ContextInfo,
+  GraphNode,
   HomeOverview,
   IncidentFinding,
   LogLine,
@@ -605,6 +606,7 @@ describe('WackOps UI truthfulness and safety invariants', () => {
     const api = buildMockApi({ offline: false });
     const liveGraph = api.getDependencyGraph;
     let kinds = ['secrets', 'nodes'];
+    let nodes: GraphNode[] = [];
     Object.assign(api, {
       getDependencyGraph: async (...args: Parameters<WackOpsApi['getDependencyGraph']>) => {
         const answer = await liveGraph(...args);
@@ -612,7 +614,7 @@ describe('WackOps UI truthfulness and safety invariants', () => {
           resource,
           error: { code: 'FORBIDDEN', message: `No right to list ${resource}`, retryable: false },
         }));
-        return { ...answer, data: { ...answer.data!, unread } };
+        return { ...answer, data: { ...answer.data!, unread, nodes } };
       },
     });
     setApiClientForTesting(api);
@@ -635,8 +637,17 @@ describe('WackOps UI truthfulness and safety invariants', () => {
 
     kinds = [];
     fireEvent.click(screen.getByRole('button', { name: /Refresh|Reload/ }));
-    await waitFor(() => expect(screen.queryByText(/may be missing or out of date/)).not.toBeInTheDocument());
-    expect(screen.getByText('Zero resources found in this scope.')).toBeInTheDocument();
+    expect(await screen.findByText('Zero resources found in this scope.')).toBeInTheDocument();
+    expect(screen.queryByText(/may be missing or out of date/)).not.toBeInTheDocument();
+
+    // Nothing found is not the same as nothing there
+    nodes = [
+      { uid: 's', kind: 'Service', name: 'web', namespace: 'shop', health: 'healthy', statusLabel: 'Active', x: 0, y: 0 },
+    ];
+    fireEvent.click(screen.getByRole('button', { name: /Refresh|Reload/ }));
+    await screen.findByRole('button', { name: /^Service web in shop/ });
+    fireEvent.change(screen.getByLabelText('Filter graph nodes'), { target: { value: 'nothing' } });
+    expect(screen.getByText('Try another search, kind or namespace.')).toBeInTheDocument();
   });
 
   it('asks about the blast radius of a mapped resource together with its connections', async () => {
