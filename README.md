@@ -1,5 +1,7 @@
 # WackOps - Kubernetes & AI Operations
 
+**Take the wack out of ops.**
+
 By InfoTitans ([wackops.com](https://wackops.com) | [infotitans.com](https://infotitans.com)).
 
 WackOps is a native desktop workbench for Kubernetes on Windows, macOS and Linux.
