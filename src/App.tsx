@@ -216,6 +216,11 @@ export function App() {
   const [writeConfirmOpen, setWriteConfirmOpen] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [navCounts, setNavCounts] = useState<NavLiveCounts | null>(null);
+  const countsKey = `${activeContextId}|${generation}|${scope.kind === 'single' ? scope.namespace : ''}`;
+  const countsKeyRef = useRef(countsKey);
+  countsKeyRef.current = countsKey;
+  /** The key that the numbers belong to, or the one that is being read. */
+  const countsReadForRef = useRef<string | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
@@ -350,6 +355,7 @@ export function App() {
 
   const handleOverviewLoaded = useCallback((overview: HomeOverview) => {
     if (overview.contextId !== activeContextIdRef.current) return;
+    countsReadForRef.current = countsKeyRef.current;
     if (overview.connectionState === 'offline') {
       setNavCounts(null);
       return;
@@ -374,6 +380,22 @@ export function App() {
       gpus: overview.gpus?.totals ?? null,
     });
   }, []);
+
+  // Home reads the numbers of the sidebar itself. Other pages need them too after a sync or a change.
+  useEffect(() => {
+    if (!activeContextId || route === 'home' || countsReadForRef.current === countsKey) return;
+    countsReadForRef.current = countsKey;
+    getApi()
+      .getHomeOverview(activeContextId, generation, scope)
+      .then((overview) => {
+        if (countsKeyRef.current === countsKey) handleOverviewLoaded(overview);
+      })
+      .catch(() => {
+        if (countsKeyRef.current !== countsKey) return;
+        countsReadForRef.current = null;
+        setNavCounts(null);
+      });
+  }, [activeContextId, countsKey, generation, handleOverviewLoaded, route, scope]);
 
   const addToast = useCallback((tone: ToastItem['tone'], title: string, detail?: string) => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;

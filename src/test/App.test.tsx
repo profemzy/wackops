@@ -602,6 +602,76 @@ describe('WackOps UI truthfulness and safety invariants', () => {
     expect(screen.getByText(/Do not delete or move the database/)).toBeInTheDocument();
   });
 
+  it('reads the numbers of the sidebar again after a sync on another page', async () => {
+    const api = buildMockApi({ offline: false });
+    const { getHomeOverview } = api;
+    let podsTotal = 4;
+    let fails = false;
+    const overview = vi.fn(async (...args: Parameters<WackOpsApi['getHomeOverview']>) => {
+      const found = podsTotal;
+      if (fails) throw new Error('timeout');
+      return { ...(await getHomeOverview(...args)), podsTotal: found };
+    });
+    api.getHomeOverview = overview;
+    setApiClientForTesting(api);
+    render(<App />);
+    const nav = within(await screen.findByRole('navigation', { name: 'Primary' }));
+    const sync = () => fireEvent.click(screen.getByRole('button', { name: /^Sync/ }));
+    await nav.findByRole('button', { name: 'Pods, 4' });
+
+    podsTotal = 9;
+    const reads = overview.mock.calls.length;
+    fireEvent.click(nav.getByRole('button', { name: /^Events/ }));
+    fireEvent.click(nav.getByRole('button', { name: /^Helm/ }));
+    expect(overview).toHaveBeenCalledTimes(reads);
+    sync();
+    expect(await nav.findByRole('button', { name: 'Pods, 9' })).toBeInTheDocument();
+    expect(overview).toHaveBeenCalledTimes(reads + 1);
+
+    // An old number would look like a current one
+    fails = true;
+    sync();
+    expect(await nav.findByRole('button', { name: 'Pods' })).toBeInTheDocument();
+    fails = false;
+    fireEvent.click(nav.getByRole('button', { name: /^Events/ }));
+    expect(await nav.findByRole('button', { name: 'Pods, 9' })).toBeInTheDocument();
+  });
+
+  it('shows the numbers of the chosen namespace in the sidebar, also if an older answer comes later', async () => {
+    const api = buildMockApi({ offline: false });
+    const { getHomeOverview } = api;
+    const late: Array<() => void> = [];
+    let waits = false;
+    const overview = vi.fn(async (...args: Parameters<WackOpsApi['getHomeOverview']>) => {
+      const podsTotal = args[2].kind === 'single' ? 2 : 7;
+      if (waits && podsTotal === 2) await new Promise<void>((resolve) => late.push(resolve));
+      return { ...(await getHomeOverview(...args)), podsTotal };
+    });
+    api.getHomeOverview = overview;
+    setApiClientForTesting(api);
+    render(<App />);
+    const nav = within(await screen.findByRole('navigation', { name: 'Primary' }));
+    const choose = async (name: RegExp) => {
+      fireEvent.click(screen.getByRole('button', { name: /^Namespace scope|^ns:/ }));
+      fireEvent.click(await screen.findByRole('option', { name }));
+    };
+    await nav.findByRole('button', { name: 'Pods, 7' });
+    const reads = overview.mock.calls.length;
+    fireEvent.click(screen.getByRole('button', { name: /^Sync/ }));
+    await waitFor(() => expect(overview).toHaveBeenCalledTimes(reads + 1));
+
+    fireEvent.click(nav.getByRole('button', { name: /^Events/ }));
+    await choose(/payments/);
+    expect(await nav.findByRole('button', { name: 'Pods, 2' })).toBeInTheDocument();
+    waits = true;
+    fireEvent.click(screen.getByRole('button', { name: /^Sync/ }));
+    await waitFor(() => expect(late).toHaveLength(1));
+    await choose(/All namespaces/);
+    await nav.findByRole('button', { name: 'Pods, 7' });
+    await act(async () => late.forEach((answer) => answer()));
+    expect(nav.getByRole('button', { name: 'Pods, 7' })).toBeInTheDocument();
+  });
+
   it('says on the map which kinds could not be read', async () => {
     const api = buildMockApi({ offline: false });
     const liveGraph = api.getDependencyGraph;
