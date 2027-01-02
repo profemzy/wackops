@@ -9,8 +9,9 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use wackops_ai::client::{MAX_OUTPUT_TOKENS, NetworkGuardContext, output_token_limit};
 use wackops_ai::context::{
-    ContextAttachmentInput, StagedPromptBundle, build_staged_prompt, conversation_text,
-    format_deduplicated_logs, parse_and_verify_analysis, refer_to_answer,
+    ContextAttachmentInput, MAX_CONTEXT_TOKENS, MIN_CONTEXT_TOKENS, StagedPromptBundle,
+    build_staged_prompt, conversation_text, format_deduplicated_logs, parse_and_verify_analysis,
+    refer_to_answer,
 };
 use wackops_ai::credentials::{
     ApiKeySecret, delete_secret_async, load_secret_async, store_secret_async,
@@ -42,7 +43,9 @@ impl WackOpsEngine {
     }
 
     pub fn save_ai_settings(&self, mut settings: AiSettings) -> Result<AiSettings, String> {
-        settings.max_context_tokens = settings.max_context_tokens.clamp(1024, 32768);
+        settings.max_context_tokens = settings
+            .max_context_tokens
+            .clamp(MIN_CONTEXT_TOKENS, MAX_CONTEXT_TOKENS);
         settings.default_log_tail_lines = settings.default_log_tail_lines.clamp(20, 400);
         settings.default_max_events = settings.default_max_events.clamp(5, 100);
         settings.extra_redacted_prefixes = settings
@@ -440,7 +443,10 @@ impl WackOpsEngine {
         &self,
         req: PrepareAiPromptRequest,
     ) -> Result<PreparedPromptManifest, ErrorDetail> {
-        let settings = self.get_ai_settings();
+        let mut settings = self.get_ai_settings();
+        if let Some(limit) = req.max_context_tokens {
+            settings.max_context_tokens = limit;
+        }
         if !settings.enabled {
             return Err(ErrorDetail::new(
                 "AI_DISABLED",

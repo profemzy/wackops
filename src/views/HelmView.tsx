@@ -26,6 +26,7 @@ import {
   formatRelativeTime,
   formatUtcTimestamp,
   scopeLabel,
+  missingEvidence,
 } from '@/types/ipc';
 
 interface HelmViewProps {
@@ -530,6 +531,7 @@ export function HelmView({
                 preparing={aiSession.state.preparing}
                 onToggleAttachment={(id, enabled) => void aiSession.toggleAttachment(id, enabled)}
                 onToggleScrubPii={(enabled) => void aiSession.toggleScrubPii(enabled)}
+                onRaiseLimit={(limit) => void aiSession.raiseLimit(limit)}
                 onSend={() =>
                   aiSession.state.manifest && void aiSession.sendManifest(aiSession.state.manifest)
                 }
@@ -547,6 +549,9 @@ export function HelmView({
                 title={`Helm Upgrade Risk (${selected.name})`}
                 question={aiSession.state.turns.length > 0 ? aiSession.state.question : null}
                 names={aiSession.names}
+                missing={missingEvidence(aiSession.state.manifest)}
+                roomierLimit={aiSession.state.manifest?.roomierLimit}
+                onRaiseLimit={(limit) => void aiSession.raiseLimit(limit)}
                 modelLabel={aiSession.state.manifest?.model}
                 endpointHost={aiSession.state.manifest?.endpointHost}
                 streaming={aiSession.state.streaming}

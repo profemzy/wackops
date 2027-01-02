@@ -46,6 +46,11 @@ interface AiAnalysisCardProps {
   usage: AiTokenUsage | null;
   durationMs: number | null;
   answerEnd: AiAnswerEnd | null;
+  /** The evidence that did not fit the request. */
+  missing?: string | null;
+  /** A limit that it would fit. */
+  roomierLimit?: number | null;
+  onRaiseLimit?: (maxContextTokens: number) => void;
   /** The user sees the context of each question before it is sent. */
   reviewFirst?: boolean;
   gitOpsOwner?: GitOpsOwner | null;
@@ -103,6 +108,9 @@ export function AiAnalysisCard({
   usage,
   durationMs,
   answerEnd,
+  missing = null,
+  roomierLimit = null,
+  onRaiseLimit,
   reviewFirst = false,
   gitOpsOwner = null,
   onStop,
@@ -494,6 +502,22 @@ export function AiAnalysisCard({
             onClickCitation={onClickCitation}
           />
           {streaming && <span className="ai-stream-cursor" aria-hidden="true" />}
+        </div>
+      )}
+
+      {displayedMarkdown && missing && (
+        <div className="ai-names-note ai-missing-note">
+          <p>The AI did not see everything. {missing}</p>
+          {roomierLimit && onRaiseLimit && !streaming && (
+            <button
+              type="button"
+              className="btn"
+              title="Sends the same question with more of its evidence. The model must support this limit."
+              onClick={() => onRaiseLimit(roomierLimit)}
+            >
+              {reviewFirst ? 'Review and ask again' : 'Ask again'} with up to {roomierLimit.toLocaleString()} tokens
+            </button>
+          )}
         </div>
       )}
 

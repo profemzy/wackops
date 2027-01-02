@@ -126,6 +126,8 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
   const answeredRef = useRef<{ state: AiSessionState; request: PrepareAiPromptRequest } | null>(null);
   /** The user's choice to hide names and addresses holds for the whole conversation. */
   const scrubRef = useRef<boolean | null | undefined>(undefined);
+  /** So does a larger limit. */
+  const limitRef = useRef<number | null | undefined>(undefined);
   stateRef.current = state;
 
   activeContextRef.current = contextId;
@@ -152,6 +154,7 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
     unbuiltRef.current = null;
     answeredRef.current = null;
     scrubRef.current = undefined;
+    limitRef.current = undefined;
     setState(INITIAL_STATE);
     await stopStream();
   }, [stopStream]);
@@ -290,7 +293,10 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
       }
       const kept = mode === 'new' ? [] : conversationOf(before);
       const turns = mode === 'same' ? before.turns : kept;
-      if (mode === 'new') scrubRef.current = undefined;
+      if (mode === 'new') {
+        scrubRef.current = undefined;
+        limitRef.current = undefined;
+      }
       lastRequestRef.current = mode === 'same' && typeof request !== 'function' ? request : null;
       unbuiltRef.current = typeof request === 'function' ? { build: request, mode } : null;
       await stopStream();
@@ -332,10 +338,12 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
             ...built.request,
             attachments,
             scrubNetworkAndPii: built.request.scrubNetworkAndPii ?? scrubRef.current,
+            maxContextTokens: limitRef.current,
           };
           lastRequestRef.current = req;
         }
         scrubRef.current = req.scrubNetworkAndPii;
+        limitRef.current = req.maxContextTokens;
         const manifest = await getApi().prepareAiPrompt(req);
         if (seq !== runSeqRef.current) return null;
         setState((prev) => ({
@@ -408,6 +416,20 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
     [prepare],
   );
 
+  const raiseLimit = useCallback(
+    async (maxContextTokens: number) => {
+      const prevReq = lastRequestRef.current;
+      if (!prevReq) return;
+      // Below an answer, this asks again. In the review, the user still sends it.
+      const { manifest, manifestConsumed } = stateRef.current;
+      await prepare(
+        { ...prevReq, generation: activeGenRef.current, maxContextTokens },
+        { mode: 'same', autoSend: manifestConsumed && manifest?.egressPolicy !== 'ask' },
+      );
+    },
+    [prepare],
+  );
+
   /** Asks the same question with the same evidence. If that could not be read, it is read again. */
   const regenerate = useCallback(async () => {
     const prevReq = lastRequestRef.current;
@@ -439,6 +461,7 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
     runSeqRef.current += 1;
     lastRequestRef.current = answered.request;
     scrubRef.current ||= answered.request.scrubNetworkAndPii;
+    limitRef.current = answered.request.maxContextTokens;
     setState({ ...answered.state, preparing: false });
     await stopStream();
   }, [clear, stopStream]);
@@ -454,6 +477,7 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
     stopStream: stop,
     toggleAttachment,
     toggleScrubPii,
+    raiseLimit,
     regenerate,
     followUp,
     cancelQuestion,

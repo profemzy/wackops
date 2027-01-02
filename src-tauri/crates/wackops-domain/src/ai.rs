@@ -467,6 +467,9 @@ pub struct PrepareAiPromptRequest {
     pub disabled_attachment_ids: Vec<String>,
     #[serde(default)]
     pub scrub_network_and_pii: Option<bool>,
+    /// Instead of the one in the settings.
+    #[serde(default)]
+    pub max_context_tokens: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -479,6 +482,8 @@ pub struct PreparedAttachmentPreview {
     pub bytes: usize,
     pub estimated_tokens: u32,
     pub included: bool,
+    /// There was no room for it.
+    pub left_out: bool,
     pub truncated: bool,
     pub redacted_preview: String,
     pub redaction_stats: RedactionStats,
@@ -504,10 +509,13 @@ pub struct PreparedPromptManifest {
     /// For the user's own screen. They are not part of what is sent.
     pub hidden_names: Vec<HiddenName>,
     pub user_prompt_redacted: String,
+    pub question_shortened: bool,
     pub attachments: Vec<PreparedAttachmentPreview>,
     pub total_bytes: usize,
     pub estimated_tokens: u32,
     pub max_context_tokens: u32,
+    /// If evidence was shortened: the limit that takes all of it, or as much as possible.
+    pub roomier_limit: Option<u32>,
     pub redaction_stats: RedactionStats,
     pub warnings: Vec<String>,
     pub created_at: DateTime<Utc>,
