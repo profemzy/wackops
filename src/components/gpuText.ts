@@ -25,29 +25,37 @@ const SCALER_STATE: Record<WorkloadScaler['state'], { label: string; detail: str
   unknown: { label: 'Unknown', detail: 'KEDA does not report yet what it does.' },
 };
 
-const PAUSED_DIRECTION = {
-  in: { label: 'No scale-in', detail: 'Scaling in is paused, so it removes no Pods, except above its maximum.' },
-  out: { label: 'No scale-out', detail: 'Scaling out is paused, so it adds no Pods, except below its minimum.' },
-  both: {
-    label: 'Paused',
-    detail: 'Scaling in and out is paused, so it only keeps the number of Pods within its limits.',
-  },
-};
+/** A pause of a direction. KEDA still corrects a number of Pods outside of its limits. */
+function describePause(direction: 'in' | 'out' | 'both', min: number, max: number) {
+  switch (direction) {
+    case 'in':
+      return { label: 'No scale-in', detail: `Scaling in is paused, so it removes no Pods, except above ${max}.` };
+    case 'out':
+      return {
+        label: 'No scale-out',
+        detail: `Scaling out is paused, so it adds no Pods${min > 0 ? `, except below ${min}` : ''}.`,
+      };
+    case 'both':
+      return { label: 'Paused', detail: `Scaling in and out is paused, except to stay within ${min} to ${max} Pods.` };
+  }
+}
 
 /** What KEDA does with a workload, short and in full. */
 export function describeScaler(scaler: WorkloadScaler): { text: string; detail: string } {
   const { target, idle, max, state, pausedAt, pausedDirection, problem, triggers } = scaler;
   const min = idle ?? scaler.min;
-  const direction = pausedDirection && PAUSED_DIRECTION[pausedDirection];
+  const pause = pausedDirection && describePause(pausedDirection, scaler.min, max);
+  // A failure counts more than a pause that somebody set
+  const fails = state === 'notReady' || state === 'fallback';
   const held = state === 'paused' && pausedAt !== null;
-  const now = pausedDirection === 'both' ? null : held ? `It is paused and keeps ${plural(pausedAt, 'Pod')}.` : SCALER_STATE[state].detail;
+  const now = pause && state === 'paused' ? null : held ? `It is paused and keeps ${plural(pausedAt, 'Pod')}.` : SCALER_STATE[state].detail;
   const by = triggers.length > 0 ? `, with ${triggers.join(', ')}` : '';
   return {
-    text: `${(direction ?? SCALER_STATE[state]).label}, ${min}-${max} (KEDA)`,
+    text: `${(pause && !fails ? pause : SCALER_STATE[state]).label}, ${min}-${max} (KEDA)`,
     detail: [
       `ScaledObject ${target.name} can set ${min} to ${max} Pods${by}.`,
       now,
-      direction?.detail,
+      pause?.detail,
       problem,
     ]
       .filter(Boolean)

@@ -2035,11 +2035,12 @@ textarea {
 }
 
 .gpu-cell-link {
-  max-width: 100%;
+  position: relative;
+  max-width: calc(100% + 8px);
   /* A target of 24 px that takes no more room than its text */
   min-height: 24px;
-  margin: -4px 0 -6px;
-  padding: 6px 0;
+  margin: -4px -4px -6px;
+  padding: 6px 4px;
   border: 0;
   background: none;
   font-family: inherit;
@@ -2052,6 +2053,10 @@ textarea {
 
 .gpu-cell-link:hover {
   text-decoration-style: solid;
+}
+
+.gpu-cell-link:focus-visible {
+  outline-offset: -3px;
 }
 
 .gpu-cell-sub.danger {

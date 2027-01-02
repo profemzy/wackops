@@ -189,6 +189,10 @@ describe('GPU & AI view', () => {
         workload('busy', { scaler: { ...scaler, state: 'active', pausedDirection: 'in', problem: 'one trigger fails' } }),
         workload('still', { scaler: { ...scaler, state: 'paused', min: 2, idle: 1, pausedDirection: 'both' } }),
         workload('working', { scaler: { ...scaler, state: 'active' } }),
+        workload('no-metric', {
+          scaler: { ...scaler, state: 'notReady', min: 2, idle: 0, pausedDirection: 'out', problem: 'no such metric' },
+        }),
+        workload('guess', { scaler: { ...scaler, state: 'fallback', pausedDirection: 'in' } }),
         workload('spare', { scaler: { ...scaler, state: 'fallback' } }),
         workload('new', { scaler: { ...scaler, state: 'unknown' } }),
         workload('held', { scaler: { ...scaler, state: 'paused', pausedAt: 1 } }),
@@ -207,9 +211,10 @@ describe('GPU & AI view', () => {
     expect(await row('by-hand')).not.toHaveTextContent('KEDA');
     const described = async (name: string) => within(await row(name)).getByRole('button', { name: /KEDA/ });
     for (const [name, text, title] of [
-      ['asleep', 'No scale-out, 0-4 (KEDA)', /asks for Pods now\. Scaling out is paused, so it adds no Pods, except below its minimum\.$/],
-      ['busy', 'No scale-in, 0-4 (KEDA)', /as active\. Scaling in is paused, so it removes no Pods, except above its maximum\. one trigger fails$/],
-      ['still', 'Paused, 1-4 (KEDA)', /cron\. Scaling in and out is paused, so it only keeps/],
+      ['asleep', 'No scale-out, 0-4 (KEDA)', /asks for Pods now\. Scaling out is paused, so it adds no Pods\.$/],
+      ['busy', 'No scale-in, 0-4 (KEDA)', /as active\. Scaling in is paused, so it removes no Pods, except above 4\. one trigger fails$/],
+      ['still', 'Paused, 1-4 (KEDA)', /cron\. Scaling in and out is paused, except to stay within 2 to 4 Pods\.$/],
+      ['guess', 'Fallback, 0-4 (KEDA)', /removes no Pods, except above 4\.$/],
       ['working', 'Active, 0-4 (KEDA)', /as active\.$/],
       ['spare', 'Fallback, 0-4 (KEDA)', /KEDA uses its fallback\.$/],
       ['new', 'Unknown, 0-4 (KEDA)', /does not report yet/],
@@ -219,9 +224,14 @@ describe('GPU & AI view', () => {
       expect(await described(name)).not.toHaveClass('danger');
     }
     expect(await described('broken')).toHaveClass('danger');
+    // A failure shows also if somebody paused a direction
+    const failing = await described('no-metric');
+    expect(failing).toHaveClass('danger');
+    expect(failing).toHaveTextContent('Not ready, 0-4 (KEDA)');
+    expect(failing).toHaveAttribute('title', expect.stringMatching(/adds no Pods, except below 2\. no such metric$/));
 
     // A Deployment at 0 is no AI service that is not ready
-    expect(await card('AI services ready')).toHaveTextContent('9 / 9');
+    expect(await card('AI services ready')).toHaveTextContent('11 / 11');
 
     fireEvent.keyDown(await described('chat'), { key: 'Enter' });
     expect(onSelectResource).not.toHaveBeenCalled();
