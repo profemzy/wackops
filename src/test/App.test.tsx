@@ -916,7 +916,7 @@ describe('WackOps UI truthfulness and safety invariants', () => {
     await typeName();
     fireEvent.click(applyButton());
     expect(await screen.findByText(/The change may have run/)).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Cancel' })).toHaveFocus();
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Cancel' })).toHaveFocus());
     expect(applyButton()).toBeDisabled();
 
     // A failed refresh must not bring the old preview back to life
@@ -931,7 +931,7 @@ describe('WackOps UI truthfulness and safety invariants', () => {
     await refresh();
     expect(await screen.findByText('Dry-run failed')).toBeInTheDocument();
     expect(applyButton()).toBeDisabled();
-    expect(screen.getByRole('button', { name: 'Cancel' })).toHaveFocus();
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Cancel' })).toHaveFocus());
 
     blocked = false;
     await refresh();
