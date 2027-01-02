@@ -1,4 +1,4 @@
-import type { GpuNode, GpuSharing, GpuSlots, GpuTotals, GpuUnit } from '@/types/ipc';
+import type { GpuNode, GpuSharing, GpuSlots, GpuTotals, GpuUnit, WorkloadScaler } from '@/types/ipc';
 
 export const UNIT_NOUN: Record<GpuUnit, string> = { gpu: 'GPU', share: 'share', partition: 'partition' };
 
@@ -14,6 +14,53 @@ export const SHARING: Record<GpuSharing, { label: string; detail: string }> = {
 
 export function plural(count: number, noun: string): string {
   return `${count} ${noun}${count === 1 ? '' : 's'}`;
+}
+
+const SCALER_STATE: Record<WorkloadScaler['state'], { label: string; detail: string }> = {
+  active: { label: 'Active', detail: 'KEDA reports it as active.' },
+  idle: { label: 'Idle', detail: 'No trigger asks for Pods now.' },
+  paused: { label: 'Paused', detail: 'It is paused, so it does not change the number of Pods.' },
+  fallback: { label: 'Fallback', detail: 'At least one trigger cannot be read, so KEDA uses its fallback.' },
+  notReady: { label: 'Not ready', detail: 'It is not ready, so it may not scale.' },
+  unknown: { label: 'Unknown', detail: 'KEDA does not report yet what it does.' },
+};
+
+/** A pause of a direction. KEDA still corrects a number of Pods outside of its limits. */
+function describePause(direction: 'in' | 'out' | 'both', min: number, max: number) {
+  switch (direction) {
+    case 'in':
+      return { label: 'No scale-in', detail: `Scaling in is paused, so it removes no Pods, except above ${max}.` };
+    case 'out':
+      return {
+        label: 'No scale-out',
+        detail: `Scaling out is paused, so it adds no Pods${min > 0 ? `, except below ${min}` : ''}.`,
+      };
+    case 'both':
+      return { label: 'Paused', detail: `Scaling in and out is paused, except to stay within ${min} to ${max} Pods.` };
+  }
+}
+
+/** What KEDA does with a workload, short and in full. */
+export function describeScaler(scaler: WorkloadScaler): { text: string; detail: string } {
+  const { target, idle, max, state, pausedAt, pausedDirection, problem, triggers } = scaler;
+  const min = idle ?? scaler.min;
+  const pause = pausedDirection && describePause(pausedDirection, scaler.min, max);
+  // A failure counts more than a pause that somebody set
+  const fails = state === 'notReady' || state === 'fallback';
+  const held = state === 'paused' && pausedAt !== null;
+  const now = pause && state === 'paused' ? null : held ? `It is paused and keeps ${plural(pausedAt, 'Pod')}.` : SCALER_STATE[state].detail;
+  const by = triggers.length > 0 ? `, with ${triggers.join(', ')}` : '';
+  return {
+    text: `${(pause && !fails ? pause : SCALER_STATE[state]).label}, ${min}-${max} (KEDA)`,
+    detail: [
+      `ScaledObject ${target.name} can set ${min} to ${max} Pods${by}.`,
+      now,
+      pause?.detail,
+      problem,
+    ]
+      .filter(Boolean)
+      .join(' '),
+  };
 }
 
 /** What to call the parts of split GPUs in this cluster. */

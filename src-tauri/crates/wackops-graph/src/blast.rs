@@ -6,7 +6,7 @@ use crate::gpu_room::GpuNeed;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use wackops_domain::{
     AffectedObject, BlastRadius, GpuCounts, GpuFacts, HealthStatus, OwnerRefSummary, ResourceRef,
-    ResourceSummary, Rollout, UseKind,
+    ResourceSummary, Rollout, ScaleDirection, ScalerState, UseKind,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -606,6 +606,39 @@ impl<'a> Radius<'a> {
             _ => return,
         };
         for scaler in self.all.iter().filter(|r| scales(r, self.target)) {
+            // KEDA also starts Pods from 0, and a paused one leaves the number as it is
+            let effect = match (&scaler.gpu, self.change) {
+                (
+                    Some(GpuFacts::Scaler(facts)),
+                    Change::Pods {
+                        scale_to: Some(wanted),
+                        ..
+                    },
+                ) => {
+                    let now = self.root.and_then(|root| root.replicas_desired);
+                    let removes = now.is_some_and(|now| wanted < now);
+                    let paused = facts.paused_direction;
+                    match paused.filter(|_| facts.allows(wanted.into())) {
+                        None if facts.state == ScalerState::Paused
+                            && paused.is_none()
+                            && facts.paused_at.is_none() =>
+                        {
+                            "Is paused, so it does not change the number of Pods now."
+                        }
+                        Some(ScaleDirection::Both) => {
+                            "Is paused in both directions, so it does not change the number of Pods now."
+                        }
+                        Some(ScaleDirection::Out) if removes => {
+                            "Is paused for scaling out, so it adds no Pods now."
+                        }
+                        Some(ScaleDirection::In) if !removes => {
+                            "Is paused for scaling in, so it removes no Pods now."
+                        }
+                        _ => "Sets the number of Pods itself, so it can undo this change.",
+                    }
+                }
+                _ => effect,
+            };
             self.add(scaler, effect, false);
         }
     }
@@ -721,7 +754,7 @@ mod tests {
     use super::*;
     use crate::gpu_warning;
     use crate::tests::make_resource;
-    use wackops_domain::{PodGpuFacts, Use};
+    use wackops_domain::{PodGpuFacts, ScalerFacts, Use};
 
     const RESTART: Change = Change::Pods {
         scale_to: None,
@@ -867,6 +900,83 @@ mod tests {
         );
         let (_, effects) = run(&all, "Deployment", "api", scale(1));
         assert!(effect_on(&effects, "HorizontalPodAutoscaler/api").contains("can undo this"));
+        let (_, effects) = run(&all, "Deployment", "api", scale(0));
+        assert!(effect_on(&effects, "HorizontalPodAutoscaler/api").contains("Stops scaling"));
+
+        // KEDA starts Pods again, unless it is paused
+        find(&mut all, "Deployment").replicas_desired = Some(2);
+        use ScaleDirection::*;
+        for (state, paused_at, paused_direction, expected, expected_for_more) in [
+            (ScalerState::Idle, None, None, "can undo", "can undo"),
+            (ScalerState::Paused, Some(2), None, "can undo", "can undo"),
+            (
+                ScalerState::Paused,
+                None,
+                None,
+                "Is paused, so",
+                "Is paused, so",
+            ),
+            (
+                ScalerState::Idle,
+                None,
+                Some(In),
+                "can undo",
+                "removes no Pods",
+            ),
+            (
+                ScalerState::Idle,
+                None,
+                Some(Out),
+                "adds no Pods",
+                "can undo",
+            ),
+            (ScalerState::Paused, None, Some(Both), "both", "both"),
+        ] {
+            let scaler = find(&mut all, "HorizontalPodAutoscaler");
+            scaler.gpu = Some(GpuFacts::Scaler(ScalerFacts {
+                min: 0,
+                idle: None,
+                max: 4,
+                state,
+                paused_at,
+                paused_direction,
+                problem: None,
+                triggers: Vec::new(),
+            }));
+            let (_, effects) = run(&all, "Deployment", "api", scale(0));
+            let effect = effect_on(&effects, "HorizontalPodAutoscaler/api");
+            assert!(effect.contains(expected), "{effect}");
+            let (_, effects) = run(&all, "Deployment", "api", scale(3));
+            let effect = effect_on(&effects, "HorizontalPodAutoscaler/api");
+            assert!(effect.contains(expected_for_more), "{effect}");
+            let (_, effects) = run(&all, "Deployment", "api", Change::Delete);
+            let effect = effect_on(&effects, "HorizontalPodAutoscaler/api");
+            assert!(effect.contains("nothing left to scale"), "{effect}");
+        }
+
+        // It keeps the number within its limits, also while it is paused in a direction
+        for (min, idle, paused, wanted, is_undone) in [
+            (2, None, Out, 0, true),
+            (2, None, Both, 0, true),
+            (2, Some(0), Out, 0, false),
+            (0, None, Out, 0, false),
+            (2, Some(0), Out, 1, true),
+            (2, None, Both, 2, false),
+            (0, None, In, 4, false),
+            (0, None, In, 5, true),
+            (0, None, Both, 5, true),
+        ] {
+            find(&mut all, "Deployment").replicas_desired = Some(3);
+            let scaler = &mut find(&mut all, "HorizontalPodAutoscaler").gpu;
+            let Some(GpuFacts::Scaler(facts)) = scaler else {
+                panic!("{scaler:?}");
+            };
+            (facts.min, facts.idle, facts.paused_direction) = (min, idle, Some(paused));
+            let (_, effects) = run(&all, "Deployment", "api", scale(wanted));
+            let effect = effect_on(&effects, "HorizontalPodAutoscaler/api");
+            let case = (min, idle, paused, wanted);
+            assert_eq!(effect.contains("can undo"), is_undone, "{case:?}: {effect}");
+        }
     }
 
     #[test]

@@ -621,7 +621,7 @@ fn pod_facts(pod: &ResourceSummary) -> Option<&PodGpuFacts> {
 }
 
 /// The name of the Deployment that a Pod comes from, and the version of its template.
-fn deployment_of(pod: &ResourceSummary) -> Option<(&str, &str)> {
+pub(crate) fn deployment_of(pod: &ResourceSummary) -> Option<(&str, &str)> {
     let version = label(pod, "pod-template-hash")?;
     let set = pod.owner_refs.iter().find(|o| o.kind == "ReplicaSet")?;
     let name = set.name.strip_suffix(version)?.strip_suffix('-')?;
