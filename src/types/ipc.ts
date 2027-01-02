@@ -520,8 +520,12 @@ export interface HomeOverview {
   workloadsDegraded: number | null;
   primaryWorkloadsTotal?: number | null;
   statefulsetsTotal?: number | null;
+  statefulsetsDegraded?: number | null;
   daemonsetsTotal?: number | null;
+  daemonsetsDegraded?: number | null;
   cronjobsTotal?: number | null;
+  /** Kinds of workloads whose latest read failed. */
+  workloadsUnread?: string[];
   eventsState: RequestState;
   warningEvents: EventSummary[];
   recentActivity: ActivityEntry[];

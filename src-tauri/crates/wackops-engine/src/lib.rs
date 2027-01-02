@@ -3073,31 +3073,30 @@ impl WackOpsEngine {
             (None, None, None, None, None)
         };
 
-        let (workloads_total, workloads_degraded) = if deps_res.state.allows_numeric_count() {
-            let list = deps_res.data.as_deref().unwrap_or(&[]);
-            (
-                Some(list.len()),
-                Some(
-                    list.iter()
-                        .filter(|d| {
-                            d.health != wackops_domain::HealthStatus::Healthy
-                                && d.replicas_desired.unwrap_or(0) > 0
-                        })
-                        .count(),
-                ),
-            )
-        } else {
-            (None, None)
+        let total_and_degraded = |read: &ScopedResponse<Vec<ResourceSummary>>| {
+            if !read.state.allows_numeric_count() {
+                return (None, None);
+            }
+            let list = read.data.as_deref().unwrap_or(&[]);
+            let degraded = list.iter().filter(|w| {
+                w.health != wackops_domain::HealthStatus::Healthy
+                    && w.replicas_desired.unwrap_or(0) > 0
+            });
+            (Some(list.len()), Some(degraded.count()))
         };
-
-        let statefulsets_total = sts_res
-            .state
-            .allows_numeric_count()
-            .then(|| sts_res.data.as_deref().map_or(0, |v| v.len()));
-        let daemonsets_total = ds_res
-            .state
-            .allows_numeric_count()
-            .then(|| ds_res.data.as_deref().map_or(0, |v| v.len()));
+        let (workloads_total, workloads_degraded) = total_and_degraded(&deps_res);
+        let (statefulsets_total, statefulsets_degraded) = total_and_degraded(&sts_res);
+        let (daemonsets_total, daemonsets_degraded) = total_and_degraded(&ds_res);
+        let workloads_unread = [
+            ("Deployments", deps_res.state),
+            ("StatefulSets", sts_res.state),
+            ("DaemonSets", ds_res.state),
+            ("CronJobs", cj_res.state),
+        ]
+        .into_iter()
+        .filter(|(_, state)| !is_current(*state))
+        .map(|(kind, _)| kind.to_string())
+        .collect();
         let cronjobs_total = cj_res
             .state
             .allows_numeric_count()
@@ -3268,8 +3267,11 @@ impl WackOpsEngine {
             workloads_degraded,
             primary_workloads_total,
             statefulsets_total,
+            statefulsets_degraded,
             daemonsets_total,
+            daemonsets_degraded,
             cronjobs_total,
+            workloads_unread,
             events_state,
             warning_events,
             recent_activity,
@@ -3907,6 +3909,40 @@ mod tests {
         );
     }
 
+    async fn read_complete_http_request(socket: &mut tokio::net::TcpStream) -> Option<String> {
+        use tokio::io::AsyncReadExt;
+        let mut raw = Vec::new();
+        loop {
+            if socket.read_buf(&mut raw).await.unwrap_or(0) == 0 {
+                return None;
+            }
+            if let Some(header_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                let header_text = String::from_utf8_lossy(&raw[..header_end]);
+                let content_len = header_text
+                    .lines()
+                    .find_map(|line| {
+                        let (name, val) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| val.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                if raw.len().saturating_sub(header_end + 4) >= content_len {
+                    return Some(String::from_utf8_lossy(&raw).into_owned());
+                }
+            }
+        }
+    }
+
+    /// Waits until the client is done. Windows resets the connection if something is still unread.
+    async fn finish_http_response(socket: &mut tokio::net::TcpStream, response: &str) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let _ = socket.write_all(response.as_bytes()).await;
+        let _ = socket.shutdown().await;
+        let mut drain = [0u8; 256];
+        while socket.read(&mut drain).await.unwrap_or(0) > 0 {}
+    }
+
     /// An API server with the Deployment `api`, which has no `spec.replicas`. It answers every
     /// write with the error `code` and `message`.
     async fn serve_deployment_and_reject(
@@ -3915,31 +3951,20 @@ mod tests {
         code: u16,
         message: &'static str,
     ) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         while let Ok((mut socket, _)) = listener.accept().await {
             tokio::spawn(async move {
-                let mut raw = Vec::new();
-                let complete = |raw: &[u8]| {
-                    let text = String::from_utf8_lossy(raw).to_lowercase();
-                    let (head, body) = text.split_once("\r\n\r\n")?;
-                    let length = head.split("content-length: ").nth(1);
-                    let length = length.and_then(|l| l.lines().next()?.trim().parse().ok());
-                    (body.len() >= length.unwrap_or(0)).then_some(())
+                let Some(request) = read_complete_http_request(&mut socket).await else {
+                    return;
                 };
-                while complete(&raw).is_none() {
-                    if socket.read_buf(&mut raw).await.unwrap_or(0) == 0 {
-                        return;
-                    }
-                }
-                let (status, body) = match raw.split(|b| *b == b' ').next() {
-                    Some(b"POST") => (
+                let (status, body) = match request.split(' ').next() {
+                    Some("POST") => (
                         "201 Created".to_string(),
                         serde_json::json!({
                             "apiVersion": "authorization.k8s.io/v1", "kind": "SelfSubjectAccessReview",
                             "metadata": {}, "spec": {}, "status": { "allowed": may_write }
                         }),
                     ),
-                    Some(b"PATCH") => (
+                    Some("PATCH") => (
                         format!("{code} Error"),
                         serde_json::json!({
                             "apiVersion": "v1", "kind": "Status", "metadata": {}, "status": "Failure",
@@ -3960,7 +3985,7 @@ mod tests {
                     "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
-                let _ = socket.write_all(response.as_bytes()).await;
+                finish_http_response(&mut socket, &response).await;
             });
         }
     }
@@ -4524,19 +4549,11 @@ mod tests {
         overloaded: bool,
         writes: Arc<AtomicUsize>,
     ) {
-        use tokio::io::AsyncWriteExt;
         while let Ok((mut socket, _)) = listener.accept().await {
             let writes = writes.clone();
             tokio::spawn(async move {
-                let mut raw = Vec::new();
-                let request = loop {
-                    if socket.read_buf(&mut raw).await.unwrap_or(0) == 0 {
-                        return;
-                    }
-                    let text = String::from_utf8_lossy(&raw).to_string();
-                    if text.starts_with("GET") || text.ends_with('}') {
-                        break text;
-                    }
+                let Some(request) = read_complete_http_request(&mut socket).await else {
+                    return;
                 };
                 let deletes_dependents = request.contains(r#""propagationPolicy":"Background""#);
                 let (is_write, is_accepted) = match request.split(' ').next() {
@@ -4579,7 +4596,7 @@ mod tests {
                     "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
-                let _ = socket.write_all(response.as_bytes()).await;
+                finish_http_response(&mut socket, &response).await;
             });
         }
     }
@@ -4865,7 +4882,6 @@ mod tests {
     /// that send "hi".
     async fn serve_streams(listener: TcpListener) {
         use futures::{SinkExt, StreamExt};
-        use tokio::io::AsyncWriteExt;
         use tokio_tungstenite::tungstenite::{
             Message,
             handshake::server::{Request, Response},
@@ -4879,13 +4895,13 @@ mod tests {
                     std::future::pending::<()>().await;
                 }
                 if !head.contains("/portforward") {
-                    let _ = socket.read(&mut [0u8; 4096]).await;
+                    read_complete_http_request(&mut socket).await;
                     let body = r#"{"apiVersion":"authorization.k8s.io/v1","kind":"SelfSubjectAccessReview","metadata":{},"spec":{},"status":{"allowed":true}}"#;
                     let response = format!(
                         "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     );
-                    let _ = socket.write_all(response.as_bytes()).await;
+                    finish_http_response(&mut socket, &response).await;
                     return;
                 }
                 #[allow(clippy::result_large_err)]
@@ -5480,17 +5496,12 @@ mod tests {
         denied: &'static [&'static str],
         lost: Arc<std::sync::Mutex<Vec<&'static str>>>,
     ) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         while let Ok((mut socket, _)) = listener.accept().await {
             let lost = Arc::clone(&lost);
             tokio::spawn(async move {
-                let mut raw = Vec::new();
-                while !raw.ends_with(b"\r\n\r\n") {
-                    if socket.read_buf(&mut raw).await.unwrap_or(0) == 0 {
-                        return;
-                    }
-                }
-                let request = String::from_utf8_lossy(&raw).to_string();
+                let Some(request) = read_complete_http_request(&mut socket).await else {
+                    return;
+                };
                 let path = request.split(' ').nth(1).unwrap_or("");
                 let resource = path.split('?').next().unwrap_or("");
                 if lost.lock().unwrap().iter().any(|l| resource.ends_with(l)) {
@@ -5538,7 +5549,7 @@ mod tests {
                     "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
-                let _ = socket.write_all(response.as_bytes()).await;
+                finish_http_response(&mut socket, &response).await;
             });
         }
     }
@@ -5748,6 +5759,7 @@ mod tests {
         let scope = NamespaceScope::AllNamespaces;
         let home = engine.build_home_overview(&ctx, generation, &scope).await;
         assert!(home.incidents_unread.is_empty());
+        assert!(home.workloads_unread.is_empty());
 
         lost.lock().unwrap().push("/jobs");
         let jobs = engine
@@ -5758,6 +5770,17 @@ mod tests {
         assert_eq!(home.incidents_unread, ["Jobs"]);
         let lens = engine.get_incidents(&ctx, generation, &scope).await;
         assert_eq!(lens.data.unwrap().unread[0].resource, "Jobs");
+        assert!(home.workloads_unread.is_empty());
+
+        // Old workloads are still counted, but their health is not known
+        let workloads = ["/deployments", "/statefulsets", "/daemonsets", "/cronjobs"];
+        lost.lock().unwrap().extend(workloads);
+        let home = engine.build_home_overview(&ctx, generation, &scope).await;
+        assert_eq!(home.workloads_state, RequestState::Stale);
+        assert!(home.statefulsets_total.is_some());
+        let unread = ["Deployments", "StatefulSets", "DaemonSets", "CronJobs"];
+        assert_eq!(home.workloads_unread, unread);
+        lost.lock().unwrap().retain(|path| *path == "/jobs");
 
         // Cached Pods are still shown, but never as current
         lost.lock().unwrap().push("/pods");

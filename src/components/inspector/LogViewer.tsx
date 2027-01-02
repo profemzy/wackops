@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   ArrowDown,
   BrainCircuit,
@@ -124,7 +124,7 @@ export function LogViewer({
   const [levelFilter, setLevelFilter] = useState<LogLevelFilter>('all');
   const [search, setSearch] = useState('');
   const [lines, setLines] = useState<LogLine[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [streamEnded, setStreamEnded] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [autoScrollLocked, setAutoScrollLocked] = useState(true);
@@ -235,7 +235,8 @@ export function LogViewer({
     }
   };
 
-  useEffect(() => {
+  // Before the buttons can be used, because a load that starts after Follow would end it
+  useLayoutEffect(() => {
     void loadLogs();
     return () => {
       loadSeqRef.current += 1;

@@ -919,7 +919,7 @@ describe('WackOps UI truthfulness and safety invariants', () => {
     await typeName();
     fireEvent.click(applyButton());
     expect(await screen.findByText(/The change may have run/)).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Cancel' })).toHaveFocus();
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Cancel' })).toHaveFocus());
     expect(applyButton()).toBeDisabled();
 
     // A failed refresh must not bring the old preview back to life
@@ -934,7 +934,7 @@ describe('WackOps UI truthfulness and safety invariants', () => {
     await refresh();
     expect(await screen.findByText('Dry-run failed')).toBeInTheDocument();
     expect(applyButton()).toBeDisabled();
-    expect(screen.getByRole('button', { name: 'Cancel' })).toHaveFocus();
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Cancel' })).toHaveFocus());
 
     blocked = false;
     await refresh();
@@ -944,6 +944,22 @@ describe('WackOps UI truthfulness and safety invariants', () => {
     fireEvent.click(applyButton());
     expect(await screen.findByText('Pod deleted')).toBeInTheDocument();
     expect(executed).toEqual(['p1', 'p3']);
+  });
+
+  it('does not say that there are no log lines before it has read them', async () => {
+    const api = buildMockApi({ offline: false });
+    api.fetchPodLogs = () => new Promise(() => {});
+    setApiClientForTesting(api);
+    render(<App />);
+    const seen: string[] = [];
+    const observer = new MutationObserver(() => seen.push(document.body.textContent ?? ''));
+    observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+    const nav = within(screen.getByRole('navigation', { name: 'Primary' }));
+    fireEvent.click(nav.getByRole('button', { name: /^Pods\b/i }));
+    fireEvent.click(await screen.findByRole('button', { name: /Open logs for checkout-api-0/i }));
+    await screen.findByText(/Loading container logs/);
+    observer.disconnect();
+    expect(seen.filter((text) => /No log lines/.test(text))).toEqual([]);
   });
 
   it('shows why a log stream could not open instead of pretending to follow it', async () => {
@@ -1032,6 +1048,35 @@ describe('WackOps UI truthfulness and safety invariants', () => {
     expect(screen.getByText(/pods\/log is forbidden/)).toBeInTheDocument();
     expect(screen.queryByText('late line')).not.toBeInTheDocument();
     expect(screen.queryByText(/Loading container logs/i)).not.toBeInTheDocument();
+  });
+
+  it('follows the logs also if Follow is clicked in the moment it appears', async () => {
+    const api = buildMockApi({ offline: false });
+    api.startLogStream = async () => 's1';
+    const stopLogStream = vi.fn(async () => {});
+    api.stopLogStream = stopLogStream;
+    const { getResourceDetail } = api;
+    api.getResourceDetail = async (...args) => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      return getResourceDetail(...args);
+    };
+    setApiClientForTesting(api);
+    render(<App />);
+    const nav = within(await screen.findByRole('navigation', { name: 'Primary' }));
+    fireEvent.click(nav.getByRole('button', { name: /^Pods\b/i }));
+    const openLogs = await screen.findByRole('button', { name: /Open logs for checkout-api-0/i });
+    const observer = new MutationObserver(() => {
+      const follow = [...document.querySelectorAll('button')].find((b) => b.textContent === 'Follow');
+      if (!follow) return;
+      observer.disconnect();
+      follow.click();
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+    fireEvent.click(openLogs);
+    await screen.findByRole('button', { name: 'Pause' });
+    await act(async () => {});
+    expect(screen.getByRole('button', { name: 'Pause' })).toBeInTheDocument();
+    expect(stopLogStream).not.toHaveBeenCalled();
   });
 
   it('starts one stream when Follow is clicked twice', async () => {
@@ -1505,6 +1550,55 @@ describe('WackOps UI truthfulness and safety invariants', () => {
       expect(screen.getByRole('complementary', { name: /Resource inspector/i })).toBeInTheDocument();
       expect(screen.getByRole('heading', { name: 'checkout-api-0' })).toBeInTheDocument();
     });
+  });
+
+  it('never calls workloads ready on Home if some are not, or could not be read', async () => {
+    const show = async (changes: Partial<HomeOverview>) => {
+      const base = buildMockApi({ offline: false });
+      const { getHomeOverview } = base;
+      base.getHomeOverview = async (...args) => ({
+        ...(await getHomeOverview(...args)),
+        primaryWorkloadsTotal: 6,
+        statefulsetsTotal: 3,
+        statefulsetsDegraded: 0,
+        daemonsetsTotal: 2,
+        daemonsetsDegraded: 0,
+        cronjobsTotal: 0,
+        ...changes,
+      });
+      setApiClientForTesting(base);
+      const { unmount } = render(<App />);
+      const deployments = await screen.findByText(/^Deploy: (1|--)$/);
+      await waitFor(() => expect(screen.queryByText('2 / 2')).toBeInTheDocument());
+      const card = deployments.closest('button')!.textContent;
+      unmount();
+      return card;
+    };
+
+    expect(await show({})).toContain('None Degraded');
+    const broken = await show({ statefulsetsDegraded: 1, daemonsetsDegraded: 2 });
+    expect(broken).toContain('3 Degraded');
+    expect(broken).not.toContain('None Degraded');
+    const unread = await show({
+      statefulsetsTotal: null,
+      statefulsetsDegraded: null,
+      workloadsUnread: ['StatefulSets'],
+    });
+    expect(unread).toContain('Could not read: StatefulSets');
+    expect(unread).not.toContain('None Degraded');
+    const old = await show({ workloadsState: 'stale', workloadsUnread: ['Deployments'] });
+    expect(old).toContain('Could not read: Deployments');
+    expect(old).not.toContain('None Degraded');
+    // The health of CronJobs is never checked, so it does not matter here
+    const cron = await show({ cronjobsTotal: null, workloadsUnread: ['CronJobs'] });
+    expect(cron).toContain('None Degraded');
+    expect(cron).toContain('Could not read: CronJobs');
+    const both = await show({ daemonsetsDegraded: 1, workloadsUnread: ['StatefulSets'] });
+    expect(both).toContain('1 Degraded');
+    expect(both).toContain('Could not read: StatefulSets');
+    const denied = await show({ workloadsState: 'unauthorized', workloadsTotal: null, statefulsetsDegraded: 1 });
+    expect(denied).toContain('--');
+    expect(denied).not.toMatch(/Degraded/);
   });
 
   it('shows found incidents on Home next to what could not be read', async () => {
