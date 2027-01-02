@@ -113,6 +113,15 @@ describe('GPU card in the details', () => {
     expect(await screen.findByText(/Other Pods can use this too/)).toBeInTheDocument();
   });
 
+  it('points to the DRA driver if that no longer offers the GPU of a Pod', async () => {
+    const resource = 'nvidia.com/gpu';
+    const devices = [{ name: 'gpu-0', resource, claim: 'own', otherPods: 0, isTainted: false }];
+    const slot = { resource, unit: 'gpu' as const, capacity: 1, allocatable: 0, requested: 1, isDevice: true };
+    const pod = podDetails({ pod: gpuPod('chat-0', { claims: { own: 1 }, devices }) });
+    show(ref('Pod', 'chat-0'), { ...nothing, node: gpuNode({ sharing: null, slots: [slot] }), pod });
+    expect(await loadedCard()).toHaveTextContent('Check the DRA driver.');
+  });
+
   it('says what it could not read instead of hiding that a Pod may have a GPU', async () => {
     show(ref('Pod', 'chat-0'), { ...nothing, unread: [{ resource: 'ResourceClaims', error: forbidden }] });
     expect(await screen.findByText('ResourceClaims could not be read. access is forbidden')).toBeInTheDocument();

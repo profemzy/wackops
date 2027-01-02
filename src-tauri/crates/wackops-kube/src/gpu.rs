@@ -123,6 +123,7 @@ pub fn template_facts(data: &Value) -> GpuFacts {
     GpuFacts::Template {
         requests: pod_requests(template, is_gpu_resource),
         other_requests: pod_requests(template, can_stand_for_devices),
+        is_selective: false,
         server: server.map(String::from),
     }
 }

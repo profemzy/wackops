@@ -170,7 +170,7 @@ function PodGpus({
         <p className="gpu-node-note warning">
           <TriangleAlert size={13} aria-hidden="true" />
           Its node does not offer this to new Pods any more. The Pod keeps it, but may not get it back after a restart.
-          Check the device plugin.
+          {pod.devices.length > 0 ? 'Check the DRA driver.' : 'Check the device plugin.'}
         </p>
       )}
       {node?.devicesUnknown && (

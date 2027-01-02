@@ -33,6 +33,8 @@ pub enum GpuFacts {
         requests: GpuCounts,
         /// As in `PodGpuFacts`.
         other_requests: GpuCounts,
+        /// As in `PodGpuFacts`.
+        is_selective: bool,
         server: Option<String>,
     },
     Scaler(ScalerFacts),
@@ -56,6 +58,8 @@ pub struct DeviceSlice {
     pub generation: i64,
     /// How many slices this generation of the pool has. Until all exist, it is not known what it offers.
     pub slice_count: usize,
+    /// The node that the whole slice is for.
+    pub node: Option<String>,
     /// What the devices of the pool can take from the GPUs that they are parts of.
     pub counters: Counters,
     pub devices: Vec<Device>,
@@ -167,6 +171,9 @@ pub struct HeldDevice {
     pub other_pods: usize,
     /// It has a taint that keeps new Pods away.
     pub is_tainted: bool,
+    /// The driver does not offer it any more, so it is missing in the numbers of the node.
+    #[serde(skip)]
+    pub is_gone: bool,
 }
 
 /// A ResourceClaim that a Pod uses.

@@ -97,6 +97,9 @@ export function partNoun(all: GpuUnit[]): string | null {
   return units.size === 1 ? UNIT_NOUN[[...units][0]!] : 'part';
 }
 
+/** Instead of the free GPUs, if the nodes or a DRA driver do not tell all of them. */
+export const TOTALS_UNKNOWN = 'Not known what every node offers';
+
 export function describeFree(totals: GpuTotals, part: string): string {
   const { allocatable, requested, largestFree, freeShares } = totals;
   if (largestFree === null || freeShares === null) return 'Not all Pods or ResourceClaims could be read';

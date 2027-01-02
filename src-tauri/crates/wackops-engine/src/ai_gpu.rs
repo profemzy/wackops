@@ -2,6 +2,7 @@
 
 use crate::ai_orchestrator::left_out;
 use std::cmp::Reverse;
+use std::collections::BTreeSet;
 use wackops_domain::{
     GpuClusterUse, GpuCounts, GpuLive, GpuNode, GpuNodeReadings, GpuPod, GpuPodDetails, GpuReading,
     GpuSharing, GpuSlots, GpuUnit, HealthStatus, ResourceRef, StartStep, StartStepKind,
@@ -228,7 +229,7 @@ fn describe_node(node: &GpuNode, lines: &mut Vec<String>) {
                 .into(),
         );
     }
-    lines.extend(node.slots.iter().map(describe_slots));
+    lines.extend(node.slots.iter().map(|slots| describe_slots(slots, node)));
     lines.extend(node.pods.iter().take(MAX_PODS).map(describe_holder));
     lines.extend(left_out(node.pods.len(), MAX_PODS));
     for p in &node.platform {
@@ -275,7 +276,14 @@ fn describe_sharing(sharing: GpuSharing) -> &'static str {
     }
 }
 
-fn describe_slots(slots: &GpuSlots) -> String {
+fn describe_slots(slots: &GpuSlots, node: &GpuNode) -> String {
+    let devices = node.pods.iter().flat_map(|p| &p.devices);
+    let tainted = devices.filter(|d| d.is_tainted && d.resource == slots.resource);
+    let tainted: BTreeSet<_> = tainted.map(|d| &d.name).collect();
+    let tainted = match tainted.len() {
+        0 => String::new(),
+        count => format!(", {count} of the held ones have a taint and go to no new Pod"),
+    };
     let unit = match slots.unit {
         GpuUnit::Gpu => "whole GPUs",
         GpuUnit::Share => "shares of a GPU",
@@ -298,7 +306,7 @@ fn describe_slots(slots: &GpuSlots) -> String {
         _ => format!(", {lost} more not offered to new Pods, which the device plugin decides"),
     };
     format!(
-        "  {} ({unit}): {} offered to Pods, {used}{lost}",
+        "  {} ({unit}): {} offered to Pods, {used}{tainted}{lost}",
         slots.resource, slots.allocatable
     )
 }
@@ -572,7 +580,7 @@ mod tests {
             &text,
             &[
                 "Dynamic Resource Allocation (DRA) gives Pods GPUs of this node through ResourceClaims",
-                "3 offered to Pods, 1 held by Pods, 2 free, 1 more with a taint that keeps new Pods away",
+                "3 offered to Pods, 1 held by Pods, 2 free, 1 of the held ones have a taint and go to no new Pod, 1 more with a taint that keeps new Pods away",
                 "1 x nvidia.com/gpu, Running, shared with 1 more through a ResourceClaim, 1 of its GPUs with a taint that keeps new Pods away",
             ],
         );

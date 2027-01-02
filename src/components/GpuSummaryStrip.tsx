@@ -1,5 +1,5 @@
 import { ArrowRight, Cpu } from 'lucide-react';
-import { describeFree, describeWaiting, partNoun } from '@/components/gpuText';
+import { TOTALS_UNKNOWN, describeFree, describeWaiting, partNoun } from '@/components/gpuText';
 import type { GpuSummary, NamespaceScope } from '@/types/ipc';
 
 interface Fact {
@@ -12,7 +12,7 @@ interface Fact {
 function gpuFacts({ totals, units, waiting }: GpuSummary, scope: NamespaceScope): Fact[] {
   const part = partNoun(units);
   const inUse = (): string => {
-    if (totals === null) return 'Nodes or DRA drivers could not be read';
+    if (totals === null) return TOTALS_UNKNOWN;
     if (totals.requested === null && waiting && scope.kind === 'single') return `Only Pods in ${scope.namespace} were read`;
     return describeFree(totals, part ?? 'share');
   };

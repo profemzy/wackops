@@ -7,7 +7,7 @@ use crate::gpu::{
     is_ready, label, model_label,
 };
 use crate::gpu_room::describe;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use wackops_domain::{
     FindingCategory, FindingEvidence, FindingSeverity, GpuCounts, GpuFacts, GpuNode, GpuOverview,
     GpuPod, GpuSlots, GpuWorkload, HealthStatus, IncidentFinding, LONGEST_PLAUSIBLE_LOAD_SECONDS,
@@ -642,6 +642,30 @@ impl Cluster<'_> {
                     true => "These GPUs have a taint that keeps new Pods away. The DRA driver sets one on unhealthy GPUs. Read the taints in the ResourceSlices of the node, and the DeviceTaintRules of the cluster.",
                     false => "The device plugin takes unhealthy GPUs out of use. Open its logs, and look for driver errors (XID) in the system log of the node. While GPU partitions are changed, this can be normal for some minutes.",
                 },
+            ));
+        }
+        let mut tainted: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+        for pod in &node.pods {
+            for device in pod.devices.iter().filter(|d| d.is_tainted) {
+                let holders = tainted.entry(&device.name).or_default();
+                holders.push(full_name(&pod.target));
+            }
+        }
+        if !tainted.is_empty() {
+            let each = tainted.iter();
+            let each = each.map(|(name, pods)| format!("{name} ({})", pods.join(", ")));
+            found.push(finding(
+                format!("gpu-taint:{uid}"),
+                FindingSeverity::Warning,
+                format!("Node {name} has GPUs in use that have a taint"),
+                "The Pods on them keep running, but may not get them back after a restart.".into(),
+                object,
+                vec![evidence(
+                    "ResourceSlices",
+                    "taints",
+                    each.collect::<Vec<_>>().join(", "),
+                )],
+                "The DRA driver taints unhealthy GPUs. Read the taints in the ResourceSlices of the node, and the DeviceTaintRules of the cluster. Look for driver errors (XID) in the system log of the node.",
             ));
         }
         for ((part, pod), state) in broken.iter().zip(software) {

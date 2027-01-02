@@ -7,7 +7,7 @@ use wackops_domain::{
     UnreadSource,
 };
 use wackops_graph::{
-    DeviceGaps, PodsRead, add_devices, add_queues, add_scaling, build_gpu_overview,
+    DeviceGaps, PodsRead, add_devices, add_queues, add_scaling, build_gpu_overview, claims_gpus,
     describe_gpu_node, describe_gpu_pod, offers_any_gpu, offers_gpus, uses_claims,
     waits_for_devices,
 };
@@ -123,8 +123,9 @@ impl WackOpsEngine {
         let node_list = nodes.data.as_deref_mut().unwrap_or_default();
         let pod_list = all_pods.as_deref_mut().unwrap_or_default();
         let is_likely = !offers_any_gpu(node_list) || waits_for_devices(node_list, pod_list);
+        let all = NamespaceScope::AllNamespaces;
         let devices = self
-            .read_devices(context_id, slices, pod_list, is_likely)
+            .read_devices(context_id, slices, (node_list, pod_list), &all, is_likely)
             .await;
         devices.add_to(node_list, pod_list);
 
@@ -252,10 +253,10 @@ impl WackOpsEngine {
         &self,
         context_id: &ContextId,
         plural: &str,
+        scope: &NamespaceScope,
     ) -> Result<Vec<ResourceSummary>, ErrorDetail> {
-        let scope = NamespaceScope::AllNamespaces;
         match self.device_kind(context_id, plural).await? {
-            Some(kind) => self.read_list(context_id, &kind, &scope).await,
+            Some(kind) => self.read_list(context_id, &kind, scope).await,
             None => Ok(Vec::new()),
         }
     }
@@ -295,44 +296,59 @@ impl WackOpsEngine {
 
     /// Reads what belongs to the slices, if they or the Pods have to do with GPUs. Most clusters do
     /// not use DRA, and then a user without access to it misses nothing. `is_likely` says that
-    /// something else points to GPUs from DRA.
+    /// something else points to GPUs from DRA. `claims_in` has the claims of these Pods.
     pub(crate) async fn read_devices(
         &self,
         context_id: &ContextId,
         slices: Result<Vec<ResourceSummary>, ErrorDetail>,
-        pods: &[ResourceSummary],
+        (nodes, pods): (&[ResourceSummary], &[ResourceSummary]),
+        claims_in: &NamespaceScope,
         is_likely: bool,
     ) -> Devices {
         let has_claims = uses_claims(pods);
-        let mut devices = Devices::default();
-        match slices {
-            Ok(slices) => devices.objects = slices,
-            Err(_) if !has_claims && !is_likely => return devices,
-            Err(error) => {
-                devices.gaps.slices = true;
-                devices.unread.push(unread("ResourceSlices", Some(error)));
+        let (slices, slices_error) = match slices {
+            Ok(slices) => (slices, None),
+            Err(error) => (Vec::new(), Some(error)),
+        };
+        let has_gpus = offers_gpus(&slices);
+        if !has_gpus && !has_claims && (slices_error.is_none() || !is_likely) {
+            return Devices::default();
+        }
+        let mut devices = Devices {
+            objects: slices,
+            ..Default::default()
+        };
+        let mut failed = Vec::new();
+        if has_gpus || has_claims {
+            let all = &NamespaceScope::AllNamespaces;
+            let (claims, classes, taints) = tokio::join!(
+                self.read_device_objects(context_id, "resourceclaims", claims_in),
+                self.read_device_objects(context_id, "deviceclasses", all),
+                self.read_device_objects(context_id, "devicetaintrules", all),
+            );
+            devices.gaps.claims = claims.is_err();
+            for (kind, list) in [
+                ("ResourceClaims", claims),
+                ("DeviceClasses", classes),
+                ("DeviceTaintRules", taints),
+            ] {
+                match list {
+                    Ok(list) => devices.objects.extend(list),
+                    Err(error) => failed.push(unread(kind, Some(error))),
+                }
             }
         }
-        let has_gpus = offers_gpus(&devices.objects);
-        if !has_gpus && !has_claims {
-            return devices;
-        }
-        let (claims, classes, taints) = tokio::join!(
-            self.read_device_objects(context_id, "resourceclaims"),
-            self.read_device_objects(context_id, "deviceclasses"),
-            self.read_device_objects(context_id, "devicetaintrules"),
-        );
-        devices.gaps.claims = claims.is_err();
-        for (kind, list) in [
-            ("ResourceClaims", claims),
-            ("DeviceClasses", classes),
-            ("DeviceTaintRules", taints),
-        ] {
-            match list {
-                Ok(list) => devices.objects.extend(list),
-                // The claims are for devices of another kind
-                Err(_) if !has_gpus && !devices.gaps.slices => {}
-                Err(error) => devices.unread.push(unread(kind, Some(error))),
+        let claims_gpus = devices.gaps.claims || claims_gpus(pods, &devices.objects);
+        match slices_error {
+            // The claims are for devices of another kind
+            None if !has_gpus => {}
+            Some(_) if !claims_gpus && !is_likely => return Devices::default(),
+            None => devices.unread = failed,
+            Some(error) => {
+                // A Pod that waits for another kind of GPU says nothing about the known ones
+                devices.gaps.slices = claims_gpus || !offers_any_gpu(nodes);
+                devices.unread = vec![unread("ResourceSlices", Some(error))];
+                devices.unread.extend(failed);
             }
         }
         devices
@@ -349,7 +365,10 @@ impl WackOpsEngine {
         let nodes = nodes.data.as_deref_mut().unwrap_or_default();
         let pods = pods.data.as_deref_mut().unwrap_or_default();
         let is_likely = waits_for_devices(nodes, pods);
-        let devices = self.read_devices(context_id, slices, pods, is_likely).await;
+        let all = NamespaceScope::AllNamespaces;
+        let devices = self
+            .read_devices(context_id, slices, (nodes, pods), &all, is_likely)
+            .await;
         devices.add_to(nodes, pods);
         devices.unread
     }
@@ -401,8 +420,15 @@ impl WackOpsEngine {
         let pod_list = pods.as_deref_mut().unwrap_or_default();
         let node_list = std::slice::from_mut(&mut node);
         let is_likely = !offers_any_gpu(node_list);
+        let all = NamespaceScope::AllNamespaces;
         let devices = self
-            .read_devices(&target.context_id, slices, pod_list, is_likely)
+            .read_devices(
+                &target.context_id,
+                slices,
+                (node_list, pod_list),
+                &all,
+                is_likely,
+            )
             .await;
         devices.add_to(node_list, pod_list);
         let mut failed = devices.unread;
@@ -430,7 +456,16 @@ impl WackOpsEngine {
             false => Ok(Vec::new()),
         };
         let pod_list = std::slice::from_mut(&mut pod);
-        let devices = self.read_devices(context_id, slices, pod_list, false).await;
+        // Also for users who may only read this namespace
+        let claims_in = match &target.namespace {
+            Some(namespace) => NamespaceScope::Single {
+                namespace: namespace.clone(),
+            },
+            None => NamespaceScope::AllNamespaces,
+        };
+        let devices = self
+            .read_devices(context_id, slices, (&[], pod_list), &claims_in, false)
+            .await;
         devices.add_to(&mut [], pod_list);
         let mut details = GpuDetails {
             pod: describe_gpu_pod(&pod),
@@ -794,6 +829,9 @@ mod tests {
                 answers.insert(format!("/api/v1/pods on {name}"), list(&on_node));
                 let slices = self.slices.iter().flatten();
                 let slices = slices.filter(|s| s["spec"]["nodeName"] == *name);
+                let claims = self.claims.iter().flatten().cloned().collect::<Vec<_>>();
+                let in_ai = "/apis/resource.k8s.io/v1/namespaces/ai/resourceclaims";
+                answers.insert(in_ai.into(), list(&claims));
                 let path = "/apis/resource.k8s.io/v1/resourceslices";
                 answers.insert(
                     format!("{path} on {name}"),
@@ -885,7 +923,12 @@ mod tests {
                     }
                     all_requests.lock().unwrap().push(path.clone());
                     let refusal = |code: u16, reason: &str| json!({ "kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Failure", "code": code, "reason": reason, "message": reason });
-                    let (status, body) = if denied.contains(&path.as_str()) {
+                    // Rights are for the whole list, also if a request selects a part of it
+                    let list_path = path.split(" on ").next().unwrap_or_default();
+                    let is_denied = [path.as_str(), list_path]
+                        .iter()
+                        .any(|p| denied.contains(p));
+                    let (status, body) = if is_denied {
                         ("403 Forbidden", refusal(403, "Forbidden"))
                     } else if let Some(answer) = sent.or_else(|| answers.get(&path).cloned()) {
                         ("200 OK", answer)
@@ -3598,22 +3641,169 @@ mod tests {
         assert!(overview.totals.is_none() && !overview.pods_complete);
     }
 
-    #[tokio::test]
-    async fn without_signs_of_dra_nobody_hears_about_it() {
+    /// A device plugin offers 2 GPUs and a Deployment holds one. Nothing of DRA can be read.
+    fn ordinary() -> Cluster {
         let node = json!({
             "metadata": { "name": "plugin", "uid": "plugin" },
             "status": { "capacity": { "nvidia.com/gpu": "2" }, "allocatable": { "nvidia.com/gpu": "2" }, "conditions": [{ "type": "Ready", "status": "True" }] }
         });
-        let ordinary = || {
-            let mut cluster = with_deployment(2, false);
-            cluster.nodes = vec![node.clone()];
-            let pod = &mut cluster.pods[2];
+        let mut cluster = with_deployment(2, false);
+        cluster.nodes = vec![node];
+        let pod = &mut cluster.pods[2];
+        pod["spec"]["nodeName"] = json!("plugin");
+        pod["status"]["extendedResourceClaimStatus"] = json!(null);
+        cluster.pods.drain(..2);
+        cluster.denied = DRA_PATHS.map(|(path, _)| path).to_vec();
+        cluster
+    }
+
+    #[tokio::test]
+    async fn other_devices_and_kinds_of_gpus_do_not_hide_the_ones_of_a_plugin() {
+        let all = NamespaceScope::AllNamespaces;
+        // A claim for a network card, whose class names its driver
+        let network = |devices: &[&str], classes: Vec<Value>| {
+            let mut cluster = ordinary();
+            cluster.denied = vec![DRA_PATHS[0].0];
+            let mut pod = claim_pod("web", "card");
             pod["spec"]["nodeName"] = json!("plugin");
-            pod["status"]["extendedResourceClaimStatus"] = json!(null);
-            cluster.pods.drain(..2);
-            cluster.denied = DRA_PATHS.map(|(path, _)| path).to_vec();
+            cluster.pods.push(pod);
+            let mut card = claim("card", devices, &["web"]);
+            card["spec"]["devices"]["requests"][0]["exactly"]["deviceClassName"] = json!("dra.net");
+            cluster.claims = Some(vec![card]);
+            cluster.classes = Some(classes);
+            cluster.overview()
+        };
+        let class = json!({
+            "metadata": { "name": "dra.net", "uid": "net" },
+            "spec": { "selectors": [{ "cel": { "expression": "device.driver == 'dra.net'" } }] }
+        });
+        let overview = network(&[], vec![class.clone()]).await;
+        assert_eq!(overview.totals.unwrap().requested, Some(1));
+        assert!(overview.unread.is_empty(), "{:?}", overview.unread);
+        // It got a GPU after all, or nobody knows what the class is for
+        for (devices, classes) in [(&["gpu-0"][..], vec![class]), (&[], Vec::new())] {
+            let overview = network(devices, classes).await;
+            assert!(overview.totals.is_none());
+            assert_eq!(overview.unread[0].resource, "ResourceSlices");
+        }
+
+        // A Pod that waits for a partition, which no node has
+        let mut other = ordinary();
+        let mut pod = waiting_pod();
+        pod["spec"]["containers"][0]["resources"] =
+            json!({ "limits": { "nvidia.com/mig-2g.20gb": "1" } });
+        other.pods.push(pod);
+        let other = other.connect().await;
+        let overview = other.overview(&all).await;
+        assert_eq!(overview.totals.unwrap().requested, Some(1));
+        let report = other
+            .engine
+            .get_incidents(&other.context, other.generation, &all);
+        let findings = report.await.data.unwrap().findings;
+        let blocked = &findings
+            .iter()
+            .find(|f| f.target.name == "waiting")
+            .unwrap();
+        let expected = "could not read ResourceSlices";
+        assert!(blocked.summary.contains(expected), "{}", blocked.summary);
+    }
+
+    #[tokio::test]
+    async fn without_any_known_gpu_the_slices_matter() {
+        let mut cluster = ordinary();
+        for field in ["capacity", "allocatable"] {
+            cluster.nodes[0]["status"][field] = json!({ "cpu": "4" });
+        }
+        cluster.nodes[0]["metadata"]["labels"] = json!({ "nvidia.com/gpu.present": "true" });
+        cluster.pods.clear();
+        let (nodes, deployments) = (cluster.nodes.clone(), cluster.deployments.clone());
+        let connected = cluster.connect().await;
+        let overview = connected.overview(&NamespaceScope::AllNamespaces).await;
+        assert!(overview.totals.is_none());
+        let target = &overview.nodes[0].target;
+        let details = connected
+            .engine
+            .get_gpu_details(target, connected.generation);
+        assert!(details.await.data.unwrap().node.unwrap().devices_unknown);
+
+        let mut cluster = ordinary();
+        (cluster.nodes, cluster.deployments) = (nodes, deployments);
+        cluster.pods[0]["spec"]["nodeName"] = json!("gone");
+        let warning = warnings_of_restart(cluster).await;
+        assert!(
+            warning.ends_with("could not read ResourceSlices."),
+            "{warning}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_claim_with_a_name_keeps_its_gpu_for_the_next_pod() {
+        let mut cluster = with_deployment(4, true);
+        cluster.pods[2]["spec"]["resourceClaims"] =
+            json!([{ "name": "gpu", "resourceClaimName": "usual-claim" }]);
+        cluster.pods[2]["status"]["resourceClaimStatuses"] = json!(null);
+        assert_eq!(warnings_of_restart(cluster).await, "");
+    }
+
+    #[tokio::test]
+    async fn a_tainted_gpu_is_not_free_after_its_pod_stops() {
+        let recreated = |taints: Vec<Value>| {
+            let mut cluster = with_deployment(4, false);
+            let strategy = json!({ "type": "Recreate" });
+            cluster.deployments.as_mut().unwrap()[0]["spec"]["strategy"] = strategy;
+            cluster.taints = Some(taints);
             cluster
         };
+        assert_eq!(warnings_of_restart(recreated(Vec::new())).await, "");
+        let warning = warnings_of_restart(recreated(vec![taint_rule("gpu-1")])).await;
+        assert!(warning.contains("has 1 x nvidia.com/gpu free"), "{warning}");
+    }
+
+    #[tokio::test]
+    async fn an_app_without_gpus_reads_no_nodes_for_its_preview() {
+        let mut cluster = with_deployment(2, false);
+        let container = json!([{ "name": "main", "image": "app" }]);
+        cluster.pods[2]["spec"]["containers"] = container.clone();
+        cluster.pods[2]["status"]["extendedResourceClaimStatus"] = json!(null);
+        cluster.deployments.as_mut().unwrap()[0]["spec"]["template"]["spec"]["containers"] =
+            container;
+        let cluster = cluster.connect().await;
+        let all = NamespaceScope::AllNamespaces;
+        let (engine, context) = (&cluster.engine, &cluster.context);
+        let kind = ("deployments", Some("apps/v1"));
+        let list = engine.list_resources(context, cluster.generation, kind.0, kind.1, &all);
+        let target = list.await.data.unwrap()[0].resource_ref.clone();
+        cluster.requests.lock().unwrap().clear();
+        let radius = engine.simulate_change(&target, SimulatedChange::Restart);
+        assert!(radius.await.unwrap().unwrap().warnings.is_empty());
+        let requests = cluster.requests.lock().unwrap();
+        assert!(
+            !requests.iter().any(|r| r.contains("/nodes")),
+            "{requests:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unread_taint_rules_leave_it_open_if_a_free_gpu_helps() {
+        let mut cluster = dra_cluster();
+        cluster.pods.push(waiting_pod());
+        cluster.denied = vec!["/apis/resource.k8s.io/v1beta2/devicetaintrules"];
+        let cluster = cluster.connect().await;
+        let all = NamespaceScope::AllNamespaces;
+        let report = cluster
+            .engine
+            .get_incidents(&cluster.context, cluster.generation, &all);
+        let findings = report.await.data.unwrap().findings;
+        let blocked = findings
+            .iter()
+            .find(|f| f.target.name == "waiting")
+            .unwrap();
+        let expected = "could not read if a DeviceTaintRule";
+        assert!(blocked.summary.contains(expected), "{}", blocked.summary);
+    }
+
+    #[tokio::test]
+    async fn without_signs_of_dra_nobody_hears_about_it() {
         let mut full = ordinary();
         for field in ["capacity", "allocatable"] {
             full.nodes[0]["status"][field]["nvidia.com/gpu"] = json!("1");
@@ -3711,6 +3901,19 @@ mod tests {
         let of_pod = details(node.pods[0].target.clone()).await;
         assert_eq!(of_pod.pod.unwrap().pod.devices[0].claim, "both");
         assert_eq!(of_pod.node.unwrap().slots[0].capacity, 4);
+        // Rights in the namespace of the Pod are enough for its own claims
+        let mut limited = dra_cluster();
+        limited.denied = vec![DRA_PATHS[1].0];
+        let limited = limited.connect().await;
+        let pod = node.pods[0].target.clone();
+        let pod = ResourceRef {
+            context_id: limited.context.clone(),
+            ..pod
+        };
+        let of_pod = limited.engine.get_gpu_details(&pod, limited.generation);
+        let of_pod = of_pod.await.data.unwrap();
+        assert!(of_pod.unread.is_empty(), "{:?}", of_pod.unread);
+        assert_eq!(of_pod.pod.unwrap().pod.gpus, 1);
         // The Node itself does not show that it has GPUs
         let detail = cluster.engine.get_detail(&node.target, cluster.generation);
         assert!(detail.await.data.unwrap().uses_gpu);

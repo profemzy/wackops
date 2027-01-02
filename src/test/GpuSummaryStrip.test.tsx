@@ -46,7 +46,7 @@ describe('GPU summary on Home', () => {
     expect(noPods).toContain('Waiting for a GPU -- Pods or ResourceClaims could not be read');
 
     const nothing = textOf({ totals: null, gpuNodes: 0, units: [], services: null });
-    expect(nothing).toContain('GPUs in use -- Nodes or DRA drivers could not be read');
+    expect(nothing).toContain('GPUs in use -- Not known what every node offers');
     expect(nothing).toContain('AI services ready -- Not all kinds could be read');
   });
 

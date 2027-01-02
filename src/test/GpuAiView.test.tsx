@@ -530,7 +530,7 @@ describe('GPU & AI view', () => {
         gpuNode({
           sharing: null,
           slots: [{ resource: 'nvidia.com/gpu', unit: 'gpu', capacity: 4, allocatable: 3, requested: 1, isDevice: true }],
-          pods: [gpuPod('chat-a', { ...shared, ready: false }), gpuPod('chat-b', { ...shared, ready: false })],
+          pods: [gpuPod('chat-a', { ...shared, ready: false }), gpuPod('chat-b', { ...shared, ready: false }), gpuPod('healthy', { ...shared, claims: { own: 1 } })],
         }),
       ],
     });
@@ -540,6 +540,7 @@ describe('GPU & AI view', () => {
     const tile = node.getByRole('button', { name: /chat-a/ });
     expect(tile).toHaveTextContent('1 GPU, shared');
     expect(tile.title).toContain('gpu-0 (tainted), shared with 1 other Pod');
+    expect(node.getByRole('button', { name: /healthy/ })).toHaveTextContent('Tainted GPU · 1 GPU');
     expect(node.getByText('2 free')).toBeInTheDocument();
     expect(node.getByText('A taint keeps new Pods away')).toBeInTheDocument();
   });
@@ -553,7 +554,7 @@ describe('GPU & AI view', () => {
     const node = within(await screen.findByRole('region', { name: 'GPU node gpu-1' }));
     expect(node.getByText(/Its ResourceSlices could not be read/)).toBeInTheDocument();
     expect(node.queryByText(/does not offer it to new Pods/)).not.toBeInTheDocument();
-    expect(await card('GPUs in use')).toHaveTextContent('--Could not be read');
+    expect(await card('GPUs in use')).toHaveTextContent('--Not known what every node offers');
   });
 });
 

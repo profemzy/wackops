@@ -8,7 +8,7 @@ use wackops_domain::{
     ResourceSummary, SimulatedChange,
 };
 use wackops_graph::{
-    Change, Template, blast_radius, gpu_need, gpu_warning, may_use_devices, waits_for_devices,
+    Change, Template, blast_radius, gpu_need, gpu_warning, uses_devices, waits_for_devices,
 };
 use wackops_kube::client::list_dynamic_resources;
 
@@ -220,7 +220,7 @@ impl WackOpsEngine {
             }
         }
         let mut result = blast_radius(target, change, &all);
-        let may_need_gpus = gpu_need(target, change, &all).is_some() || may_use_devices(&all);
+        let may_need_gpus = gpu_need(target, change, &all).is_some() || uses_devices(target, &all);
         if keeps_gpus && may_need_gpus {
             // A GPU can be held from any namespace
             let scopes = (NamespaceScope::ClusterScoped, NamespaceScope::AllNamespaces);
@@ -235,7 +235,13 @@ impl WackOpsEngine {
             let is_likely = waits_for_devices(node_list, pod_list)
                 || need.is_some_and(|need| !need.is_offered_by(node_list));
             let devices = self
-                .read_devices(context_id, slices, pod_list, is_likely)
+                .read_devices(
+                    context_id,
+                    slices,
+                    (node_list, pod_list),
+                    &scopes.1,
+                    is_likely,
+                )
                 .await;
             devices.add_to(node_list, pod_list);
             devices.add_to(&mut [], &mut all);

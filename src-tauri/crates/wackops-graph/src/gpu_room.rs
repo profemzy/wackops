@@ -234,9 +234,18 @@ impl Room {
                 .filter_map(|p| Some((*p, active_pod(p)?)));
             let (leaving, staying): (Vec<_>, Vec<_>) =
                 on_node.partition(|(p, _)| gone.contains(&p.resource_ref.uid));
-            let held = Held::by(staying.into_iter());
+            let held = Held::by(staying.iter().copied());
             for (resource, count) in held.by_requests.iter().chain(&held.by_claims) {
                 *free.entry(resource.clone()).or_default() -= count;
+            }
+            // The numbers of the node do not include these
+            let mut seen = HashSet::new();
+            for (pod, facts) in &staying {
+                for device in facts.devices.iter().filter(|d| d.is_gone) {
+                    if seen.insert((&pod.resource_ref.namespace, &device.claim, &device.name)) {
+                        *free.entry(device.resource.clone()).or_default() += 1;
+                    }
+                }
             }
             // No new Pod gets these after the old one stops
             let devices_left = leaving.iter().flat_map(|(_, facts)| &facts.devices);

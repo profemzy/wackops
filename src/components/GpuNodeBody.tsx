@@ -20,17 +20,23 @@ function HolderTile({
   held: string;
   onSelect: (ref: ResourceRef) => void;
 }) {
+  const isTainted = pod.devices.some((d) => d.isTainted);
   return (
     <button
       type="button"
-      className={`gpu-tile held span-${Math.min(pod.gpus, 4)}${pod.ready ? '' : ' not-ready'}`}
+      className={`gpu-tile held span-${Math.min(pod.gpus, 4)}${pod.ready && !isTainted ? '' : ' not-ready'}`}
       title={[`${pod.target.namespace}/${pod.target.name}: ${pod.statusLabel}`, ...describeDevices(pod)].join('\n')}
       onClick={() => onSelect(pod.target)}
     >
       <span className="gpu-tile-name mono">{pod.service ?? pod.target.name}</span>
       <span className="gpu-tile-sub">
-        {pod.ready ? (
+        {pod.ready && !isTainted ? (
           `${held} · ${pod.target.namespace}`
+        ) : pod.ready ? (
+          <>
+            <TriangleAlert size={12} aria-hidden="true" />
+            {`Tainted GPU · ${held}`}
+          </>
         ) : (
           <>
             <TriangleAlert size={12} aria-hidden="true" />

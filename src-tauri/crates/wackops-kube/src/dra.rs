@@ -85,6 +85,7 @@ fn device_slice(data: &Value) -> Option<DeviceSlice> {
         .filter_map(|d| device(d, &driver, node.as_deref()))
         .collect();
     Some(DeviceSlice {
+        node,
         pool: text(spec, "/pool/name")?,
         generation: spec.pointer("/pool/generation")?.as_i64()?,
         slice_count: spec
@@ -116,6 +117,8 @@ fn device(data: &Value, driver: &str, node: Option<&str>) -> Option<Device> {
     if kind == "admin" {
         return None;
     }
+    // Only virtual machines can use a GPU that is offered like this
+    let is_for_machines = kind == "vfio";
     let profile = ["profile", "partitionProfile", "computePartition"]
         .into_iter()
         .find_map(attribute);
@@ -145,7 +148,10 @@ fn device(data: &Value, driver: &str, node: Option<&str>) -> Option<Device> {
             // A driver can list one GPU for containers and again for virtual machines
             .or_else(|| attribute("resource.kubernetes.io/pciBusID").filter(|_| !is_part))
             .or_else(|| (!is_part).then(|| name.clone())),
-        profile: profile.filter(|_| is_part),
+        profile: match is_for_machines {
+            true => Some(kind),
+            false => profile.filter(|_| is_part),
+        },
         model: attribute("productName").or_else(|| attribute("model")),
         memory_mib: memory.map(|bytes| bytes / (1024 * 1024)),
         driver_version: attribute("driverVersionFull").or_else(|| attribute("driverVersion")),

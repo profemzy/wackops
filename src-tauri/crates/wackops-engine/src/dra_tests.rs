@@ -1,9 +1,10 @@
 //! What WackOps shows for the objects that DRA drivers publish, from their JSON to the page.
 
 use serde_json::{Value, json};
-use wackops_domain::{ContextId, GpuNode, GpuOverview, ResourceSummary};
+use wackops_domain::{ContextId, GpuFacts, GpuNode, GpuOverview, ResourceSummary};
 use wackops_graph::{
-    DeviceGaps, PodsRead, add_devices, add_gpu_incidents, build_gpu_overview, gpu_summary,
+    Change, DeviceGaps, PodsRead, Template, add_devices, add_gpu_incidents, build_gpu_overview,
+    gpu_need, gpu_summary, gpu_warning,
 };
 use wackops_kube::projection::project_dynamic_object;
 
@@ -229,6 +230,8 @@ fn a_tainted_gpu_in_use_hides_no_free_one() {
     ];
     let shown = show(pods, &objects);
     assert_eq!(shown.slots(), [("nvidia.com/gpu", 2, Some(1), Some(1))]);
+    let found = shown.incidents.iter().find(|i| i.contains("have a taint"));
+    assert!(found.unwrap().starts_with("Node n has GPUs in use"));
     assert!(shown.node().pods[0].devices[0].is_tainted);
     assert!(
         shown.blocked().contains("Enough GPUs are free"),
@@ -496,4 +499,100 @@ fn absurd_numbers_do_not_overflow() {
     objects.push(claim("c", NVIDIA, &[], huge));
     let shown = show(vec![pod("p", false, &["c"], json!({}))], &objects);
     assert!(shown.blocked().contains("No node has more than 1"));
+}
+
+/// What the preview says if a Deployment without Pods starts one that asks for this.
+fn first_pod(limits: Value, pods: Vec<ResourceSummary>, objects: &[ResourceSummary]) -> String {
+    let (mut nodes, mut pods) = ([node(json!({}))], pods);
+    let spec = json!({ "containers": [{ "name": "main", "image": "app", "resources": { "limits": limits } }] });
+    let data = json!({ "apiVersion": "apps/v1", "kind": "Deployment", "metadata": { "name": "api", "namespace": "ai", "uid": "api" }, "spec": { "replicas": 0, "template": { "spec": spec } } });
+    let data = serde_json::from_value(data).unwrap();
+    let context = ContextId::new("c");
+    let mut all = [project_dynamic_object(
+        &context,
+        "apps/v1",
+        "Deployment",
+        "deployments",
+        &data,
+    )];
+    let gaps = DeviceGaps::default();
+    add_devices(&mut nodes, &mut pods, objects, gaps);
+    add_devices(&mut [], &mut all, objects, gaps);
+    let change = Change::Pods {
+        scale_to: Some(1),
+        template: Template::Same,
+    };
+    let need = gpu_need(&all[0].resource_ref, change, &all).unwrap();
+    gpu_warning(&need, Some(&nodes), Some(&pods), &[]).unwrap_or_default()
+}
+
+#[test]
+fn the_first_pod_of_a_workload_may_match_a_free_device() {
+    let condition = "device.driver == 'gpu.nvidia.com' && device.attributes['gpu.nvidia.com'].profile == '1g.5gb'";
+    let mut objects = nvidia(vec![gpu(0)]);
+    objects.push(class("mig", condition, json!("nvidia.com/mig-1g.5gb")));
+    objects.push(class("big", condition, json!("example.com/h100")));
+    for resource in ["nvidia.com/mig-1g.5gb", "example.com/h100"] {
+        let warning = first_pod(json!({ resource: "1" }), vec![], &objects);
+        assert!(
+            warning.contains("does not check which free devices match"),
+            "{warning}"
+        );
+    }
+    assert_eq!(first_pod(one_gpu(), vec![], &objects), "");
+    let two = first_pod(json!({ "nvidia.com/gpu": "2" }), vec![], &objects);
+    assert!(two.contains("has to wait"), "{two}");
+}
+
+#[test]
+fn a_gpu_that_is_gone_takes_no_other_one() {
+    let mut objects = nvidia(vec![gpu(0)]);
+    objects.push(claim("c", NVIDIA, &["gpu-9"], request(json!({}))));
+    let pods = ["a", "b"].map(|name| pod(name, true, &["c"], json!({})));
+    assert_eq!(first_pod(one_gpu(), pods.to_vec(), &objects), "");
+}
+
+#[test]
+fn the_first_slice_of_an_update_can_be_without_devices() {
+    let counters = json!([{ "name": "gpu-0", "counters": { "memory": { "value": "80Gi" } } }]);
+    let mut objects = nvidia(vec![gpu(0)]);
+    objects.push(slice(
+        "new",
+        NVIDIA,
+        (2, 2),
+        json!({ "sharedCounters": counters }),
+    ));
+    let shown = show(vec![pod("p", false, &[], one_gpu())], &objects);
+    assert!(
+        shown.blocked().contains("just updating its list"),
+        "{}",
+        shown.blocked()
+    );
+}
+
+#[test]
+fn a_gpu_for_virtual_machines_is_not_free_for_pods() {
+    let device = json!({ "name": "gpu-vfio-0", "attributes": { "type": { "string": "vfio" } } });
+    let shown = show(vec![pod("p", false, &[], one_gpu())], &nvidia(vec![device]));
+    assert_eq!(
+        shown.slots(),
+        [("gpu.nvidia.com/vfio", 1, Some(0), Some(1))]
+    );
+    assert!(
+        shown.blocked().contains("No node reports a usable"),
+        "{}",
+        shown.blocked()
+    );
+}
+
+#[test]
+fn a_driver_takes_over_from_a_plugin_that_stopped() {
+    let mut stopped = node(json!({ "nvidia.com/gpu": "2" }));
+    let Some(GpuFacts::Node { allocatable, .. }) = &mut stopped.gpu else {
+        panic!("a node with GPUs")
+    };
+    allocatable.insert("nvidia.com/gpu".into(), 0);
+    let objects = nvidia(vec![gpu(0), gpu(1)]);
+    let shown = show_node(stopped, vec![], &objects, DeviceGaps::default());
+    assert_eq!(shown.slots(), [("nvidia.com/gpu", 2, Some(0), Some(2))]);
 }

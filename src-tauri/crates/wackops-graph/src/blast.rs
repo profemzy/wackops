@@ -1,6 +1,7 @@
 //! Works out what else a change affects, only from fields of the objects.
 
 use crate::api_group;
+use crate::dra::may_use_devices;
 use crate::gpu::active_pod;
 use crate::gpu_room::GpuNeed;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -83,6 +84,13 @@ pub fn blast_radius(target: &ResourceRef, change: Change, all: &[Object]) -> Bla
     radius.result
 }
 
+/// Whether the target or its Pods may get GPUs in a way that only DRA objects show.
+pub fn uses_devices(target: &ResourceRef, all: &[Object]) -> bool {
+    let radius = Radius::new(target, Change::Delete, all);
+    let mut objects = radius.owned.iter().copied().chain(radius.root);
+    objects.any(may_use_devices)
+}
+
 /// The GPUs that new Pods need after the change, if it starts any that use GPUs.
 pub fn gpu_need(target: &ResourceRef, change: Change, all: &[Object]) -> Option<GpuNeed> {
     let mut radius = Radius::new(target, change, all);
@@ -131,7 +139,14 @@ pub fn gpu_need(target: &ResourceRef, change: Change, all: &[Object]) -> Option<
             let facts = active_pod(pod)?;
             (needed_again(facts), facts.is_selective)
         }
-        (None, Some(GpuFacts::Template { requests, .. })) => (requests.clone(), false),
+        (
+            None,
+            Some(GpuFacts::Template {
+                requests,
+                is_selective,
+                ..
+            }),
+        ) => (requests.clone(), *is_selective),
         _ => return None,
     };
     if per_pod.values().all(|n| *n == 0) || started == 0 {
@@ -1356,6 +1371,7 @@ mod tests {
         let requests = [("nvidia.com/gpu".to_string(), gpus)].into();
         Some(GpuFacts::Template {
             other_requests: GpuCounts::new(),
+            is_selective: false,
             requests,
             server: None,
         })

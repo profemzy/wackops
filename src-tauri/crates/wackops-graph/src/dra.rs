@@ -22,14 +22,42 @@ pub fn uses_claims(pods: &[ResourceSummary]) -> bool {
         .any(|pod| active_pod(pod).is_some_and(|facts| !facts.claims.is_empty()))
 }
 
-/// Whether one of these Pods or workloads may get GPUs in a way that only DRA objects show.
-pub fn may_use_devices(objects: &[ResourceSummary]) -> bool {
-    let has_other_requests = |object: &ResourceSummary| match &object.gpu {
-        Some(GpuFacts::Pod(facts)) => !facts.other_requests.is_empty(),
+/// Whether this Pod or workload may get GPUs in a way that only DRA objects show.
+pub(crate) fn may_use_devices(object: &ResourceSummary) -> bool {
+    match &object.gpu {
+        Some(GpuFacts::Pod(facts)) => !facts.claims.is_empty() || !facts.other_requests.is_empty(),
         Some(GpuFacts::Template { other_requests, .. }) => !other_requests.is_empty(),
         _ => false,
+    }
+}
+
+/// Whether the claims of these Pods have GPUs or may ask for some. Claims can also be for network
+/// cards and other devices. `objects` are the ResourceClaims and DeviceClasses of the cluster.
+pub fn claims_gpus(pods: &[ResourceSummary], objects: &[ResourceSummary]) -> bool {
+    let mut claims = HashMap::new();
+    let mut classes = HashMap::new();
+    for object in objects {
+        let target = &object.resource_ref;
+        match &object.gpu {
+            Some(GpuFacts::DeviceClaim(claim)) => {
+                claims.insert((&target.namespace, &target.name), claim);
+            }
+            facts if target.kind == "DeviceClass" => {
+                classes.insert(&target.name, facts.is_some());
+            }
+            _ => {}
+        }
+    }
+    let is_for_gpus = |claim: &DeviceClaim| {
+        // The condition of a class that is gone or could not be read is not known
+        let mut asks = claim.asks.iter();
+        !claim.devices.is_empty() || asks.any(|a| classes.get(&a.class).copied().unwrap_or(true))
     };
-    uses_claims(objects) || objects.iter().any(has_other_requests)
+    pods.iter().any(|pod| {
+        let used = active_pod(pod).into_iter().flat_map(|facts| &facts.claims);
+        let mut found = used.filter_map(|c| claims.get(&(&pod.resource_ref.namespace, &c.name)));
+        found.any(|claim| is_for_gpus(claim))
+    })
 }
 
 /// Whether a Pod waits for a GPU of a kind that no Node itself reports, so DRA may offer it.
@@ -63,6 +91,7 @@ pub(crate) fn kinds_that_hide_gpus(unread: &[String]) -> Vec<&str> {
 /// What of the DRA objects could not be read.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct DeviceGaps {
+    /// Any node may offer more GPUs.
     pub slices: bool,
     pub claims: bool,
 }
@@ -92,15 +121,16 @@ pub fn add_devices(
             });
             continue;
         }
-        let plugin = capacity.clone();
+        // The kubelet keeps the capacity for some minutes after a plugin stopped
+        let plugin = allocatable.clone();
         let Some((counts, mut found)) = inventory.describe_node(&node.resource_ref.name, &plugin)
         else {
             continue;
         };
         for (resource, count) in counts {
             if !offers(&plugin, &resource) {
-                *capacity.entry(resource.clone()).or_default() += count.all;
-                *allocatable.entry(resource).or_default() += count.usable;
+                capacity.insert(resource.clone(), count.all);
+                allocatable.insert(resource, count.usable);
             }
         }
         found.held = found.held.filter(|_| !gaps.claims);
@@ -146,6 +176,7 @@ struct Inventory<'a> {
     by_node: HashMap<&'a str, Vec<(&'a DeviceSlice, &'a Device)>>,
     /// While a driver writes a new generation of a pool, nobody can tell what it offers.
     incomplete: BTreeSet<PoolId<'a>>,
+    incomplete_nodes: HashSet<&'a str>,
     /// By namespace and name.
     claims: HashMap<(&'a str, &'a str), &'a DeviceClaim>,
     classes: BTreeMap<&'a str, &'a DeviceClass>,
@@ -191,10 +222,17 @@ impl<'a> Inventory<'a> {
             }
         }
         let mut by_node: HashMap<&str, Vec<_>> = HashMap::new();
-        for slice in pools.values().flatten().copied() {
-            for device in &slice.devices {
-                let of_node = by_node.entry(device.node.as_str()).or_default();
-                of_node.push((slice, device));
+        let mut incomplete_nodes = HashSet::new();
+        for (pool, slices) in &pools {
+            for slice in slices {
+                let nodes = slice.devices.iter().map(|d| d.node.as_str());
+                if incomplete.contains(pool) {
+                    incomplete_nodes.extend(nodes.chain(slice.node.as_deref()));
+                }
+                for device in &slice.devices {
+                    let of_node = by_node.entry(device.node.as_str()).or_default();
+                    of_node.push((*slice, device));
+                }
             }
         }
         let mut held: HashMap<DeviceId<'_>, Vec<&ClaimedDevice>> = HashMap::new();
@@ -205,6 +243,7 @@ impl<'a> Inventory<'a> {
             pools,
             by_node,
             incomplete,
+            incomplete_nodes,
             claims,
             classes,
             taints,
@@ -226,18 +265,15 @@ impl<'a> Inventory<'a> {
     fn resource(&self, driver: &str, device: &Device) -> String {
         let size = device.profile.as_ref().map(|size| {
             // The device plugin of NVIDIA has the same names
-            let prefix = if driver.ends_with("nvidia.com") {
-                "mig-"
-            } else {
-                ""
-            };
+            let is_mig = driver.ends_with("nvidia.com") && device.unit != GpuUnit::Gpu;
+            let prefix = if is_mig { "mig-" } else { "" };
             format!("{driver}/{prefix}{size}")
         });
         match (device.unit, size) {
-            (GpuUnit::Gpu, _) => self.whole(driver),
+            (GpuUnit::Gpu, None) => self.whole(driver),
             (GpuUnit::Share, Some(size)) => format!("{size}.shared"),
             (GpuUnit::Share, None) => format!("{driver}/gpu.shared"),
-            (GpuUnit::Partition, Some(size)) => size,
+            (GpuUnit::Gpu | GpuUnit::Partition, Some(size)) => size,
             (GpuUnit::Partition, None) => format!("{driver}/partition"),
         }
     }
@@ -257,7 +293,11 @@ impl<'a> Inventory<'a> {
         node: &str,
         plugin: &GpuCounts,
     ) -> Option<(BTreeMap<String, Count>, NodeDevices)> {
-        let all = self.by_node.get(node)?;
+        let is_unknown = self.incomplete_nodes.contains(node);
+        let all = self.by_node.get(node).map_or(&[][..], Vec::as_slice);
+        if all.is_empty() && !is_unknown {
+            return None;
+        }
         let mut of_pool: BTreeMap<PoolId<'_>, Vec<PoolDevice<'_>>> = BTreeMap::new();
         for (slice, device) in all {
             let (driver, pool) = (slice.driver.as_str(), slice.pool.as_str());
@@ -269,7 +309,6 @@ impl<'a> Inventory<'a> {
                 is_tainted: self.is_tainted(slice, device),
             });
         }
-        let is_unknown = of_pool.keys().any(|pool| self.incomplete.contains(pool));
         let mut has_plugin = false;
         let mut counts: BTreeMap<String, Count> = BTreeMap::new();
         let mut units = BTreeMap::new();
@@ -311,7 +350,7 @@ impl<'a> Inventory<'a> {
             has_plugin,
             held: Some(counts.iter().map(|(r, c)| (r.clone(), c.held)).collect()),
             units,
-            gpu_count: gpus.map(|gpus| gpus.len() as i64),
+            gpu_count: gpus.map(|gpus| gpus.len() as i64).filter(|n| *n > 0),
             model: (!models.is_empty()).then(|| models.join(" + ")),
             memory_mib: whole
                 .find(|(_, d)| d.unit != GpuUnit::Partition)
@@ -329,13 +368,23 @@ impl<'a> Inventory<'a> {
             Some(GpuFacts::Template {
                 requests,
                 other_requests,
+                is_selective,
                 ..
             }) => {
+                let mut resolved = GpuCounts::new();
+                for (name, count) in std::mem::take(requests) {
+                    let (resource, has_conditions) =
+                        self.resource_by_class(&name).unwrap_or((name, false));
+                    *is_selective |= has_conditions;
+                    add(&mut resolved, resource, count);
+                }
                 for (name, count) in std::mem::take(other_requests) {
-                    if let Some((resource, _)) = self.resource_by_class(&name) {
-                        add(requests, resource, count);
+                    if let Some((resource, has_conditions)) = self.resource_by_class(&name) {
+                        *is_selective |= has_conditions;
+                        add(&mut resolved, resource, count);
                     }
                 }
+                *requests = resolved;
                 return;
             }
             _ => return,
@@ -364,7 +413,8 @@ impl<'a> Inventory<'a> {
             let uid = &pod.resource_ref.uid;
             let other_pods = claim.pods.iter().filter(|p| *p != uid).count();
             for claimed in &claim.devices {
-                let (resource, is_tainted) = match self.find(claimed) {
+                let found = self.find(claimed);
+                let (resource, is_tainted) = match found {
                     Some((slice, device)) => (
                         self.resource(&claimed.driver, device),
                         self.is_tainted(slice, device),
@@ -379,6 +429,7 @@ impl<'a> Inventory<'a> {
                     claim: used.name.clone(),
                     other_pods,
                     is_tainted,
+                    is_gone: found.is_none(),
                 });
             }
             if !counts.is_empty() {
@@ -443,7 +494,7 @@ impl<'a> Inventory<'a> {
         let pools = self.pools.iter().filter(|((d, _), _)| *d == class.driver);
         let mut units = pools.flat_map(|(_, slices)| slices.iter().flat_map(|s| &s.devices));
         match class.picks {
-            DevicePick::Any => units.all(|d| d.unit == GpuUnit::Gpu),
+            DevicePick::Any => units.all(|d| d.unit == GpuUnit::Gpu && d.profile.is_none()),
             DevicePick::WholeGpus => units.all(|d| d.unit != GpuUnit::Share),
             DevicePick::Certain => false,
         }

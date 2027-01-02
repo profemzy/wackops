@@ -10,6 +10,7 @@ import { UnreadBanner } from '@/components/UnreadBanner';
 import { HealthBadge } from '@/components/StatusBadge';
 import { useGpuLive, type GpuLiveState } from '@/components/useGpuLive';
 import {
+  TOTALS_UNKNOWN,
   countGpus,
   describeFree,
   describeNode,
@@ -73,7 +74,8 @@ function needsAttention(node: GpuNode): boolean {
     node.health !== 'healthy' ||
     node.slots.every((s) => s.capacity === 0) ||
     node.slots.some((s) => s.allocatable < s.capacity) ||
-    node.pods.some((p) => !p.ready) ||
+    node.devicesUnknown ||
+    node.pods.some((p) => !p.ready || p.devices.some((d) => d.isTainted)) ||
     node.platform.some((p) => p.health !== 'healthy')
   );
 }
@@ -389,7 +391,7 @@ export function GpuAiView({
                 </div>
                 <div className="kpi-value">{totals ? `${totals.requested ?? '--'} / ${totals.allocatable}` : '--'}</div>
                 <div className="kpi-sub">
-                  {totals === null ? missingReason(state) : describeFree(totals, part ?? 'share')}
+                  {totals === null ? (shown ? TOTALS_UNKNOWN : missingReason(state)) : describeFree(totals, part ?? 'share')}
                 </div>
               </div>
               <div className="card">
