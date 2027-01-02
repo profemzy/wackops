@@ -17,8 +17,9 @@ pub struct GpuNeed {
     pub(crate) surplus: HashSet<String>,
     /// All Pods that start, for replaced ones and in addition.
     pub(crate) started: usize,
-    /// Pods that the scaling adds. An update adds them before it replaces any.
+    /// Pods that the scaling adds, or that are missing. An update starts them before it replaces any.
     pub(crate) added: usize,
+    pub(crate) scales: bool,
     /// Maybe not all of `started` do.
     pub(crate) uncertain: bool,
     /// A new Pod must be ready before an old one stops.
@@ -38,6 +39,37 @@ pub fn gpu_warning(
             "Each new Pod needs {wanted}. It is unknown if a node has that free, because WackOps could not read all Nodes and Pods."
         ));
     };
+    let (leaving, staying): (Vec<_>, Vec<_>) =
+        pods.iter().partition(|pod| pod.relations.terminating);
+    if let Some(warning) = warning_among(need, nodes, &staying) {
+        return Some(warning);
+    }
+    let holds_gpus = |pod: &&&ResourceSummary| {
+        pod.node_name.is_some()
+            && active_pod(pod)
+                .is_some_and(|facts| facts.requests.keys().any(|r| need.per_pod.contains_key(r)))
+    };
+    let holders = leaving.iter().filter(holds_gpus).count();
+    warning_among(need, nodes, &pods.iter().collect::<Vec<_>>())?;
+    let new = match need.started {
+        1 => "The new Pod",
+        _ => "New Pods",
+    };
+    let old = match holders {
+        1 => "a Pod that is",
+        _ => "Pods that are",
+    };
+    Some(format!(
+        "{new} may have to wait for GPUs of {old} already stopping."
+    ))
+}
+
+fn warning_among(
+    need: &GpuNeed,
+    nodes: &[ResourceSummary],
+    pods: &[&ResourceSummary],
+) -> Option<String> {
+    let wanted = describe(&need.per_pod);
     let gone = need.stopped.union(&need.replaced).cloned().collect();
     let after = Room::new(nodes, pods, &gone);
     let fits_after = after.pods_that_fit(&need.per_pod);
@@ -99,10 +131,18 @@ pub fn gpu_warning(
             0 => format!(
                 "it starts a new Pod before it stops an old one, and no node that accepts Pods has {wanted} free"
             ),
-            _ => format!(
-                "it first adds {} with the old template, and then starts a new Pod before it stops an old one. No node that accepts Pods then has {wanted} free",
-                plural(need.added, "Pod")
-            ),
+            _ => {
+                let first = match need.added {
+                    _ if need.scales => {
+                        format!("adds {} with the old template", plural(need.added, "Pod"))
+                    }
+                    1 => "starts the Pod that is missing".into(),
+                    count => format!("starts the {count} Pods that are missing"),
+                };
+                format!(
+                    "it first {first}, and then starts a new Pod before it stops an old one. No node that accepts Pods then has {wanted} free"
+                )
+            }
         };
         return Some(format!(
             "The update will wait until a GPU is free: {why}. The old Pods keep running. To avoid this, first set maxSurge to 0 and maxUnavailable to 1, or the strategy to Recreate. The old Pod then stops before the new one is ready.{rival}"
@@ -118,7 +158,7 @@ pub fn gpu_warning(
 struct Room(Vec<GpuCounts>);
 
 impl Room {
-    fn new(nodes: &[ResourceSummary], pods: &[ResourceSummary], gone: &HashSet<String>) -> Self {
+    fn new(nodes: &[ResourceSummary], pods: &[&ResourceSummary], gone: &HashSet<String>) -> Self {
         let free_on = |node: &ResourceSummary| {
             let Some(GpuFacts::Node { allocatable, .. }) = &node.gpu else {
                 return GpuCounts::new();
@@ -128,7 +168,7 @@ impl Room {
             let on_node = pods.iter().filter(|p| p.node_name.as_deref() == name);
             for facts in on_node
                 .filter(|p| !gone.contains(&p.resource_ref.uid))
-                .filter_map(active_pod)
+                .filter_map(|p| active_pod(p))
             {
                 for (resource, count) in &facts.requests {
                     *free.entry(resource.clone()).or_default() -= count;
