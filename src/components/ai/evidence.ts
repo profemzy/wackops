@@ -3,6 +3,8 @@ import type {
   AiAttachmentSpec,
   DependencyGraph,
   Generation,
+  GraphNode,
+  HealthStatus,
   IncidentFinding,
   IncidentReport,
   NamespaceScope,
@@ -14,10 +16,17 @@ import type {
   UnreadSource,
 } from '@/types/ipc';
 import { incidentGapNote } from '@/types/ipc';
-import { crashLogs, evidenceFor, type AiPlaybook, type LogSource } from './playbooks';
+import { crashLogs, evidenceFor, wasStopped, type AiPlaybook, type LogSource } from './playbooks';
 
 const LOG_TAIL_LINES = 200;
 const HEALTH_ORDER = ['danger', 'warning', 'unknown'];
+const MAX_PODS_READ = 5;
+/** A Job tries 7 times by default, and only its Pods tell which try is the newest. */
+const MAX_TRIES_READ = 10;
+
+/** Broken things come first. */
+const rank = (health: HealthStatus | '') =>
+  (HEALTH_ORDER.indexOf(health) + HEALTH_ORDER.length + 1) % (HEALTH_ORDER.length + 1);
 
 /** Everything reachable from one object along the edges, nearest first. */
 function follow(edges: TypedEdge[], start: string, from: 'sourceUid' | 'targetUid', to: 'sourceUid' | 'targetUid') {
@@ -62,7 +71,6 @@ export function neighborhood(
 ): Extract<AiAttachmentSpec, { kind: 'topologyNeighborhood' }> {
   const up = follow(graph.edges, focus.uid, 'targetUid', 'sourceUid');
   const down = follow(graph.edges, focus.uid, 'sourceUid', 'targetUid');
-  const rank = (health: string) => (HEALTH_ORDER.indexOf(health) + HEALTH_ORDER.length + 1) % (HEALTH_ORDER.length + 1);
   const ranks = new Map(graph.nodes.map((n) => [n.uid, rank(n.health)]));
   const rankOf = (e: TypedEdge) => Math.min(ranks.get(e.sourceUid) ?? rank(''), ranks.get(e.targetUid) ?? rank(''));
   return {
@@ -107,7 +115,13 @@ async function readLogs(target: ResourceRef, { container, previous }: LogSource)
   }
 }
 
-async function readNeighbors(target: ResourceRef, generation: Generation): Promise<Evidence> {
+interface ConnectionNeeds {
+  neighbors: boolean;
+  /** The logs of its Pods. */
+  podLogs: boolean;
+}
+
+async function readConnections(target: ResourceRef, generation: Generation, needs: ConnectionNeeds): Promise<Evidence[]> {
   const what = 'The connected resources could not be read.';
   try {
     const { data, error } = await getApi().getDependencyGraph(
@@ -115,18 +129,119 @@ async function readNeighbors(target: ResourceRef, generation: Generation): Promi
       generation,
       target.namespace ? { kind: 'single', namespace: target.namespace } : { kind: 'allNamespaces' },
     );
-    if (!data) return { gaps: [{ what, detail: error?.message }] };
-    const gaps = data.unread.map(({ resource, error: reason }) => ({
-      what: `The ${resource} could not be read, so connections to them are unknown.`,
-      detail: reason.message,
-    }));
-    if (!data.nodes.some((n) => n.uid === target.uid)) {
-      return { gaps: [...gaps, { what: 'The dependency map does not include this resource.' }] };
-    }
-    return { attachment: neighborhood(data, target), gaps };
+    if (!data) return [{ gaps: [{ what, detail: error?.message }] }];
+    return [
+      ...(needs.neighbors ? [neighborsIn(data, target)] : []),
+      ...(needs.podLogs ? await readPodsOf(data, target, generation) : []),
+    ];
   } catch (err) {
-    return { gaps: [{ what, detail: messageOf(err) }] };
+    return [{ gaps: [{ what, detail: messageOf(err) }] }];
   }
+}
+
+function neighborsIn(data: DependencyGraph, target: ResourceRef): Evidence {
+  const gaps = data.unread.map(({ resource, error: reason }) => ({
+    what: `The ${resource} could not be read, so connections to them are unknown.`,
+    detail: reason.message,
+  }));
+  if (!data.nodes.some((n) => n.uid === target.uid)) {
+    return { gaps: [...gaps, { what: 'The dependency map does not include this resource.' }] };
+  }
+  return { attachment: neighborhood(data, target), gaps };
+}
+
+/** Reads the first of these Pods. */
+function readDetails(pods: ResourceRef[], generation: Generation, limit = MAX_PODS_READ) {
+  return Promise.all(
+    pods.slice(0, limit).map((pod) =>
+      getApi()
+        .getResourceDetail(pod, generation)
+        .then(({ data, error }) => ({ pod, detail: data, error: error?.message }))
+        .catch((err) => ({ pod, detail: null, error: messageOf(err) })),
+    ),
+  );
+}
+
+const unreadPod = (pod: ResourceRef, error?: string): Gap => ({
+  what: `Pod ${pod.name} could not be read, so its logs may be missing.`,
+  detail: error,
+});
+
+/**
+ * The Pods to read, the ones that say most about their workload first. One healthy Pod is always
+ * among them, because many broken ones may have no logs.
+ */
+function podsToRead(graph: DependencyGraph, target: ResourceRef): { pods: ResourceRef[]; total: number } {
+  const owners = graph.edges.filter((e) => e.edgeKind === 'ownerRef');
+  const owned = follow(owners, target.uid, 'targetUid', 'sourceUid').seen;
+  // Old Pods that ended stay in the list. Only for a Job they are what counts
+  const over = target.kind === 'Job' ? ['Terminating'] : ['Terminating', 'Failed', 'Succeeded'];
+  const order = (n: GraphNode) => rank(n.health) + (over.includes(n.statusLabel) ? HEALTH_ORDER.length + 1 : 0);
+  const found = graph.nodes.filter((n) => n.kind === 'Pod' && owned.has(n.uid)).sort((a, b) => order(a) - order(b));
+  const healthy = found.findIndex((n) => n.health === 'healthy');
+  if (healthy >= MAX_PODS_READ) found.splice(MAX_PODS_READ - 1, 0, ...found.splice(healthy, 1));
+  const pods = found.map(({ uid, name, namespace }) => ({
+    contextId: target.contextId,
+    apiVersion: 'v1',
+    kind: 'Pod',
+    plural: 'pods',
+    namespace,
+    name,
+    uid,
+    resourceVersion: null,
+  }));
+  return { pods, total: found.length };
+}
+
+/** The state and events of the Pod that says most about a workload, and its logs or those of the next one that has some. */
+async function readPodsOf(graph: DependencyGraph, target: ResourceRef, generation: Generation): Promise<Evidence[]> {
+  const { pods, total } = podsToRead(graph, target);
+  if (total === 0) {
+    // A Deployment reaches its Pods through ReplicaSets
+    const needed = target.kind === 'Deployment' ? ['pods', 'replicasets'] : ['pods'];
+    const unread = graph.unread.find((u) => needed.includes(u.resource));
+    const what = unread ? 'Its Pods are not known, so their logs are missing.' : 'It has no Pods now, so there are no logs.';
+    return [{ gaps: [{ what, detail: unread?.error.message }] }];
+  }
+  const isJob = target.kind === 'Job';
+  const read = await readDetails(pods, generation, isJob ? MAX_TRIES_READ : MAX_PODS_READ);
+  const gaps = read.flatMap(({ pod, detail, error }) => (detail ? [] : [unreadPod(pod, error)]));
+  const details = read.flatMap(({ pod, detail }) => (detail ? [{ pod, detail }] : []));
+  const order = (detail: ResourceDetail) => {
+    const { health } = detail.summary;
+    const stopped = isJob ? detail.summary.statusLabel === 'Terminating' : wasStopped(detail);
+    // A Pod that crashed lately and works again says more than one that never did
+    const ranked = crashLogs(detail) ? Math.min(rank(health), rank('healthy') - 0.5) : rank(health);
+    return ranked + (stopped ? HEALTH_ORDER.length + 1 : 0);
+  };
+  const newer = (a: ResourceDetail, b: ResourceDetail) =>
+    Date.parse(b.summary.createdAt ?? '') - Date.parse(a.summary.createdAt ?? '') || 0;
+  details.sort((a, b) => order(a.detail) - order(b.detail) || (isJob ? newer(a.detail, b.detail) : 0));
+  const [worst] = details;
+  if (!worst) return [{ gaps }];
+  const candidates = details.map(({ pod, detail }) => ({ pod, logs: evidenceFor(detail).logs }));
+  const source = candidates.find((c) => c.logs);
+  const notes: Gap[] = [];
+  if (!source) {
+    const all = total === 1 ? 'Its Pod has no useful logs.' : 'Its Pods have no useful logs.';
+    const some = `The Pods that were read (${details.length} of ${total}) have no useful logs.`;
+    notes.push({ what: total > details.length ? some : all });
+  } else if (source.pod !== worst.pod) {
+    notes.push({ what: `Pod ${worst.pod.name} has no useful logs, so the logs are those of Pod ${source.pod.name}.` });
+  }
+  if (total > 1) {
+    const others = total === 2 ? 'the other one' : `the ${total - 1} others`;
+    notes.push({ what: `The state and events are those of Pod ${worst.pod.name}, not of ${others}.` });
+  }
+  const logs = source?.logs && (await readLogs(source.pod, source.logs));
+  return [
+    { attachment: { kind: 'resourceSummary', target: worst.pod }, gaps },
+    { attachment: { kind: 'resourceEvents', target: worst.pod }, gaps: [] },
+    {
+      attachment: logs?.attachment,
+      gaps: [...(logs?.gaps ?? []).map((g) => ({ ...g, what: `Pod ${source?.pod.name}: ${g.what}` })), ...notes],
+    },
+  ];
 }
 
 /** Takes a part of the evidence, or says what is missing. */
@@ -227,14 +342,21 @@ export async function buildResourceQuestion({
       .getResourceDetail(target, generation)
       .then((res) => res.data)
       .catch(() => null));
-  const needs = known ? evidenceFor(known, question) : { logs: undefined, neighbors: question.neighbors };
+  const needs = known
+    ? evidenceFor(known, question)
+    : { logs: undefined, podLogs: false, neighbors: question.neighbors ?? false };
   const logs = question.logs ?? needs.logs;
   const has = (kind: AiAttachmentSpec['kind']) => extraAttachments.some((a) => a.kind === kind);
-  const read = await Promise.all([
+  const connections = {
+    neighbors: needs.neighbors && !has('topologyNeighborhood'),
+    podLogs: needs.podLogs && !has('podLogs'),
+  };
+  const all = await Promise.all([
     ...(logs && !has('podLogs') ? [readLogs(target, logs)] : []),
-    ...(needs.neighbors && !has('topologyNeighborhood') ? [readNeighbors(target, generation)] : []),
+    ...(connections.neighbors || connections.podLogs ? [readConnections(target, generation, connections)] : []),
     ...(known?.usesGpu ? [readGpu(target, generation)] : []),
   ]);
+  const read = all.flat();
   const gaps = read.flatMap((r) => r.gaps);
   return {
     request: {
@@ -257,26 +379,18 @@ export async function buildResourceQuestion({
   };
 }
 
-/** Takes the logs of the first of the most urgent Pods that is a crash. Line numbers of more Pods would be mixed up. */
+/** Takes the logs of the first of the most urgent Pods that is a crash. */
 async function readWorstCrash(findings: IncidentFinding[], generation: Generation): Promise<Evidence> {
   const incidents = findings.filter((f) => f.category === 'incident' && f.target.kind === 'Pod');
-  const pods = [...new Map(incidents.map(({ target }) => [target.uid, target])).values()].slice(0, 5);
-  const details = await Promise.all(
-    pods.map((pod) =>
-      getApi()
-        .getResourceDetail(pod, generation)
-        .then(({ data, error }) => ({ pod, detail: data, error: error?.message }))
-        .catch((err) => ({ pod, detail: null, error: messageOf(err) })),
-    ),
-  );
+  const pods = [...new Map(incidents.map(({ target }) => [target.uid, target])).values()];
   const gaps: Gap[] = [];
-  for (const { pod, detail, error } of details) {
+  // Line numbers of more Pods would be mixed up
+  for (const { pod, detail, error } of await readDetails(pods, generation)) {
+    if (!detail) gaps.push(unreadPod(pod, error));
     const logs = detail && crashLogs(detail);
-    if (logs) {
-      const read = await readLogs(pod, logs);
-      return { ...read, gaps: [...gaps, ...read.gaps.map((g) => ({ ...g, what: `Pod ${pod.name}: ${g.what}` }))] };
-    }
-    if (!detail) gaps.push({ what: `Pod ${pod.name} could not be read, so its logs may be missing.`, detail: error });
+    if (!logs) continue;
+    const read = await readLogs(pod, logs);
+    return { ...read, gaps: [...gaps, ...read.gaps.map((g) => ({ ...g, what: `Pod ${pod.name}: ${g.what}` }))] };
   }
   return { gaps };
 }

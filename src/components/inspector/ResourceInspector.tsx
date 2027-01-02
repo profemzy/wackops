@@ -151,7 +151,7 @@ export function ResourceInspector({
   const [aiPromptInput, setAiPromptInput] = useState('');
   const [aiAsked, setAiAsked] = useState<AskedQuestion | null>(null);
   const aiBoxRef = useRef<HTMLTextAreaElement>(null);
-  const [citedLogs, setCitedLogs] = useState<(LogSource & { jump: number }) | null>(null);
+  const [citedLogs, setCitedLogs] = useState<(LogSource & { podName: string; jump: number }) | null>(null);
   const [splitEvidence, setSplitEvidence] = useState(false);
   const [splitEvidenceTab, setSplitEvidenceTab] = useState<'logs' | 'yaml' | 'events'>('yaml');
   const [citationReturn, setCitationReturn] = useState<{ label: string } | null>(null);
@@ -340,6 +340,13 @@ export function ResourceInspector({
   const targetInstanceKey = `${target.contextId}:${target.uid}`;
   const logViewerKey = `${targetInstanceKey}:${citedLogs?.jump ?? 0}`;
   const isPod = effectiveKind === 'Pod';
+  // An answer about a workload can cite the logs of one of its Pods
+  const logPod = isPod ? resolvedRef.name : citedLogs?.podName;
+  const logContainers = isPod
+    ? (detail?.summary.containers ?? [])
+    : citedLogs
+      ? [{ name: citedLogs.container, state: 'cited' }]
+      : [];
   const isScalable = ['Deployment', 'StatefulSet', 'ReplicaSet'].includes(effectiveKind);
   const isRestartable = ['Deployment', 'StatefulSet', 'DaemonSet'].includes(effectiveKind);
   const isCronJob = effectiveKind === 'CronJob';
@@ -353,12 +360,8 @@ export function ResourceInspector({
     { id: 'overview', label: 'Overview' },
     { id: 'yaml', label: 'YAML' },
     { id: 'events', label: detail && !detail.eventsError ? `Events (${detail.events.length})` : 'Events' },
-    ...(isPod
-      ? [
-          { id: 'logs' as const, label: 'Logs' },
-          { id: 'debug' as const, label: 'Exec & Ports' },
-        ]
-      : []),
+    ...(logPod ? [{ id: 'logs' as const, label: 'Logs' }] : []),
+    ...(isPod ? [{ id: 'debug' as const, label: 'Exec & Ports' }] : []),
     { id: 'actions', label: 'Actions' },
     ...(aiReady ? [{ id: 'ai' as const, label: 'AI' }] : []),
   ];
@@ -444,10 +447,19 @@ export function ResourceInspector({
   const handleCitationJump = (cite: AiCitation) => {
     if (!cite.verified) return;
     setCitationReturn({ label: cite.targetLabel });
-    if (cite.kind === 'log' && cite.logSeq != null && isPod) {
+    const logs = aiSession.lastRequest()?.attachments.find((a) => a.kind === 'podLogs');
+    if (cite.kind === 'log' && cite.logSeq != null && (isPod || logs?.container)) {
       setHighlightLogSeq(cite.logSeq);
-      const logs = aiSession.lastRequest()?.attachments.find((a) => a.kind === 'podLogs');
-      setCitedLogs(logs?.container ? { container: logs.container, previous: logs.previous ?? false, jump: ++localDraftSeqRef.current } : null);
+      setCitedLogs(
+        logs?.container
+          ? {
+              podName: logs.podName,
+              container: logs.container,
+              previous: logs.previous ?? false,
+              jump: ++localDraftSeqRef.current,
+            }
+          : null,
+      );
       if (maximized && splitEvidence) {
         setSplitEvidenceTab('logs');
       } else {
@@ -1266,18 +1278,23 @@ export function ResourceInspector({
             </div>
           )}
 
-          {detail && tab === 'logs' && isPod && resolvedRef.namespace && (
+          {detail && tab === 'logs' && logPod && !isPod && (
+            <p style={{ margin: '0 0 8px', fontSize: '0.78rem' }}>
+              Logs of Pod <strong className="mono">{logPod}</strong>
+            </p>
+          )}
+          {detail && tab === 'logs' && logPod && resolvedRef.namespace && (
             <LogViewer
               key={logViewerKey}
               contextId={resolvedRef.contextId}
               generation={generation}
               namespace={resolvedRef.namespace}
-              podName={resolvedRef.name}
-              containers={detail.summary.containers}
+              podName={logPod}
+              containers={logContainers}
               initialSource={citedLogs}
               highlightSeq={highlightLogSeq}
               onExplainLogs={
-                aiReady
+                aiReady && isPod
                   ? (payload: { container: string | null; previous: boolean; lines: LogLine[] }) =>
                       triggerResourceAi(
                         'analyzeLogs',
@@ -1645,7 +1662,7 @@ export function ResourceInspector({
                   style={{ borderLeft: '1px solid var(--wackops-border-subtle)', paddingLeft: 12 }}
                 >
                   <div className="segmented-group" role="group" aria-label="Evidence panel view">
-                    {(['yaml', 'events', ...(isPod ? (['logs'] as const) : [])] as const).map((evTab) => (
+                    {(['yaml', 'events', ...(logPod ? (['logs'] as const) : [])] as const).map((evTab) => (
                       <button
                         key={evTab}
                         type="button"
@@ -1680,14 +1697,14 @@ export function ResourceInspector({
                       ))}
                     </div>
                   )}
-                  {splitEvidenceTab === 'logs' && isPod && resolvedRef.namespace && (
+                  {splitEvidenceTab === 'logs' && logPod && resolvedRef.namespace && (
                     <LogViewer
                       key={`split-logs-${logViewerKey}`}
                       contextId={resolvedRef.contextId}
                       generation={generation}
                       namespace={resolvedRef.namespace}
-                      podName={resolvedRef.name}
-                      containers={detail.summary.containers}
+                      podName={logPod}
+                      containers={logContainers}
                       initialSource={citedLogs}
                       highlightSeq={highlightLogSeq}
                     />
