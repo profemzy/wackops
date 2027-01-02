@@ -829,14 +829,23 @@ fn redact_json_inner(
                 .is_some_and(is_sensitive_name)
                 && map.get("value").and_then(Value::as_str).is_some();
 
+            // The metadata of an object in the cluster, or a reference to its owner
+            let has_cluster_uid = map.contains_key("creationTimestamp")
+                || ["apiVersion", "kind", "name"]
+                    .iter()
+                    .all(|key| map.contains_key(*key));
+
             let mut out = serde_json::Map::with_capacity(map.len());
             for (k, v) in map {
                 let lower = k.to_ascii_lowercase();
 
-                // Unconditionally strip managedFields and last-applied-configuration when pre-egress stripping enabled
+                // Long fields and random IDs say nothing about the state
+                let is_runtime_id = (k == "uid" && has_cluster_uid)
+                    || (k == "containerID" && v.as_str().is_some_and(|id| id.contains("://")));
                 if opts.strip_k8s_metadata_bloat
                     && (lower == "managedfields"
-                        || lower == "kubectl.kubernetes.io/last-applied-configuration")
+                        || lower == "kubectl.kubernetes.io/last-applied-configuration"
+                        || is_runtime_id)
                 {
                     stats.stripped_k8s_fields += 1;
                     continue;
@@ -1150,6 +1159,50 @@ impl DiagnosticsStore {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn leaves_out_ids_that_the_cluster_makes_but_not_those_of_an_app() {
+        let id = "containerd://4be0e1afc2ad5b7d90c3f6a8127ed45b90aa63f1c2d4e5f60718293a4b5c6d7e";
+        let uid = "7f3c1b52-98d4-4e1a-b0c7-2d5e8f9a6b31";
+        let image = "ghcr.io/example/api@sha256:4be0e1afc2ad5b7d90c3f6a8127ed45b90aa63f1c2d4e5f60718293a4b5c6d7e";
+        let pod = json!({
+            "kind": "Pod",
+            "metadata": {
+                "name": "api-0", "uid": uid, "creationTimestamp": "2026-12-30T19:00:02Z",
+                "ownerReferences": [{ "apiVersion": "apps/v1", "kind": "ReplicaSet", "name": "api", "uid": uid }]
+            },
+            "spec": { "datasource": { "type": "prometheus", "uid": uid }, "containerID": "main" },
+            "status": { "containerStatuses": [{
+                "name": "api", "containerID": id, "imageID": image,
+                "lastState": { "terminated": { "exitCode": 137, "containerID": id } }
+            }] }
+        });
+        let sanitized = |strip| {
+            let opts = RedactionOptions {
+                strip_k8s_metadata_bloat: strip,
+                ..Default::default()
+            };
+            redact_json_value_with_stats(&pod, &opts, &mut Pseudonymizer::new())
+        };
+        let sent = sanitized(true);
+        assert_eq!(sent.stats.stripped_k8s_fields, 4);
+        assert_eq!(
+            sent.sanitized,
+            json!({
+                "kind": "Pod",
+                "metadata": {
+                    "name": "api-0", "creationTimestamp": "2026-12-30T19:00:02Z",
+                    "ownerReferences": [{ "apiVersion": "apps/v1", "kind": "ReplicaSet", "name": "api" }]
+                },
+                "spec": { "datasource": { "type": "prometheus", "uid": uid }, "containerID": "main" },
+                "status": { "containerStatuses": [{
+                    "name": "api", "imageID": image,
+                    "lastState": { "terminated": { "exitCode": 137 } }
+                }] }
+            })
+        );
+        assert_eq!(sanitized(false).sanitized["metadata"]["uid"], uid);
+    }
 
     #[test]
     fn redacts_tokens_headers_keys_and_urls() {
