@@ -8,6 +8,7 @@ import type {
   AiProviderProfile,
   AiStreamEnvelope,
   ContextInfo,
+  GraphNode,
   HomeOverview,
   IncidentFinding,
   LogLine,
@@ -599,6 +600,54 @@ describe('WackOps UI truthfulness and safety invariants', () => {
     expect(screen.getByText('C:\\data\\wackops.db')).toBeInTheDocument();
     expect(screen.getByText('file is not a database')).toBeInTheDocument();
     expect(screen.getByText(/Do not delete or move the database/)).toBeInTheDocument();
+  });
+
+  it('says on the map which kinds could not be read', async () => {
+    const api = buildMockApi({ offline: false });
+    const liveGraph = api.getDependencyGraph;
+    let kinds = ['secrets', 'nodes'];
+    let nodes: GraphNode[] = [];
+    Object.assign(api, {
+      getDependencyGraph: async (...args: Parameters<WackOpsApi['getDependencyGraph']>) => {
+        const answer = await liveGraph(...args);
+        const unread = kinds.map((resource) => ({
+          resource,
+          error: { code: 'FORBIDDEN', message: `No right to list ${resource}`, retryable: false },
+        }));
+        return { ...answer, data: { ...answer.data!, unread, nodes } };
+      },
+    });
+    setApiClientForTesting(api);
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: /^Dependency Map/ }));
+    const note = await screen.findByText(/Objects and connections may be missing or out of date/);
+    const banner = note.closest<HTMLElement>('[role="status"]')!;
+    expect(banner).toHaveTextContent('secrets: No right to list secrets');
+    expect(banner).toHaveTextContent('nodes: No right to list nodes');
+    expect(banner.querySelector('details')).toBeNull();
+    expect(screen.getByText(/found no resources in this scope, but it could not read everything/)).toBeInTheDocument();
+
+    // Many kinds take one line until somebody wants the reasons
+    kinds = ['nodes', 'pods', 'services', 'jobs'];
+    fireEvent.click(screen.getByRole('button', { name: /Refresh|Reload/ }));
+    await screen.findByText(/Could not read: nodes, pods, services, jobs\./);
+    const summary = screen.getByText('Show the reasons');
+    expect(summary.closest('details')).not.toHaveAttribute('open');
+    expect(summary.closest('details')).toHaveTextContent('jobs: No right to list jobs');
+
+    kinds = [];
+    fireEvent.click(screen.getByRole('button', { name: /Refresh|Reload/ }));
+    expect(await screen.findByText('Zero resources found in this scope.')).toBeInTheDocument();
+    expect(screen.queryByText(/may be missing or out of date/)).not.toBeInTheDocument();
+
+    // Nothing found is not the same as nothing there
+    nodes = [
+      { uid: 's', kind: 'Service', name: 'web', namespace: 'shop', health: 'healthy', statusLabel: 'Active', x: 0, y: 0 },
+    ];
+    fireEvent.click(screen.getByRole('button', { name: /Refresh|Reload/ }));
+    await screen.findByRole('button', { name: /^Service web in shop/ });
+    fireEvent.change(screen.getByLabelText('Filter graph nodes'), { target: { value: 'nothing' } });
+    expect(screen.getByText('Try another search, kind or namespace.')).toBeInTheDocument();
   });
 
   it('asks about the blast radius of a mapped resource together with its connections', async () => {

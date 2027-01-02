@@ -4,6 +4,7 @@ import { getApi } from '@/api/client';
 import { BlastRadiusReport, useBlastRadius } from '@/components/BlastRadiusSection';
 import { HealthBadge } from '@/components/StatusBadge';
 import { RequestStateBanner } from '@/components/RequestStateBanner';
+import { UnreadBanner } from '@/components/UnreadBanner';
 import type {
   AiAvailability,
   ContextInfo,
@@ -699,6 +700,12 @@ export function DependencyMapView({
       />
 
       {allowsNumericCount(state) && graph && (
+        <UnreadBanner unread={graph.unread}>
+          Objects and connections may be missing or out of date.
+        </UnreadBanner>
+      )}
+
+      {allowsNumericCount(state) && graph && (
         <div style={{ display: 'grid', gridTemplateColumns: selectedNode ? '1fr 330px' : '1fr', gap: 12, flex: 1, minHeight: 0 }}>
           {viewMode === 'list' ? (
             <div className="card" style={{ overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 6 }}>
@@ -821,7 +828,11 @@ export function DependencyMapView({
                   <p>
                     {connectedOnly
                       ? 'No connected resources matched your filter. Try unchecking "Connected only" or switching to All namespaces.'
-                      : 'Zero resources found in this scope.'}
+                      : graph.nodes.length > 0
+                        ? 'Try another search, kind or namespace.'
+                        : graph.unread.length > 0
+                          ? 'WackOps found no resources in this scope, but it could not read everything.'
+                          : 'Zero resources found in this scope.'}
                   </p>
                   {connectedOnly && (
                     <button type="button" className="btn" onClick={() => setConnectedOnly(false)}>
