@@ -637,12 +637,14 @@ export interface WorkloadPods {
 export interface WorkloadScaler {
   target: ResourceRef;
   min: number;
+  /** The number of Pods while no trigger is active, if it is another one than `min`. */
+  idle: number | null;
   max: number;
   state: 'active' | 'idle' | 'paused' | 'fallback' | 'notReady' | 'unknown';
   /** The number of Pods that it keeps while it is paused, if someone set one. */
   pausedAt: number | null;
-  /** It removes ("in") or adds ("out") no Pods, and still works in the other direction. */
-  pausedDirection: 'in' | 'out' | null;
+  /** Paused only for this direction. It still keeps the number of Pods within its limits. */
+  pausedDirection: 'in' | 'out' | 'both' | null;
   /** Why it is not ready or only partly works. */
   problem: string | null;
   triggers: string[];

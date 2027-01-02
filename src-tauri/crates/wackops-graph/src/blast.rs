@@ -617,14 +617,21 @@ impl<'a> Radius<'a> {
                 ) => {
                     let now = self.root.and_then(|root| root.replicas_desired);
                     let removes = now.is_some_and(|now| wanted < now);
-                    match (facts.state, facts.paused_direction) {
-                        (ScalerState::Paused, _) if facts.paused_at.is_none() => {
+                    let paused = facts.paused_direction;
+                    match paused.filter(|_| facts.allows(wanted.into())) {
+                        None if facts.state == ScalerState::Paused
+                            && paused.is_none()
+                            && facts.paused_at.is_none() =>
+                        {
                             "Is paused, so it does not change the number of Pods now."
                         }
-                        (_, Some(ScaleDirection::Out)) if removes => {
+                        Some(ScaleDirection::Both) => {
+                            "Is paused in both directions, so it does not change the number of Pods now."
+                        }
+                        Some(ScaleDirection::Out) if removes => {
                             "Is paused for scaling out, so it adds no Pods now."
                         }
-                        (_, Some(ScaleDirection::In)) if !removes => {
+                        Some(ScaleDirection::In) if !removes => {
                             "Is paused for scaling in, so it removes no Pods now."
                         }
                         _ => "Sets the number of Pods itself, so it can undo this change.",
@@ -923,10 +930,12 @@ mod tests {
                 "adds no Pods",
                 "can undo",
             ),
+            (ScalerState::Paused, None, Some(Both), "both", "both"),
         ] {
             let scaler = find(&mut all, "HorizontalPodAutoscaler");
             scaler.gpu = Some(GpuFacts::Scaler(ScalerFacts {
                 min: 0,
+                idle: None,
                 max: 4,
                 state,
                 paused_at,
@@ -943,6 +952,30 @@ mod tests {
             let (_, effects) = run(&all, "Deployment", "api", Change::Delete);
             let effect = effect_on(&effects, "HorizontalPodAutoscaler/api");
             assert!(effect.contains("nothing left to scale"), "{effect}");
+        }
+
+        // It keeps the number within its limits, also while it is paused in a direction
+        for (min, idle, paused, wanted, is_undone) in [
+            (2, None, Out, 0, true),
+            (2, None, Both, 0, true),
+            (2, Some(0), Out, 0, false),
+            (0, None, Out, 0, false),
+            (2, Some(0), Out, 1, true),
+            (2, None, Both, 2, false),
+            (0, None, In, 4, false),
+            (0, None, In, 5, true),
+            (0, None, Both, 5, true),
+        ] {
+            find(&mut all, "Deployment").replicas_desired = Some(3);
+            let scaler = &mut find(&mut all, "HorizontalPodAutoscaler").gpu;
+            let Some(GpuFacts::Scaler(facts)) = scaler else {
+                panic!("{scaler:?}");
+            };
+            (facts.min, facts.idle, facts.paused_direction) = (min, idle, Some(paused));
+            let (_, effects) = run(&all, "Deployment", "api", scale(wanted));
+            let effect = effect_on(&effects, "HorizontalPodAutoscaler/api");
+            let case = (min, idle, paused, wanted);
+            assert_eq!(effect.contains("can undo"), is_undone, "{case:?}: {effect}");
         }
     }
 

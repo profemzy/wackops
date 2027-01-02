@@ -797,6 +797,10 @@ mod tests {
         let mut ending =
             of_deployment(pod("ai", "ending-v5-x", "gpu-1", gpus("1")), "ending", "v5");
         ending["metadata"]["deletionTimestamp"] = json!("2026-12-31T10:00:00Z");
+        let mut closing = pod("ai", "closing-0", "gpu-1", gpus("1"));
+        closing["metadata"]["ownerReferences"] = json!([{
+            "apiVersion": "apps/v1", "kind": "StatefulSet", "controller": true, "name": "closing", "uid": "set-closing"
+        }]);
         let of_kind = |kind: &str, mut scaler: Value| {
             scaler["spec"]["scaleTargetRef"]["kind"] = json!(kind);
             scaler
@@ -819,7 +823,10 @@ mod tests {
                 // Wanted, but without a Pod yet
                 deployment("starting", 1, gpu.clone()),
             ]),
-            stateful_sets: Some(vec![deployment("ranker", 0, gpu.clone())]),
+            stateful_sets: Some(vec![
+                deployment("ranker", 0, gpu.clone()),
+                deployment("closing", 0, gpu.clone()),
+            ]),
             scalers: Some(vec![
                 scaler("for-chat", "chat-predictor", "False"),
                 scaler("for-whisper", "whisper", "False"),
@@ -830,6 +837,7 @@ mod tests {
                 of_kind("StatefulSet", scaler("for-set", "rank", "True")),
                 of_kind("StatefulSet", scaler("for-ranker", "ranker", "False")),
                 scaler("for-ending", "ending", "False"),
+                of_kind("StatefulSet", scaler("for-closing", "closing", "False")),
                 scaler("for-starting", "starting", "True"),
                 of_kind("InferenceService", scaler("for-direct", "direct", "True")),
             ]),
@@ -845,6 +853,7 @@ mod tests {
                 of_deployment(predictor("busy", "gpu-1"), "busy-predictor", "v4"),
                 of_set.clone(),
                 ending.clone(),
+                closing.clone(),
             ])
         };
         let connected = cluster(vec![]).connect().await;
@@ -866,6 +875,7 @@ mod tests {
             [
                 ("busy", active("for-busy")),
                 ("chat", idle("for-chat")),
+                ("closing-0", idle("for-closing")),
                 ("direct", active("for-direct")),
                 ("embed-v1-x", active("for-embed")),
                 ("embed-v2-x", None),
@@ -894,6 +904,7 @@ mod tests {
             .engine
             .simulate_change(&embed, change)
             .await
+            .unwrap()
             .unwrap();
         let affected = radius.affected.iter();
         let affected: Vec<_> = affected.map(|a| a.resource.name.as_str()).collect();

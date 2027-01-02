@@ -19,13 +19,16 @@ pub fn scaler_facts(data: &Value, annotations: &BTreeMap<String, String>) -> Sca
     let paused_direction = match (is_set("paused-scale-in"), is_set("paused-scale-out")) {
         (true, false) => Some(ScaleDirection::In),
         (false, true) => Some(ScaleDirection::Out),
-        _ => None,
+        (true, true) => Some(ScaleDirection::Both),
+        (false, false) => None,
     };
+    let fully_paused = is_set("paused") || paused_at.is_some();
+    let paused_direction = paused_direction.filter(|_| !fully_paused);
     // KEDA also sets the condition if only one direction is paused
-    let paused = is_set("paused")
-        || paused_at.is_some()
-        || (is_set("paused-scale-in") && is_set("paused-scale-out"))
-        || (status("Paused") == Some("True") && paused_direction.is_none());
+    let paused = match paused_direction {
+        None => fully_paused || status("Paused") == Some("True"),
+        Some(direction) => direction == ScaleDirection::Both,
+    };
     let state = if paused {
         ScalerState::Paused
     } else if status("Ready") == Some("False") {
@@ -54,13 +57,12 @@ pub fn scaler_facts(data: &Value, annotations: &BTreeMap<String, String>) -> Sca
         );
     }
     ScalerFacts {
-        min: count("idleReplicaCount")
-            .or(count("minReplicaCount"))
-            .unwrap_or(0),
+        min: count("minReplicaCount").unwrap_or(0),
+        idle: count("idleReplicaCount"),
         max: count("maxReplicaCount").unwrap_or(100),
         state,
         paused_at: paused_at.and_then(|n| n.parse().ok()),
-        paused_direction: paused_direction.filter(|_| state != ScalerState::Paused),
+        paused_direction,
         // "Unknown" if only some of its triggers work
         problem: problem.filter(|_| {
             state == ScalerState::NotReady || (!paused && status("Ready") == Some("Unknown"))
@@ -146,7 +148,7 @@ mod tests {
         for (annotations, state, direction) in [
             (vec![to_in], ScalerState::Idle, Some(In)),
             (vec![out], ScalerState::Idle, Some(Out)),
-            (vec![to_in, out], ScalerState::Paused, None),
+            (vec![to_in, out], ScalerState::Paused, Some(Both)),
             (vec![to_in, ("paused", "true")], ScalerState::Paused, None),
             (vec![], ScalerState::Paused, None),
         ] {
@@ -192,15 +194,15 @@ mod tests {
     fn reads_the_range_and_the_triggers() {
         let range = |spec| {
             let found = read(spec, &[], &[]);
-            (found.min, found.max)
+            (found.min, found.idle, found.max)
         };
-        assert_eq!(range(json!({})), (0, 100));
+        assert_eq!(range(json!({})), (0, None, 100));
         assert_eq!(
             range(json!({ "minReplicaCount": 1, "maxReplicaCount": 4 })),
-            (1, 4)
+            (1, None, 4)
         );
         let idle = json!({ "minReplicaCount": 2, "maxReplicaCount": 4, "idleReplicaCount": 0 });
-        assert_eq!(range(idle), (0, 4));
+        assert_eq!(range(idle), (2, Some(0), 4));
         let triggers =
             json!([{ "type": "prometheus" }, { "type": "cron" }, { "type": "prometheus" }]);
         let found = read(json!({ "triggers": triggers }), &[], &[]);
