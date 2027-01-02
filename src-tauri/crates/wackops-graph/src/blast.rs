@@ -931,6 +931,7 @@ mod tests {
                 "can undo",
             ),
             (ScalerState::Paused, None, Some(Both), "both", "both"),
+            (ScalerState::NotReady, None, Some(Both), "both", "both"),
         ] {
             let scaler = find(&mut all, "HorizontalPodAutoscaler");
             scaler.gpu = Some(GpuFacts::Scaler(ScalerFacts {

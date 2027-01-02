@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { Boxes, CircleDashed, Cpu, GitBranch, Hourglass, MemoryStick, RefreshCw, Rocket } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { Boxes, CircleDashed, Cpu, GitBranch, Hourglass, ListOrdered, MemoryStick, RefreshCw, Rocket } from 'lucide-react';
 import { getApi } from '@/api/client';
 import { DataTable, type ColumnDef } from '@/components/DataTable';
 import { LiveGpus, LiveSwitch } from '@/components/GpuLiveData';
@@ -11,6 +11,9 @@ import { useGpuLive, type GpuLiveState } from '@/components/useGpuLive';
 import {
   describeFree,
   describeNode,
+  describePlace,
+  describeQueue,
+  describeQuota,
   describeScaler,
   describeWaiting,
   listRequests,
@@ -53,6 +56,7 @@ const MAX_VISIBLE_ROWS = 10;
 /** Table header and borders. */
 const TABLE_FRAME_HEIGHT = 37;
 const NODES_SHOWN_FIRST = 12;
+const WAITING_SHOWN_FIRST = 5;
 
 /** Why a number is missing. */
 function missingReason(state: RequestState): string {
@@ -70,6 +74,40 @@ function needsAttention(node: GpuNode): boolean {
     node.slots.some((s) => s.allocatable < s.capacity) ||
     node.pods.some((p) => !p.ready) ||
     node.platform.some((p) => p.health !== 'healthy')
+  );
+}
+
+/** Hundreds of jobs can wait, and the rest of the page comes after them. */
+function WaitingList<T>({
+  label,
+  noun,
+  items,
+  renderItem,
+}: {
+  label: string;
+  noun: string;
+  items: T[];
+  renderItem: (item: T) => ReactNode;
+}) {
+  const [allShown, setAllShown] = useState(false);
+  if (items.length === 0) return null;
+  return (
+    <>
+      <ul className="gpu-waiting" aria-label={label}>
+        {(allShown ? items : items.slice(0, WAITING_SHOWN_FIRST)).map(renderItem)}
+      </ul>
+      {items.length > WAITING_SHOWN_FIRST && (
+        <button
+          type="button"
+          className="btn"
+          style={{ alignSelf: 'flex-start' }}
+          aria-expanded={allShown}
+          onClick={() => setAllShown(!allShown)}
+        >
+          {allShown ? 'Show fewer' : `Show all ${items.length}`} {noun}
+        </button>
+      )}
+    </>
   );
 }
 
@@ -282,6 +320,8 @@ export function GpuAiView({
   const nodes = [...(shown?.nodes ?? [])].sort((a, b) => Number(needsAttention(b)) - Number(needsAttention(a)));
   const visibleNodes = allNodesShown ? nodes : nodes.slice(0, NODES_SHOWN_FIRST);
   const waiting = shown?.waiting ?? [];
+  const queues = shown?.queues ?? [];
+  const queued = shown?.queued ?? [];
   const workloads = shown?.workloads ?? [];
   const unread = shown?.unread ?? [];
   const idleHolders = nodes.flatMap((n) => n.pods).filter((p) => !p.ready);
@@ -290,7 +330,7 @@ export function GpuAiView({
   const services = workloads.filter((w) => !['Pod', 'Deployment', 'StatefulSet'].includes(w.target.kind));
   const servicesReady = services.filter((w) => w.health === 'healthy').length;
   const nothingFound =
-    totals !== null && nodes.length === 0 && waiting.length === 0 && workloads.length === 0 && unread.length === 0;
+    totals !== null && [nodes, waiting, workloads, queues, queued, unread].every((list) => list.length === 0);
 
   return (
     <div className="main-scroll">
@@ -411,6 +451,50 @@ export function GpuAiView({
             </div>
           </div>
 
+          {(queues.length > 0 || queued.length > 0) && (
+            <>
+              <div className="gpu-section-head">
+                <h2>
+                  <ListOrdered size={15} aria-hidden="true" />
+                  GPU queues (Kueue)
+                </h2>
+              </div>
+              <ul className="gpu-waiting" aria-label="GPU queues">
+                {queues.map((queue) => (
+                  <li key={queue.target.uid} className="card">
+                    <button type="button" className="card-link-btn mono" onClick={() => onSelectResource(queue.target)}>
+                      {queue.target.name}
+                    </button>
+                    <HealthBadge health={queue.health} label={queue.statusLabel} />
+                    {queue.quotas.map((quota) => (
+                      <span key={quota.resource} className="tabular">
+                        {describeQuota(quota)}
+                      </span>
+                    ))}
+                    <p>{[queue.problem, describeQueue(queue)].filter(Boolean).join(' ')}</p>
+                  </li>
+                ))}
+              </ul>
+              <WaitingList
+                label="Waiting in a queue"
+                noun="waiting workloads"
+                items={queued}
+                renderItem={(workload) => (
+                  <li key={workload.target.uid} className="card">
+                    <button type="button" className="card-link-btn mono" onClick={() => onSelectResource(workload.target)}>
+                      {workload.target.namespace}/{workload.target.name}
+                    </button>
+                    <span className="tabular">
+                      {workload.owner && `${workload.owner} `}waits{describePlace(workload)} for{' '}
+                      {listRequests(workload.requests)}
+                    </span>
+                    <p>{workload.reason ?? 'Kueue has not given a reason yet.'}</p>
+                  </li>
+                )}
+              />
+            </>
+          )}
+
           {waiting.length > 0 && (
             <>
               <div className="gpu-section-head">
@@ -419,23 +503,20 @@ export function GpuAiView({
                   Waiting for a GPU
                 </h2>
               </div>
-              <ul className="gpu-waiting">
-                {waiting.map((pod) => (
+              <WaitingList
+                label="Waiting for a GPU"
+                noun="waiting Pods"
+                items={waiting}
+                renderItem={(pod) => (
                   <li key={pod.target.uid} className="card">
-                    <button
-                      type="button"
-                      className="card-link-btn mono"
-                      onClick={() => onSelectResource(pod.target)}
-                    >
+                    <button type="button" className="card-link-btn mono" onClick={() => onSelectResource(pod.target)}>
                       {pod.target.namespace}/{pod.target.name}
                     </button>
-                    <span className="tabular">
-                      asks for {listRequests(pod.requests)}
-                    </span>
+                    <span className="tabular">asks for {listRequests(pod.requests)}</span>
                     <p>{pod.unscheduledReason ?? 'The scheduler has not given a reason yet.'}</p>
                   </li>
-                ))}
-              </ul>
+                )}
+              />
             </>
           )}
 

@@ -7,7 +7,7 @@ use wackops_domain::{
     StartStepState,
 };
 
-fn is_gpu_resource(name: &str) -> bool {
+pub fn is_gpu_resource(name: &str) -> bool {
     matches!(
         name,
         "nvidia.com/gpu"
@@ -28,13 +28,46 @@ fn gpu_counts(resources: Option<&Value>) -> GpuCounts {
         .into_iter()
         .flatten()
         .filter(|(name, _)| is_gpu_resource(name))
-        .filter_map(|(name, quantity)| {
-            let count = quantity
-                .as_i64()
-                .or_else(|| quantity.as_str()?.parse().ok())?;
-            Some((name.clone(), count))
-        })
+        .filter_map(|(name, quantity)| Some((name.clone(), whole_number(quantity)?)))
         .collect()
+}
+
+/// Reads a quantity. Kubernetes shortens them, so 2000 can be `2k`.
+pub fn whole_number(quantity: &Value) -> Option<i64> {
+    if let Some(number) = quantity.as_i64() {
+        return Some(number);
+    }
+    let text = quantity.as_str()?;
+    let end = text
+        .find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+')))
+        .unwrap_or(text.len());
+    let (number, suffix) = text.split_at(end);
+    let number: f64 = number.parse().ok()?;
+    let value = match suffix {
+        "" => number,
+        "n" => number / 1e9,
+        "u" => number / 1e6,
+        "m" => number / 1e3,
+        "k" => number * 1e3,
+        "M" => number * 1e6,
+        "G" => number * 1e9,
+        "T" => number * 1e12,
+        "P" => number * 1e15,
+        "E" => number * 1e18,
+        "Ki" => number * 1024.0,
+        "Mi" => number * 1024f64.powi(2),
+        "Gi" => number * 1024f64.powi(3),
+        "Ti" => number * 1024f64.powi(4),
+        "Pi" => number * 1024f64.powi(5),
+        "Ei" => number * 1024f64.powi(6),
+        _ => {
+            let exponent = suffix.strip_prefix(['e', 'E'])?.parse().ok()?;
+            number * 10f64.powi(exponent)
+        }
+    };
+    // Above this a floating point number no longer holds every whole number
+    let is_exact = value.fract() == 0.0 && value.abs() <= 2f64.powi(53);
+    is_exact.then_some(value as i64)
 }
 
 pub fn node_facts(data: &Value) -> GpuFacts {
@@ -129,7 +162,7 @@ fn is_sidecar(init_container: &Value) -> bool {
 
 /// Kubernetes reserves the larger of what the containers need together and what any init container
 /// needs. Init containers that keep running (sidecars) count toward both.
-fn pod_requests(data: &Value) -> GpuCounts {
+pub fn pod_requests(data: &Value) -> GpuCounts {
     let mut running = GpuCounts::new();
     let mut peak = GpuCounts::new();
     for c in containers(data, "initContainers") {
@@ -295,4 +328,30 @@ fn time(value: Option<&Value>) -> Option<DateTime<Utc>> {
 
 fn seconds_between(start: Option<DateTime<Utc>>, end: Option<DateTime<Utc>>) -> Option<i64> {
     Some((end? - start?).num_seconds()).filter(|s| *s >= 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn reads_numbers_that_kubernetes_shortened() {
+        for (text, expected) in [
+            (json!(8), Some(8)),
+            (json!("8"), Some(8)),
+            (json!("2k"), Some(2000)),
+            (json!("1Ki"), Some(1024)),
+            (json!("1.5k"), Some(1500)),
+            (json!("3000m"), Some(3)),
+            (json!("2e3"), Some(2000)),
+            (json!("2E"), None),
+            (json!("500m"), None),
+            (json!("8 GPUs"), None),
+            (json!(""), None),
+            (json!(null), None),
+        ] {
+            assert_eq!(whole_number(&text), expected, "{text}");
+        }
+    }
 }

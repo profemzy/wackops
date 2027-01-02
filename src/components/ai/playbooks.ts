@@ -48,6 +48,16 @@ function restartedLately(c: ContainerSummary): boolean {
   return c.state === 'Running' && c.restarts > 0 && Date.now() - end < DAY_MS;
 }
 
+/** It is being stopped, or Kubernetes stopped it, so it no longer stands for its workload. */
+export function wasStopped(detail: ResourceDetail): boolean {
+  const { containers, statusLabel } = detail.summary;
+  return (
+    statusLabel === 'Terminating' ||
+    detail.conditions.some((c) => c.conditionType === 'DisruptionTarget' && c.status === 'True') ||
+    containers.some((c) => c.reason === LOST)
+  );
+}
+
 /** The work is done. Kubernetes then stops the sidecars, which may end with an error. */
 function isDone({ summary: { containers } }: ResourceDetail): boolean {
   const main = containers.filter((c) => !c.isInit);
@@ -289,6 +299,7 @@ const DEPENDENTS: AiPlaybook = {
   taskKind: 'analyzeBlastRadius',
   prompt: 'What depends on this resource, and what does it need itself? Say what users would notice if it failed or were changed, and what to check before changing it.',
   neighbors: true,
+  withoutLogs: true,
 };
 
 const SECURITY: AiPlaybook = {
@@ -319,6 +330,7 @@ const PRODUCTION: AiPlaybook = {
   label: 'Ready for production?',
   taskKind: 'askQuestion',
   prompt: 'Is this ready for production? Check probes, requests and limits, replicas and how they are spread, updates, shutdown and image tags. List only the gaps that its YAML shows, most serious first, and give the YAML for the first one.',
+  withoutLogs: true,
 };
 
 const SCHEDULE: AiPlaybook = {
@@ -400,11 +412,13 @@ export function playbooksFor(kind: string, detail: ResourceDetail | null): Playb
 export function evidenceFor(
   detail: ResourceDetail,
   question: Pick<AiPlaybook, 'neighbors' | 'withoutLogs'> = {},
-): { logs: LogSource | undefined; neighbors: boolean } {
+): { logs: LogSource | undefined; podLogs: boolean; neighbors: boolean } {
   const suggested = suggestedPlaybook(detail);
   const { kind } = detail.summary.resourceRef;
+  const withLogs = !question.withoutLogs && !suggested?.withoutLogs;
   return {
-    logs: kind === 'Pod' && !question.withoutLogs && !suggested?.withoutLogs ? podLogs(detail) : undefined,
+    logs: kind === 'Pod' && withLogs ? podLogs(detail) : undefined,
+    podLogs: [...WORKLOADS, 'Job'].includes(kind) && withLogs,
     neighbors: MAPPED.includes(kind) && (question.neighbors ?? suggested?.neighbors ?? false),
   };
 }
