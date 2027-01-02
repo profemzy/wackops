@@ -267,6 +267,7 @@ export function HomeView({
       (scopedOverview?.daemonsetsDegraded ?? 0)
     : 0;
   const workloadsUnread = workloadsReadable ? scopedOverview?.workloadsUnread ?? [] : [];
+  const healthKnown = workloadsReadable && workloadsUnread.every((kind) => kind === 'CronJobs');
   const workloadsHealthy = Math.max(0, primaryWorkloadsTotal - workloadsDegraded);
 
   const nodesReadable = canRead(scopedOverview?.nodesState);
@@ -446,8 +447,7 @@ export function HomeView({
             {workloadsDegraded > 0 ? (
               <span className="kpi-callout warning">{workloadsDegraded} Degraded</span>
             ) : (
-              workloadsReadable &&
-              workloadsUnread.length === 0 && (
+              healthKnown && (
                 <span className="kpi-callout healthy">None Degraded</span>
               )
             )}
@@ -456,7 +456,10 @@ export function HomeView({
             {workloadsReadable && primaryWorkloadsTotal > 0 && (
               <>
                 {workloadsHealthy > 0 && (
-                  <div className="health-seg healthy" style={{ flex: workloadsHealthy }} />
+                  <div
+                    className={`health-seg ${healthKnown ? 'healthy' : 'info'}`}
+                    style={{ flex: workloadsHealthy }}
+                  />
                 )}
                 {workloadsDegraded > 0 && (
                   <div className="health-seg warning" style={{ flex: workloadsDegraded }} />

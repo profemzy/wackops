@@ -3088,6 +3088,7 @@ impl WackOpsEngine {
         let (statefulsets_total, statefulsets_degraded) = total_and_degraded(&sts_res);
         let (daemonsets_total, daemonsets_degraded) = total_and_degraded(&ds_res);
         let workloads_unread = [
+            ("Deployments", deps_res.state),
             ("StatefulSets", sts_res.state),
             ("DaemonSets", ds_res.state),
             ("CronJobs", cj_res.state),
@@ -5753,6 +5754,7 @@ mod tests {
         let scope = NamespaceScope::AllNamespaces;
         let home = engine.build_home_overview(&ctx, generation, &scope).await;
         assert!(home.incidents_unread.is_empty());
+        assert!(home.workloads_unread.is_empty());
 
         lost.lock().unwrap().push("/jobs");
         let jobs = engine
@@ -5763,6 +5765,17 @@ mod tests {
         assert_eq!(home.incidents_unread, ["Jobs"]);
         let lens = engine.get_incidents(&ctx, generation, &scope).await;
         assert_eq!(lens.data.unwrap().unread[0].resource, "Jobs");
+        assert!(home.workloads_unread.is_empty());
+
+        // Old workloads are still counted, but their health is not known
+        let workloads = ["/deployments", "/statefulsets", "/daemonsets", "/cronjobs"];
+        lost.lock().unwrap().extend(workloads);
+        let home = engine.build_home_overview(&ctx, generation, &scope).await;
+        assert_eq!(home.workloads_state, RequestState::Stale);
+        assert!(home.statefulsets_total.is_some());
+        let unread = ["Deployments", "StatefulSets", "DaemonSets", "CronJobs"];
+        assert_eq!(home.workloads_unread, unread);
+        lost.lock().unwrap().retain(|path| *path == "/jobs");
 
         // Cached Pods are still shown, but never as current
         lost.lock().unwrap().push("/pods");

@@ -524,7 +524,7 @@ export interface HomeOverview {
   daemonsetsTotal?: number | null;
   daemonsetsDegraded?: number | null;
   cronjobsTotal?: number | null;
-  /** Kinds other than Deployments whose latest read failed. */
+  /** Kinds of workloads whose latest read failed. */
   workloadsUnread?: string[];
   eventsState: RequestState;
   warningEvents: EventSummary[];

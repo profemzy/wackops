@@ -903,7 +903,7 @@ pub struct HomeOverview {
     pub daemonsets_degraded: Option<usize>,
     #[serde(default)]
     pub cronjobs_total: Option<usize>,
-    /// Kinds other than Deployments whose latest read failed.
+    /// Kinds of workloads whose latest read failed.
     #[serde(default)]
     pub workloads_unread: Vec<String>,
     pub events_state: RequestState,

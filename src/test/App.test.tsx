@@ -1521,8 +1521,9 @@ describe('WackOps UI truthfulness and safety invariants', () => {
       });
       setApiClientForTesting(base);
       const { unmount } = render(<App />);
-      await screen.findByText(/^Deploy: 1$/);
-      const card = screen.getByText(/^Deploy: 1$/).closest('button')!.textContent;
+      const deployments = await screen.findByText(/^Deploy: (1|--)$/);
+      await waitFor(() => expect(screen.queryByText('2 / 2')).toBeInTheDocument());
+      const card = deployments.closest('button')!.textContent;
       unmount();
       return card;
     };
@@ -1538,9 +1539,19 @@ describe('WackOps UI truthfulness and safety invariants', () => {
     });
     expect(unread).toContain('Could not read: StatefulSets');
     expect(unread).not.toContain('None Degraded');
+    const old = await show({ workloadsState: 'stale', workloadsUnread: ['Deployments'] });
+    expect(old).toContain('Could not read: Deployments');
+    expect(old).not.toContain('None Degraded');
+    // The health of CronJobs is never checked, so it does not matter here
+    const cron = await show({ cronjobsTotal: null, workloadsUnread: ['CronJobs'] });
+    expect(cron).toContain('None Degraded');
+    expect(cron).toContain('Could not read: CronJobs');
     const both = await show({ daemonsetsDegraded: 1, workloadsUnread: ['StatefulSets'] });
     expect(both).toContain('1 Degraded');
     expect(both).toContain('Could not read: StatefulSets');
+    const denied = await show({ workloadsState: 'unauthorized', workloadsTotal: null, statefulsetsDegraded: 1 });
+    expect(denied).toContain('--');
+    expect(denied).not.toMatch(/Degraded/);
   });
 
   it('shows found incidents on Home next to what could not be read', async () => {
