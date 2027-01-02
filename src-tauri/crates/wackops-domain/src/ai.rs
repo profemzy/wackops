@@ -509,6 +509,7 @@ pub struct PreparedPromptManifest {
     /// For the user's own screen. They are not part of what is sent.
     pub hidden_names: Vec<HiddenName>,
     pub user_prompt_redacted: String,
+    pub question_shortened: bool,
     pub attachments: Vec<PreparedAttachmentPreview>,
     pub total_bytes: usize,
     pub estimated_tokens: u32,

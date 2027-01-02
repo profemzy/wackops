@@ -3578,10 +3578,25 @@ dialog::backdrop {
 .ai-shortened > div {
   flex: 1 1 220px;
   min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .ai-shortened > svg {
   flex-shrink: 0;
+}
+
+.ai-missing-note {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+}
+
+.ai-missing-note > p {
+  flex: 1 1 220px;
+  min-width: 0;
+  margin: 0;
+  overflow-wrap: anywhere;
 }
 
 .ai-names-note {

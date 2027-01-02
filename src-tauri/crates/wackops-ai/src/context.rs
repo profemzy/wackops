@@ -72,33 +72,68 @@ pub fn strip_untrusted_control_chars(input: &str) -> String {
         .collect()
 }
 
-/// About how many tokens a model counts for `text`, rather too many than too few.
+/// About how many tokens a model counts for `text`.
 ///
 /// The length alone says little: numbers, dates and IDs take up to three times as many tokens as
-/// words. The weights were fitted to the tokenizers of OpenAI and Qwen with YAML, logs and prose.
+/// words. The weights were fitted to the tokenizers of OpenAI and Qwen, so that YAML, logs, JSON
+/// and prose get rather too many tokens than too few.
 pub fn estimate_tokens(text: &str) -> u32 {
-    let (mut digits, mut mixed, mut word_parts, mut marks, mut lines, mut other) =
-        (0, 0, 0, 0, 0, 0);
+    // In tenths of a token
+    let mut tenths: usize = 0;
     for word in text.split(|c: char| !c.is_ascii_alphanumeric()) {
-        let in_word = word.bytes().filter(u8::is_ascii_digit).count();
-        digits += in_word;
-        if in_word > 0 {
-            mixed += word.len() - in_word;
-        } else {
-            word_parts += word.len().div_ceil(6);
+        let digits = word.bytes().filter(u8::is_ascii_digit).count();
+        if digits > 0 {
+            tenths += 7 * digits + 8 * (word.len() - digits);
+            continue;
+        }
+        let parts = word
+            .as_bytes()
+            .chunk_by(|a, b| !(a.is_ascii_lowercase() && b.is_ascii_uppercase()));
+        for part in parts {
+            // Nothing that long is a word
+            tenths += if part.len() > 16 {
+                6 * part.len()
+            } else {
+                11 * part.len().div_ceil(6)
+            };
         }
     }
-    let mut after_mark = false;
-    for c in text.chars() {
-        let mark = c.is_ascii_punctuation();
-        marks += usize::from(mark && !after_mark);
-        lines += usize::from(c == '\n');
-        other += usize::from(!c.is_ascii());
-        after_mark = mark;
+    for marks in text.split(|c: char| !c.is_ascii_punctuation()) {
+        let first = marks.chars().next();
+        tenths += match first {
+            None => 0,
+            Some(mark) if marks.chars().all(|c| c == mark) => 10 + 10 * (marks.len() / 8),
+            Some(_) => 10 * marks.len().div_ceil(2),
+        };
     }
-    // In tenths of a token
-    let tenths = 7 * digits + 8 * mixed + 11 * word_parts + 8 * marks + 15 * lines + 15 * other;
+    for c in text.chars() {
+        tenths += match c {
+            '\n' => 12,
+            '\0'..='\x7f' => 0,
+            '\u{10000}'.. => 30,
+            _ => 15,
+        };
+    }
     u32::try_from(tenths.div_ceil(10)).unwrap_or(u32::MAX)
+}
+
+/// The start of `text` with at most `tokens` tokens, and whether something is missing.
+fn start_within(text: &str, tokens: u32) -> (String, bool) {
+    if estimate_tokens(text) <= tokens {
+        return (text.to_string(), false);
+    }
+    let (mut enough, mut too_much) = (0, text.len());
+    while too_much - enough > 16 {
+        let cut = enough.midpoint(too_much);
+        if estimate_tokens(&text[..text.floor_char_boundary(cut)]) <= tokens {
+            enough = cut;
+        } else {
+            too_much = cut;
+        }
+    }
+    let start = &text[..text.floor_char_boundary(enough)];
+    let note = "...[prompt truncated to fit context budget]";
+    (format!("{start}{note}"), true)
 }
 
 #[derive(Debug, Clone)]
@@ -451,7 +486,7 @@ pub fn build_staged_prompt(
     let clean_prompt = strip_untrusted_control_chars(user_prompt);
     let prompt_red = redact_text_with_stats(&clean_prompt, &opts, &mut pseudo);
     total_stats.merge(&prompt_red.stats);
-    let mut user_prompt_redacted = prompt_red.sanitized;
+    let question = prompt_red.sanitized;
 
     // Sort attachments by priority tier (P0 -> P4), preserving stable order inside each tier
     raw_attachments.sort_by_key(|a| a.priority);
@@ -459,18 +494,18 @@ pub fn build_staged_prompt(
     let token_budget = settings
         .max_context_tokens
         .clamp(MIN_CONTEXT_TOKENS, MAX_CONTEXT_TOKENS);
-    let max_prompt_bytes = (token_budget as usize * 3 / 2).min(16 * 1024);
-    if user_prompt_redacted.len() > max_prompt_bytes {
-        let mut cut = max_prompt_bytes;
-        while cut > 0 && !user_prompt_redacted.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        user_prompt_redacted.truncate(cut);
-        user_prompt_redacted.push_str("...[prompt truncated to fit context budget]");
-    }
-
     let nonce = Uuid::new_v4().simple().to_string();
     let system_prompt = build_system_prompt(task_kind, &nonce);
+    let system_tokens = estimate_tokens(&system_prompt);
+
+    // The evidence gets at least as much room as the question
+    let question_within = |budget: u32| {
+        start_within(
+            &question,
+            (budget.saturating_sub(system_tokens) / 2).max(256),
+        )
+    };
+    let (user_prompt_redacted, question_shortened) = question_within(token_budget);
     let mut previews = Vec::with_capacity(raw_attachments.len());
     let mut citation_index = CitationIndex::default();
     let mut total_bytes = user_prompt_redacted.len();
@@ -525,23 +560,24 @@ pub fn build_staged_prompt(
             sanitize_tag_attr(&att.label),
         )
     };
-    let conversation_limit = token_budget as usize / 2;
-    let evidence: Vec<_> = sanitized
-        .iter()
-        .map(|(att, text, _, included)| Evidence {
-            text,
-            included: *included,
-            is_logs: att.kind == "logs",
-            tags: section(att, "").len() + BETWEEN_SECTIONS.len(),
-            // Earlier answers leave most of the room for the evidence
-            limit: if att.kind == "conversation" {
-                conversation_limit
-            } else {
-                usize::MAX
-            },
-        })
-        .collect();
-    let message = |fitted: &[Fitted]| {
+    let evidence_within = |budget: u32| -> Vec<_> {
+        sanitized
+            .iter()
+            .map(|(att, text, _, included)| Evidence {
+                text,
+                included: *included,
+                is_logs: att.kind == "logs",
+                tags: section(att, "").len() + BETWEEN_SECTIONS.len(),
+                // Earlier answers leave most of the room for the evidence
+                limit: if att.kind == "conversation" {
+                    budget as usize / 2
+                } else {
+                    usize::MAX
+                },
+            })
+            .collect()
+    };
+    let message = |question: &str, fitted: &[Fitted]| {
         let parts = || sanitized.iter().zip(fitted);
         let continues = parts().any(|((att, ..), fit)| att.kind == "conversation" && fit.included);
         let omitted: Vec<_> = parts()
@@ -555,7 +591,7 @@ pub fn build_staged_prompt(
         format!(
             "Task: {}\nOperator request: {}{}{}\n\nAttached redacted cluster evidence:\n\n{}",
             task_kind.label(),
-            user_prompt_redacted,
+            question,
             if continues {
                 "\nThis follows up on the attached conversation with your earlier answers. Do not repeat them. All other evidence is newer or still valid, and counts more: if it differs, say what changed."
             } else {
@@ -576,30 +612,40 @@ pub fn build_staged_prompt(
             }
         )
     };
-    let tokens_of = |message: &str| estimate_tokens(&system_prompt) + estimate_tokens(message);
+    let tokens_of = |message: &str| system_tokens + estimate_tokens(message);
 
-    let whole: Vec<_> = evidence.iter().map(Evidence::whole).collect();
-    let tokens_for_all = tokens_of(&message(&whole));
+    let evidence = evidence_within(token_budget);
     let fitted = fit_evidence(&evidence, token_budget, |fitted| {
-        tokens_of(&message(fitted))
+        tokens_of(&message(&user_prompt_redacted, fitted))
     });
-    let shortened = fitted
-        .iter()
-        .zip(&evidence)
-        .any(|(fit, item)| item.included && (fit.truncated || !fit.included));
-    let roomier_limit = shortened
-        .then(|| {
-            let conversation = evidence
-                .iter()
-                .filter(|e| e.included && e.limit < usize::MAX);
-            let for_conversation = conversation.map(|e| e.text.len() * 2).max().unwrap_or(0);
-            (tokens_for_all.max(for_conversation as u32))
-                .next_multiple_of(1024)
-                .min(MAX_CONTEXT_TOKENS)
-        })
-        .filter(|limit| *limit > token_budget);
-    let user_message = message(&fitted);
+    let user_message = message(&user_prompt_redacted, &fitted);
     let estimated_tokens = tokens_of(&user_message);
+    let is_short =
+        |(fit, item): (&Fitted, &Evidence)| item.included && (fit.truncated || !fit.included);
+    let roomier_limit = (question_shortened
+        || estimated_tokens > token_budget
+        || fitted.iter().zip(&evidence).any(is_short))
+    .then(|| {
+        let (question, _) = question_within(MAX_CONTEXT_TOKENS);
+        let evidence = evidence_within(MAX_CONTEXT_TOKENS);
+        let all = share_room(&evidence, HARD_MAX_CONTEXT_BYTES);
+        let conversations = evidence
+            .iter()
+            .filter(|e| e.included && e.limit < usize::MAX);
+        let needed = conversations
+            .map(|e| e.text.len() as u32 * 2)
+            .chain([
+                tokens_of(&message(&question, &all)),
+                estimate_tokens(&question) * 2 + system_tokens,
+            ])
+            .max()
+            .unwrap_or(0);
+        // The random tags change the estimate a little each time
+        (needed + needed / 50)
+            .next_multiple_of(1024)
+            .min(MAX_CONTEXT_TOKENS)
+    })
+    .filter(|limit| *limit > token_budget);
 
     for ((mut att, _, att_stats, wanted), fit) in sanitized.into_iter().zip(fitted) {
         att.log_seqs.retain(|seq| *seq >= fit.first_log_line);
@@ -661,6 +707,7 @@ pub fn build_staged_prompt(
         scrub_network_and_pii,
         hidden_names,
         user_prompt_redacted,
+        question_shortened,
         attachments: previews,
         total_bytes,
         estimated_tokens,
@@ -1524,12 +1571,85 @@ mod tests {
                 "The Deployment waits for a GPU, because another Pod in the namespace holds all of them.\n",
                 18,
             ),
+            (
+                r#"{"log": "{\"level\": \"warn\", \"msg\": \"retry\", \"err\": \"dial tcp: timeout\"}"}
+"#,
+                27,
+            ),
+            ("| api-0 | yes | 5d |\n| db | no | 2h |\n", 20),
+            (r#"{"a":true,"b":null,"c":[],"d":{"e":"f"}},"#, 18),
+            ("🚀 deploy ✅ ok\n", 8),
+            (
+                "  hash: qzkxwvjhgtrbnmpldfsyucieaoqwrtzxplkjhgvbnmdfqq\n",
+                29,
+            ),
         ] {
             let estimate = estimate_tokens(&line.repeat(20));
             let share = f64::from(estimate) / f64::from(counted * 20);
             assert!((0.95..1.45).contains(&share), "{share:.2}: {line}");
         }
         assert_eq!(estimate_tokens(""), 0);
+    }
+
+    #[test]
+    fn a_long_question_is_cut_openly_and_counts_for_the_offered_limit() {
+        let log = "2026-12-30T19:00:02Z ERROR: connection to 10.42.0.17:5432 refused\n";
+        let yaml = |lines: usize| ContextAttachmentInput {
+            kind: "yaml".into(),
+            raw_text: "  imagePullPolicy: IfNotPresent\n".repeat(lines),
+            ..log_attachment(0, 0)
+        };
+        for (question, lines) in [
+            (log.repeat(160), 300),
+            (log.repeat(160), 0),
+            ("Why does it restart? ".repeat(900), 300),
+            ("Почему он перезапускается? ".repeat(200), 20),
+        ] {
+            let ask =
+                |limit| staged_asking(&question, limit, false, &[], vec![yaml(lines)]).manifest;
+            let tight = ask(8192);
+            assert!(tight.question_shortened && tight.estimated_tokens <= 8192);
+            let limit = tight.roomier_limit.unwrap();
+            let roomy = ask(limit);
+            assert!(!roomy.question_shortened && !roomy.attachments[0].truncated);
+            assert_eq!(roomy.user_prompt_redacted, question);
+            assert!(roomy.estimated_tokens <= limit && roomy.roomier_limit.is_none());
+        }
+        let short = staged_asking("Why?", 8192, false, &[], vec![yaml(5)]).manifest;
+        assert!(!short.question_shortened && short.roomier_limit.is_none());
+    }
+
+    #[test]
+    fn offers_no_limit_that_would_change_nothing() {
+        let of = |line: &str, bytes: usize| ContextAttachmentInput {
+            kind: "yaml".into(),
+            raw_text: line.repeat(bytes / line.len()),
+            ..log_attachment(0, 0)
+        };
+        // More bytes than are ever sent, in few tokens
+        let indented = format!("{}name: web\n", " ".repeat(100));
+        for evidence in [of(&indented, 200_000), of(&"-".repeat(200), 255_000)] {
+            let ask = |limit| staged(limit, vec![evidence.clone()]).manifest;
+            let limit = ask(4096).roomier_limit.unwrap();
+            assert_eq!(ask(limit).roomier_limit, None);
+            // Nor one that is larger than needed
+            let sent = ask(limit).estimated_tokens;
+            assert!(sent <= limit && limit - sent < 1500, "{limit}: {sent}");
+        }
+    }
+
+    #[test]
+    fn the_limit_stays_within_what_is_supported() {
+        let of = |limit| staged(limit, vec![log_attachment(300, 100)]).manifest;
+        assert_eq!(of(10).max_context_tokens, 1024);
+        assert_eq!(of(1_000_000).max_context_tokens, 32768);
+        // The instructions alone need more than that, but some evidence still goes out
+        let smallest = of(1024);
+        assert!((1000..1600).contains(&smallest.attachments[0].bytes));
+        assert!(smallest.estimated_tokens > 1024 && smallest.roomier_limit.is_some());
+        for att in of(8192).attachments {
+            assert_eq!(att.estimated_tokens, estimate_tokens(&att.redacted_preview));
+        }
     }
 
     #[test]
@@ -1701,7 +1821,7 @@ mod tests {
     }
 
     fn log_attachment(lines: u64, width: usize) -> ContextAttachmentInput {
-        let text = "x".repeat(width);
+        let text: String = "waits ".chars().cycle().take(width).collect();
         let pairs: Vec<(u64, &str)> = (1..=lines)
             .map(|seq| {
                 (
@@ -2019,7 +2139,7 @@ mod tests {
                 .starts_with("Pod logs: default/api-0\n")
         );
         assert!(logs.redacted_preview.contains("older log lines omitted"));
-        assert!(logs.redacted_preview.contains("\n[L400] x"));
+        assert!(logs.redacted_preview.contains("\n[L400] waits"));
         assert!(!logs.redacted_preview.contains("[L1] "));
         // A line that was not sent cannot be cited
         for seq in 1..=400 {
@@ -2034,7 +2154,7 @@ mod tests {
         // One line that is too long by itself keeps its start
         let bundle = staged_logs(2, 200_000);
         let logs = &bundle.manifest.attachments[0];
-        assert!(logs.redacted_preview.contains("\n[L2] x"));
+        assert!(logs.redacted_preview.contains("\n[L2] waits"));
         assert!(bundle.manifest.estimated_tokens <= 8192);
 
         let bundle = staged_logs(3, 10);

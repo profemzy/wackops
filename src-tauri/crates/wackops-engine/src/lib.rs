@@ -5494,9 +5494,12 @@ mod tests {
         );
         assert_eq!(within(None, &[]).await.max_context_tokens, 8192);
         // What the user switched off is not missing
-        let without = within(Some(1024), &[tight.attachments[0].id.clone()]).await;
+        let without = within(Some(2048), &[tight.attachments[0].id.clone()]).await;
         let off = &without.attachments[0];
         assert!(!off.included && !off.left_out && without.roomier_limit.is_none());
+        let just_enough = without.estimated_tokens + 20;
+        let without = within(Some(just_enough), &[tight.attachments[0].id.clone()]).await;
+        assert_eq!(without.roomier_limit, None);
 
         // It also learns how a container's previous run ended, and that logs are only a part
         assert!(

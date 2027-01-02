@@ -1609,6 +1609,8 @@ export function ResourceInspector({
                     question={aiSession.state.question}
                     names={aiSession.names}
                     missing={missingEvidence(aiSession.state.manifest)}
+                    roomierLimit={aiSession.state.manifest?.roomierLimit}
+                    onRaiseLimit={(limit) => void aiSession.raiseLimit(limit)}
                     modelLabel={aiSession.state.manifest?.model}
                     endpointHost={aiSession.state.manifest?.endpointHost}
                     streaming={aiSession.state.streaming}

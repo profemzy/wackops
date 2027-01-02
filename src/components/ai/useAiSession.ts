@@ -420,9 +420,11 @@ export function useAiSession(contextId: ContextId | null, generation: Generation
     async (maxContextTokens: number) => {
       const prevReq = lastRequestRef.current;
       if (!prevReq) return;
+      // Below an answer, this asks again. In the review, the user still sends it.
+      const { manifest, manifestConsumed } = stateRef.current;
       await prepare(
         { ...prevReq, generation: activeGenRef.current, maxContextTokens },
-        { mode: 'same', autoSend: false },
+        { mode: 'same', autoSend: manifestConsumed && manifest?.egressPolicy !== 'ask' },
       );
     },
     [prepare],

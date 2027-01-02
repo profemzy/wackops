@@ -1234,15 +1234,18 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
     expect(sent).toHaveLength(3);
   });
 
-  it.each(['Access', 'Incident Lens'])('says on the button of %s that a review comes first', async (page) => {
+  it.each(['Access', 'Incident Lens'])('reviews the context in %s before each answer', async (page) => {
+    const limits: unknown[] = [];
     const base = buildMinimalMockApi({});
     base.prepareAiPrompt = async (req) =>
       ({
         ...req,
+        question: limits.push(req.maxContextTokens),
+        roomierLimit: 12288,
         manifestId: 'm',
         egressPolicy: 'ask',
         endpointHost: 'h',
-        attachments: [],
+        attachments: [{ id: 'a', label: 'Roles', included: true, truncated: true }],
         warnings: [],
         redactionStats: {},
         estimatedTokens: 1,
@@ -1277,9 +1280,15 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
       render(<IncidentLensView {...shared} scope={{ kind: 'allNamespaces' }} />);
     }
     fireEvent.click(await screen.findByRole('button', { name: /^(Who can do what in shop\?|Check Cluster)$/ }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Allow 12,288 tokens' }));
+    await waitFor(() => expect(limits).toEqual([undefined, 12288]));
     fireEvent.click(await screen.findByRole('button', { name: 'Send to h' }));
     await screen.findByText('All good.');
     expect(screen.getByRole('button', { name: 'Review and ask again' })).toBeInTheDocument();
+    expect(screen.getByText('The AI did not see everything. Shortened: Roles.')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Review and ask again with up to 12,288 tokens' }));
+    expect(await screen.findByRole('button', { name: 'Send to h' })).toBeEnabled();
+    expect(screen.queryByText('All good.')).not.toBeInTheDocument();
   });
 
   it('keeps the Helm answer when the namespace changes, but not a release that is gone', async () => {
@@ -1310,7 +1319,7 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
         manifestId: 'm',
         egressPolicy: 'ask',
         endpointHost: 'h',
-        attachments: [],
+        attachments: [{ id: 'd', label: 'Diff', included: true, truncated: true }],
         warnings: [],
         redactionStats: {},
         estimatedTokens: 1,
@@ -1348,6 +1357,7 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
     await act(async () => prepared!());
     fireEvent.click(await screen.findByRole('button', { name: 'Send to h' }));
     await screen.findByText('It changes the image.');
+    expect(screen.getByText('The AI did not see everything. Shortened: Diff.')).toBeInTheDocument();
 
     rerender(view(2, { kind: 'single', namespace: 'shop' }));
     await waitFor(() => expect(screen.queryByText('billing')).not.toBeInTheDocument());
@@ -1595,6 +1605,45 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
     expect(sent[2]).toEqual(sent[1]);
   });
 
+  it('explains the limit before sending, and lets the user leave out what does not fit', () => {
+    const manifest = {
+      egressPolicy: 'ask',
+      endpointHost: 'h',
+      attachments: [{ id: 'm', label: 'Map', included: false, leftOut: true }],
+      warnings: [],
+      estimatedTokens: 1900,
+      maxContextTokens: 2048,
+      roomierLimit: 3072,
+      redactionStats: {},
+    } as unknown as PreparedPromptManifest;
+    const onToggle = vi.fn();
+    const onRaise = vi.fn();
+    const view = (m: PreparedPromptManifest, preparing = false) => (
+      <AiContextManifest manifest={m} preparing={preparing} onToggleAttachment={onToggle} onToggleScrubPii={() => {}} onRaiseLimit={onRaise} onSend={() => {}} />
+    );
+    const { rerender } = render(view(manifest));
+    const send = screen.getByRole('button', { name: 'Send to h' });
+    expect(send).toHaveAccessibleDescription(/not see everything within 2,048 tokens.*Left out: Map\..*model must support/);
+    const map = screen.getByRole('checkbox', { name: /Map/ });
+    expect(map).toBeChecked();
+    fireEvent.click(map);
+    expect(onToggle).toHaveBeenCalledWith('m', false);
+    fireEvent.click(screen.getByRole('button', { name: 'Allow 3,072 tokens' }));
+    expect(onRaise).toHaveBeenCalledWith(3072);
+    expect(screen.getByRole('button', { name: /Context to send/ })).toHaveFocus();
+    rerender(view(manifest, true));
+    expect(screen.getByRole('button', { name: 'Allow 3,072 tokens' })).toBeDisabled();
+
+    rerender(view({ ...manifest, roomierLimit: null }));
+    expect(screen.getByText(/the most that WackOps sends at once/)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^Allow/ })).not.toBeInTheDocument();
+
+    rerender(view({ ...manifest, attachments: [], estimatedTokens: 2100 }));
+    expect(screen.getByText('This is more than the limit of 2,048 tokens.')).toBeInTheDocument();
+    rerender(view({ ...manifest, attachments: [] }));
+    expect(send).not.toHaveAccessibleDescription();
+  });
+
   it('says before sending which names and addresses the AI server will see', () => {
     const manifest = {
       egressPolicy: 'ask',
@@ -1656,6 +1705,7 @@ describe('Optional AI Integration security & UX invariants (ADR 0003)', () => {
       isProductionContext: false,
       scrubNetworkAndPii: false,
       userPromptRedacted: 'Explain',
+      questionShortened: false,
       hiddenNames: [],
       attachments: [],
       totalBytes: 100,

@@ -1166,6 +1166,7 @@ export interface PreparedPromptManifest {
   scrubNetworkAndPii: boolean;
   hiddenNames: HiddenName[];
   userPromptRedacted: string;
+  questionShortened: boolean;
   attachments: PreparedAttachmentPreview[];
   totalBytes: number;
   estimatedTokens: number;
@@ -1181,7 +1182,9 @@ export interface PreparedPromptManifest {
 export function missingEvidence(manifest: PreparedPromptManifest | null): string | null {
   const labels = (of: (a: PreparedAttachmentPreview) => boolean) =>
     manifest?.attachments?.filter(of).map((a) => a.label).join(', ');
-  const shortened = labels((a) => a.included && a.truncated);
+  const shortened = [manifest?.questionShortened && 'your question', labels((a) => a.truncated)]
+    .filter(Boolean)
+    .join(', ');
   const leftOut = labels((a) => a.leftOut);
   return [shortened && `Shortened: ${shortened}.`, leftOut && `Left out: ${leftOut}.`].filter(Boolean).join(' ') || null;
 }

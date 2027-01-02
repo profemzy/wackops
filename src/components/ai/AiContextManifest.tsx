@@ -1,4 +1,4 @@
-import { useId, useState } from 'react';
+import { useId, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ChevronDown,
@@ -39,6 +39,8 @@ export function AiContextManifest({
   const [expanded, setExpanded] = useState(manifest.egressPolicy === 'ask');
   const [previewId, setPreviewId] = useState<string | null>(null);
   const maskingNoteId = useId();
+  const limitNoteId = useId();
+  const toggleRef = useRef<HTMLButtonElement>(null);
 
   const isLocal = manifest.endpointClass === 'loopback' || manifest.endpointClass === 'privateNetwork';
   const redactionCount = totalRedactions(manifest.redactionStats);
@@ -48,12 +50,14 @@ export function AiContextManifest({
     Math.round((manifest.estimatedTokens / Math.max(1, manifest.maxContextTokens)) * 100),
   );
   const missing = missingEvidence(manifest);
+  const isOverLimit = manifest.estimatedTokens > manifest.maxContextTokens;
   const activePreview = manifest.attachments.find((a) => a.id === previewId) ?? null;
 
   return (
     <section className="ai-manifest-bar" aria-label="AI context egress manifest">
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
         <button
+          ref={toggleRef}
           type="button"
           className="btn btn-quiet"
           style={{ padding: '2px 4px', minHeight: 24, fontWeight: 600, fontSize: '0.8rem', color: 'var(--wackops-ai-text)' }}
@@ -134,7 +138,8 @@ export function AiContextManifest({
                   display: 'flex',
                   alignItems: 'center',
                   justifyContent: 'space-between',
-                  gap: 8,
+                  flexWrap: 'wrap',
+                  gap: '2px 8px',
                   padding: '5px 8px',
                   borderRadius: 5,
                   background: 'var(--wackops-bg-surface)',
@@ -142,10 +147,10 @@ export function AiContextManifest({
                   fontSize: '0.78rem',
                 }}
               >
-                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0, flex: 1 }}>
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0, flex: '1 1 180px' }}>
                   <input
                     type="checkbox"
-                    checked={att.included}
+                    checked={att.included || att.leftOut}
                     onChange={(e) => onToggleAttachment(att.id, e.target.checked)}
                   />
                   <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
@@ -187,20 +192,29 @@ export function AiContextManifest({
         </div>
       )}
 
-      {missing && (
-        <div className="state-banner warning ai-shortened" role="status">
+      {(missing || isOverLimit) && (
+        <div className="state-banner warning ai-shortened">
           <AlertTriangle size={14} aria-hidden="true" />
-          <div>
-            <strong>The AI will not see everything within {manifest.maxContextTokens.toLocaleString()} tokens.</strong>{' '}
-            {missing}
+          <div id={limitNoteId}>
+            <strong>
+              {!missing
+                ? `This is more than the limit of ${manifest.maxContextTokens.toLocaleString()} tokens.`
+                : manifest.roomierLimit
+                  ? `The AI will not see everything within ${manifest.maxContextTokens.toLocaleString()} tokens.`
+                  : 'The AI will not see everything, because this is the most that WackOps sends at once.'}
+            </strong>{' '}
+            {missing} {manifest.roomierLimit && 'A larger limit holds for this conversation. The model must support it.'}
           </div>
           {manifest.roomierLimit && (
             <button
               type="button"
               className="btn"
               disabled={preparing}
-              title="For this conversation only. The model must support it, and a larger context takes longer."
-              onClick={() => onRaiseLimit(manifest.roomierLimit!)}
+              onClick={() => {
+                // This button goes away
+                toggleRef.current?.focus();
+                onRaiseLimit(manifest.roomierLimit!);
+              }}
             >
               Allow {manifest.roomierLimit.toLocaleString()} tokens
             </button>
@@ -218,6 +232,7 @@ export function AiContextManifest({
           type="button"
           className="btn btn-ai"
           disabled={preparing}
+          aria-describedby={missing || isOverLimit ? limitNoteId : undefined}
           onClick={onSend}
         >
           <Send size={13} aria-hidden="true" />
