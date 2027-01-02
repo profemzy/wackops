@@ -896,9 +896,16 @@ pub struct HomeOverview {
     #[serde(default)]
     pub statefulsets_total: Option<usize>,
     #[serde(default)]
+    pub statefulsets_degraded: Option<usize>,
+    #[serde(default)]
     pub daemonsets_total: Option<usize>,
     #[serde(default)]
+    pub daemonsets_degraded: Option<usize>,
+    #[serde(default)]
     pub cronjobs_total: Option<usize>,
+    /// Kinds of workloads whose latest read failed.
+    #[serde(default)]
+    pub workloads_unread: Vec<String>,
     pub events_state: RequestState,
     pub warning_events: Vec<EventSummary>,
     pub recent_activity: Vec<ActivityEntry>,

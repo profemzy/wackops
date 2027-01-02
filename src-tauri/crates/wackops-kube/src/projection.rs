@@ -579,7 +579,11 @@ pub fn project_dynamic_object(
             } else if ready == 0 {
                 status_label = "Unavailable".to_string();
                 health = HealthStatus::Danger;
-            } else if ready < desired || available < desired || updated < desired || gen_lag {
+            } else if ready < desired
+                || available < desired
+                || updated < updates_wanted(data, desired)
+                || gen_lag
+            {
                 status_label = "Progressing".to_string();
                 health = HealthStatus::Warning;
             } else {
@@ -602,7 +606,10 @@ pub fn project_dynamic_object(
             if desired == 0 {
                 status_label = "0 scheduled".into();
                 health = HealthStatus::Info;
-            } else if ready >= desired && available >= desired && updated >= desired {
+            } else if ready >= desired
+                && available >= desired
+                && updated >= updates_wanted(data, desired)
+            {
                 status_label = "Healthy".into();
                 health = HealthStatus::Healthy;
             } else if ready == 0 {
@@ -1549,6 +1556,15 @@ pub(crate) fn str_at<'a>(val: &'a Value, path: &[&str]) -> Option<&'a str> {
     curr.as_str()
 }
 
+/// How many Pods get the newest template without somebody's help.
+fn updates_wanted(workload: &Value, desired: i32) -> i32 {
+    if str_at(workload, &["spec", "updateStrategy", "type"]) == Some("OnDelete") {
+        return 0;
+    }
+    let partition = &["spec", "updateStrategy", "rollingUpdate", "partition"];
+    desired - i32_at(workload, partition).unwrap_or(0)
+}
+
 fn i32_at(val: &Value, path: &[&str]) -> Option<i32> {
     let mut curr = val;
     for p in path {
@@ -1801,6 +1817,37 @@ mod tests {
         assert!(detail.yaml.contains("apiVersion: apps/v1"));
         assert!(detail.yaml.contains("kind: Deployment"));
         assert!(!detail.metrics_note.is_empty());
+    }
+
+    #[test]
+    fn an_update_that_is_held_back_on_purpose_is_healthy() {
+        let label = |kind: &str, strategy: serde_json::Value, updated: i32, ready: i32| {
+            let object = dyn_obj_without_types(json!({
+                "metadata": { "name": "driver", "namespace": "gpu", "uid": "w" },
+                "spec": { "replicas": 3, "updateStrategy": strategy },
+                "status": {
+                    "readyReplicas": ready, "availableReplicas": ready, "updatedReplicas": updated,
+                    "desiredNumberScheduled": 3, "numberReady": ready, "numberAvailable": ready,
+                    "updatedNumberScheduled": updated
+                }
+            }));
+            let plural = format!("{}s", kind.to_lowercase());
+            let context = ContextId::new("live");
+            project_dynamic_object(&context, "apps/v1", kind, &plural, &object).status_label
+        };
+        let on_delete = json!({ "type": "OnDelete" });
+        let rolling = json!({ "type": "RollingUpdate" });
+        let partition =
+            |n: i32| json!({ "type": "RollingUpdate", "rollingUpdate": { "partition": n } });
+        for kind in ["StatefulSet", "DaemonSet"] {
+            assert_eq!(label(kind, on_delete.clone(), 1, 3), "Healthy");
+            assert_eq!(label(kind, on_delete.clone(), 1, 2), "Progressing");
+            assert_eq!(label(kind, rolling.clone(), 1, 3), "Progressing");
+            assert_eq!(label(kind, rolling.clone(), 3, 3), "Healthy");
+        }
+        assert_eq!(label("StatefulSet", partition(2), 1, 3), "Healthy");
+        assert_eq!(label("StatefulSet", partition(1), 1, 3), "Progressing");
+        assert_eq!(label("StatefulSet", partition(9), 0, 3), "Healthy");
     }
 
     #[test]

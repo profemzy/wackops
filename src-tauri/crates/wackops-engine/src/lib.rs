@@ -3073,31 +3073,30 @@ impl WackOpsEngine {
             (None, None, None, None, None)
         };
 
-        let (workloads_total, workloads_degraded) = if deps_res.state.allows_numeric_count() {
-            let list = deps_res.data.as_deref().unwrap_or(&[]);
-            (
-                Some(list.len()),
-                Some(
-                    list.iter()
-                        .filter(|d| {
-                            d.health != wackops_domain::HealthStatus::Healthy
-                                && d.replicas_desired.unwrap_or(0) > 0
-                        })
-                        .count(),
-                ),
-            )
-        } else {
-            (None, None)
+        let total_and_degraded = |read: &ScopedResponse<Vec<ResourceSummary>>| {
+            if !read.state.allows_numeric_count() {
+                return (None, None);
+            }
+            let list = read.data.as_deref().unwrap_or(&[]);
+            let degraded = list.iter().filter(|w| {
+                w.health != wackops_domain::HealthStatus::Healthy
+                    && w.replicas_desired.unwrap_or(0) > 0
+            });
+            (Some(list.len()), Some(degraded.count()))
         };
-
-        let statefulsets_total = sts_res
-            .state
-            .allows_numeric_count()
-            .then(|| sts_res.data.as_deref().map_or(0, |v| v.len()));
-        let daemonsets_total = ds_res
-            .state
-            .allows_numeric_count()
-            .then(|| ds_res.data.as_deref().map_or(0, |v| v.len()));
+        let (workloads_total, workloads_degraded) = total_and_degraded(&deps_res);
+        let (statefulsets_total, statefulsets_degraded) = total_and_degraded(&sts_res);
+        let (daemonsets_total, daemonsets_degraded) = total_and_degraded(&ds_res);
+        let workloads_unread = [
+            ("Deployments", deps_res.state),
+            ("StatefulSets", sts_res.state),
+            ("DaemonSets", ds_res.state),
+            ("CronJobs", cj_res.state),
+        ]
+        .into_iter()
+        .filter(|(_, state)| !is_current(*state))
+        .map(|(kind, _)| kind.to_string())
+        .collect();
         let cronjobs_total = cj_res
             .state
             .allows_numeric_count()
@@ -3268,8 +3267,11 @@ impl WackOpsEngine {
             workloads_degraded,
             primary_workloads_total,
             statefulsets_total,
+            statefulsets_degraded,
             daemonsets_total,
+            daemonsets_degraded,
             cronjobs_total,
+            workloads_unread,
             events_state,
             warning_events,
             recent_activity,
@@ -5757,6 +5759,7 @@ mod tests {
         let scope = NamespaceScope::AllNamespaces;
         let home = engine.build_home_overview(&ctx, generation, &scope).await;
         assert!(home.incidents_unread.is_empty());
+        assert!(home.workloads_unread.is_empty());
 
         lost.lock().unwrap().push("/jobs");
         let jobs = engine
@@ -5767,6 +5770,17 @@ mod tests {
         assert_eq!(home.incidents_unread, ["Jobs"]);
         let lens = engine.get_incidents(&ctx, generation, &scope).await;
         assert_eq!(lens.data.unwrap().unread[0].resource, "Jobs");
+        assert!(home.workloads_unread.is_empty());
+
+        // Old workloads are still counted, but their health is not known
+        let workloads = ["/deployments", "/statefulsets", "/daemonsets", "/cronjobs"];
+        lost.lock().unwrap().extend(workloads);
+        let home = engine.build_home_overview(&ctx, generation, &scope).await;
+        assert_eq!(home.workloads_state, RequestState::Stale);
+        assert!(home.statefulsets_total.is_some());
+        let unread = ["Deployments", "StatefulSets", "DaemonSets", "CronJobs"];
+        assert_eq!(home.workloads_unread, unread);
+        lost.lock().unwrap().retain(|path| *path == "/jobs");
 
         // Cached Pods are still shown, but never as current
         lost.lock().unwrap().push("/pods");

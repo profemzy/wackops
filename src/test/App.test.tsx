@@ -1550,6 +1550,55 @@ describe('WackOps UI truthfulness and safety invariants', () => {
     });
   });
 
+  it('never calls workloads ready on Home if some are not, or could not be read', async () => {
+    const show = async (changes: Partial<HomeOverview>) => {
+      const base = buildMockApi({ offline: false });
+      const { getHomeOverview } = base;
+      base.getHomeOverview = async (...args) => ({
+        ...(await getHomeOverview(...args)),
+        primaryWorkloadsTotal: 6,
+        statefulsetsTotal: 3,
+        statefulsetsDegraded: 0,
+        daemonsetsTotal: 2,
+        daemonsetsDegraded: 0,
+        cronjobsTotal: 0,
+        ...changes,
+      });
+      setApiClientForTesting(base);
+      const { unmount } = render(<App />);
+      const deployments = await screen.findByText(/^Deploy: (1|--)$/);
+      await waitFor(() => expect(screen.queryByText('2 / 2')).toBeInTheDocument());
+      const card = deployments.closest('button')!.textContent;
+      unmount();
+      return card;
+    };
+
+    expect(await show({})).toContain('None Degraded');
+    const broken = await show({ statefulsetsDegraded: 1, daemonsetsDegraded: 2 });
+    expect(broken).toContain('3 Degraded');
+    expect(broken).not.toContain('None Degraded');
+    const unread = await show({
+      statefulsetsTotal: null,
+      statefulsetsDegraded: null,
+      workloadsUnread: ['StatefulSets'],
+    });
+    expect(unread).toContain('Could not read: StatefulSets');
+    expect(unread).not.toContain('None Degraded');
+    const old = await show({ workloadsState: 'stale', workloadsUnread: ['Deployments'] });
+    expect(old).toContain('Could not read: Deployments');
+    expect(old).not.toContain('None Degraded');
+    // The health of CronJobs is never checked, so it does not matter here
+    const cron = await show({ cronjobsTotal: null, workloadsUnread: ['CronJobs'] });
+    expect(cron).toContain('None Degraded');
+    expect(cron).toContain('Could not read: CronJobs');
+    const both = await show({ daemonsetsDegraded: 1, workloadsUnread: ['StatefulSets'] });
+    expect(both).toContain('1 Degraded');
+    expect(both).toContain('Could not read: StatefulSets');
+    const denied = await show({ workloadsState: 'unauthorized', workloadsTotal: null, statefulsetsDegraded: 1 });
+    expect(denied).toContain('--');
+    expect(denied).not.toMatch(/Degraded/);
+  });
+
   it('shows found incidents on Home next to what could not be read', async () => {
     const base = buildMockApi({ offline: false });
     const { getHomeOverview } = base;

@@ -1493,6 +1493,19 @@ fn overview_text(overview: &HomeOverview, scope: &NamespaceScope) -> String {
         RequestState::Stale => format!("{name}: {text} (old, the latest read failed)"),
         _ => format!("{name}: could not be read"),
     };
+    let other = |name: &str, total: Option<usize>, degraded: Option<usize>| {
+        let unread = overview.workloads_unread.iter().any(|kind| kind == name);
+        let state = match total {
+            None => RequestState::Error,
+            Some(_) if unread => RequestState::Stale,
+            Some(_) => RequestState::Live,
+        };
+        let text = match degraded {
+            Some(degraded) => format!("{degraded} of {} degraded", count(total)),
+            None => format!("{}, their health was not checked", count(total)),
+        };
+        read(name, state, text)
+    };
     let mut lines = vec![
         format!("Scope: {}", scope.label()),
         format!(
@@ -1529,12 +1542,17 @@ fn overview_text(overview: &HomeOverview, scope: &NamespaceScope) -> String {
                 count(overview.workloads_total)
             ),
         ),
-        format!(
-            "Number of other workloads, without their health: StatefulSets {}, DaemonSets {}, CronJobs {}",
-            count(overview.statefulsets_total),
-            count(overview.daemonsets_total),
-            count(overview.cronjobs_total)
+        other(
+            "StatefulSets",
+            overview.statefulsets_total,
+            overview.statefulsets_degraded,
         ),
+        other(
+            "DaemonSets",
+            overview.daemonsets_total,
+            overview.daemonsets_degraded,
+        ),
+        other("CronJobs", overview.cronjobs_total, None),
     ];
     if let Some(gpus) = &overview.gpus {
         let amount = |n: Option<i64>| n.map_or("unknown".into(), |n| n.to_string());
@@ -1631,7 +1649,8 @@ mod tests {
             "nodesState": "unauthorized", "nodesTotal": 0, "nodesReady": 0,
             "podsState": "live", "podsTotal": 9, "podsRunning": 7, "podsSucceeded": null,
             "podsFailing": 2, "podsPending": 0,
-            "workloadsState": "stale", "workloadsTotal": 4, "workloadsDegraded": 1, "statefulsetsTotal": 6,
+            "workloadsState": "stale", "workloadsTotal": 4, "workloadsDegraded": 1, "statefulsetsTotal": 6, "statefulsetsDegraded": 2,
+            "daemonsetsTotal": 3, "daemonsetsDegraded": 0, "workloadsUnread": ["DaemonSets", "CronJobs"],
             "eventsState": "live", "warningEvents": [], "recentActivity": [],
             "incidentsUnread": ["Nodes"], "incidentCount": 1, "hygieneCount": 5,
             "topHygieneRules": [{ "ruleKey": "r", "title": "No memory limit", "count": 5 }],
@@ -1647,7 +1666,9 @@ mod tests {
             "Nodes: could not be read",
             "Pods: 9 (running 7, pending 0, failing 2, completed unknown)",
             "Deployments: 1 of 4 degraded (old, the latest read failed)",
-            "Number of other workloads, without their health: StatefulSets 6, DaemonSets unknown, CronJobs unknown",
+            "StatefulSets: 2 of 6 degraded",
+            "DaemonSets: 0 of 3 degraded (old, the latest read failed)",
+            "CronJobs: could not be read",
             "Incidents may be missing, because these could not be read: Nodes",
             "  - No memory limit (x5)",
         ] {
