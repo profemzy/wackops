@@ -669,10 +669,31 @@ describe('ready-made questions in the details panel', () => {
     await waitFor(() => expect(sendAiPrompt).toHaveBeenCalledTimes(1));
   });
 
-  it.each([false, true])('opens the container and run that a cited log line comes from (split view: %s)', async (split) => {
+  it.each([
+    ['Pod', false],
+    ['Pod', true],
+    ['Deployment', false],
+    ['Deployment', true],
+  ])('opens the container and run that a cited log line comes from (%s, split view: %s)', async (kind, split) => {
     const fetchPodLogs = vi.fn(async () => [{ seq: 7, timestamp: null, text: 'panic: no database' }]);
+    const isPod = kind === 'Pod';
+    const pod = isPod ? 'api-0' : 'api-7c9f-x';
     const two = detailOf('Pod', crashing.summary);
-    await setup(two, {
+    const ref = { ...two.summary.resourceRef, name: pod, uid: 'p' };
+    const shown = isPod ? two : detailOf(kind, { health: 'danger', statusLabel: 'Unavailable', replicasReady: 0 });
+    await setup(shown, {
+      getDependencyGraph: async () =>
+        ({
+          data: {
+            nodes: [{ ...ref, health: 'danger', statusLabel: 'Error' }],
+            edges: [{ id: 'o', sourceUid: 'p', targetUid: 'uid-1', edgeKind: 'ownerRef' }],
+            unread: [],
+          },
+        }) as never,
+      getResourceDetail: async (target) =>
+        ({
+          data: target.kind === 'Pod' ? { ...two, summary: { ...two.summary, resourceRef: { ...two.summary.resourceRef, ...target } } } : shown,
+        }) as never,
       fetchPodLogs,
       prepareAiPrompt: async (req) => manifestOf(req, 'allow'),
       sendAiPrompt: async (_id, onEvent) => {
@@ -702,15 +723,17 @@ describe('ready-made questions in the details panel', () => {
       stopLogStream: async () => {},
     }, undefined, split);
     if (split) ask('Split with Evidence');
-    fireEvent.click(await screen.findByRole('button', { name: /Why does it crash/ }));
-    const cited = ['ctx-1', 'shop', 'api-0', 'api', true, true, 200];
+    fireEvent.click(await screen.findByRole('button', { name: isPod ? /Why does it crash/ : /Why is it down/ }));
+    const cited = ['ctx-1', 'shop', pod, 'api', true, true, 200];
     fetchPodLogs.mockClear();
     fireEvent.click(await screen.findByRole('button', { name: 'Log L7' }));
     await waitFor(() => expect(fetchPodLogs).toHaveBeenLastCalledWith(...cited));
     if (!split) {
       expect(screen.getByRole('tab', { name: 'Logs' })).toHaveAttribute('aria-selected', 'true');
+      if (!isPod) expect(screen.getByText(/^Logs of Pod/)).toHaveTextContent(pod);
       return;
     }
+    if (!isPod) return;
     // The viewer stays open next to the answer. Another container there does not mislead the next jump.
     fireEvent.change(screen.getByLabelText('Container'), { target: { value: 'proxy' } });
     await waitFor(() => expect(fetchPodLogs).toHaveBeenLastCalledWith(...cited.with(3, 'proxy')));
@@ -1036,6 +1059,123 @@ describe('ready-made questions in the details panel', () => {
     const question = { taskKind: 'analyzeBlastRadius' as const, prompt: 'Who needs it?', neighbors: true };
     await buildResourceQuestion({ target, detail, generation: 1, question });
     expect(getDependencyGraph.mock.calls.map((call) => call[2])).toEqual(scope ? [scope] : []);
+  });
+
+  describe('logs for a question about a workload', () => {
+    const named = (detail: ResourceDetail, name: string): ResourceDetail => ({
+      ...detail,
+      summary: { ...detail.summary, resourceRef: { ...detail.summary.resourceRef, name, uid: name } },
+    });
+    const healthy = (name: string) => named(podOf('Running', [container()]), name);
+    const broken = named(crashing, 'api-broken');
+    const evicted = named(podOf('Failed', [], [condition('DisruptionTarget', 'True', 'EvictionByEvictionAPI')]), 'api-evicted');
+    const workload = detailOf('Deployment');
+    const typed = { taskKind: 'askQuestion' as const, prompt: 'Do its logs show a problem?' };
+
+    const ask = async (
+      pods: [ResourceDetail, string][],
+      { detail = workload, question = typed, unread = [], ...api }: Record<string, unknown> & {
+        detail?: ResourceDetail;
+        question?: Parameters<typeof buildResourceQuestion>[0]['question'];
+        unread?: DependencyGraph['unread'];
+      } = {},
+    ) => {
+      const target = detail.summary.resourceRef;
+      const nodes = [
+        { uid: target.uid, kind: target.kind, name: target.name, namespace: 'shop', health: 'healthy', statusLabel: 'Healthy' },
+        { uid: 'rs', kind: 'ReplicaSet', name: 'rs', namespace: 'shop', health: 'healthy', statusLabel: 'Healthy' },
+        { uid: 'stranger', kind: 'Pod', name: 'stranger', namespace: 'shop', health: 'danger', statusLabel: 'Error' },
+        ...pods.map(([pod, health]) => ({ ...pod.summary.resourceRef, health, statusLabel: pod.summary.statusLabel })),
+      ];
+      const owned = (sourceUid: string, targetUid: string) => ({ id: sourceUid, sourceUid, targetUid, edgeKind: 'ownerRef' });
+      const edges = [
+        owned('rs', target.uid),
+        ...pods.map(([pod]) => owned(pod.summary.resourceRef.uid, 'rs')),
+        { id: 's', sourceUid: 'stranger', targetUid: target.uid, edgeKind: 'serviceSelector' },
+      ];
+      const getDependencyGraph = vi.fn(async () => ({ data: { nodes, edges, unread } }));
+      const fetchPodLogs = vi.fn(async () => [{ seq: 1, timestamp: null, text: 'panic' }]);
+      setApiClientForTesting({
+        getDependencyGraph,
+        fetchPodLogs,
+        getResourceDetail: async ({ name }: ResourceRef) => {
+          const found = pods.find(([pod]) => pod.summary.resourceRef.name === name);
+          if (!found) throw new Error('not expected');
+          return { data: found[0] };
+        },
+        ...api,
+      } as unknown as WackOpsApi);
+      const { request, gaps } = await buildResourceQuestion({ target, detail, generation: 1, question });
+      const added = request.attachments.slice(3).map((a) => [a.kind, 'podName' in a ? a.podName : 'target' in a ? a.target.name : '']);
+      return { request, gaps, added, getDependencyGraph, fetchPodLogs };
+    };
+
+    it('takes the state, events and logs of the Pod that is worst off', async () => {
+      const { added, request, gaps, getDependencyGraph, fetchPodLogs } = await ask([
+        [healthy('api-1'), 'healthy'],
+        [broken, 'danger'],
+        [healthy('api-2'), 'healthy'],
+      ]);
+      expect(added).toEqual([
+        ['resourceSummary', 'api-broken'],
+        ['resourceEvents', 'api-broken'],
+        ['podLogs', 'api-broken'],
+      ]);
+      expect(request.attachments.at(-1)).toMatchObject({ container: 'api', previous: true, namespace: 'shop' });
+      expect(fetchPodLogs).toHaveBeenCalledTimes(1);
+      expect(getDependencyGraph).toHaveBeenCalledTimes(1);
+      expect(gaps).toEqual(['Only Pod api-broken was looked at closely, not the 2 others.']);
+      expect(request.userPrompt).toContain(gaps[0]);
+    });
+
+    it('takes another Pod if the worst one cannot have useful logs', async () => {
+      const { added, gaps } = await ask([
+        [evicted, 'danger'],
+        [healthy('api-1'), 'healthy'],
+      ]);
+      expect(added.at(-1)).toEqual(['podLogs', 'api-1']);
+      expect(gaps).toEqual(['Only Pod api-1 was looked at closely, not the other one.']);
+      expect((await ask([[healthy('api-1'), 'healthy']])).gaps).toEqual([]);
+    });
+
+    it('says why there are no logs', async () => {
+      expect(await ask([])).toMatchObject({ added: [], gaps: ['It has no Pods now, so there are no logs.'] });
+      const error = { code: 'FORBIDDEN', message: 'pods is forbidden' } as ErrorDetail;
+      expect(await ask([], { unread: [{ resource: 'Pods', error }] })).toMatchObject({
+        added: [],
+        gaps: ['Its Pods are not known, so their logs are missing. pods is forbidden'],
+      });
+      expect(await ask([[evicted, 'danger']])).toMatchObject({ added: [], gaps: ['No logs of its Pods were found.'] });
+      const fetchPodLogs = async () => {
+        throw new Error('no route');
+      };
+      const unreadable = await ask([[broken, 'danger']], { fetchPodLogs });
+      expect(unreadable.added.map(([kind]) => kind)).toEqual(['resourceSummary', 'resourceEvents']);
+      expect(unreadable.gaps).toEqual([
+        "Pod api-broken: The previous logs of container 'api' could not be read. no route",
+      ]);
+      const getDependencyGraph = async () => {
+        throw new Error('offline');
+      };
+      expect((await ask([], { getDependencyGraph })).gaps).toEqual(['The connected resources could not be read. offline']);
+    });
+
+    it('reads the map once for the connections and the logs, and nothing for questions about the YAML', async () => {
+      const both = await ask([[broken, 'danger']], { question: { ...typed, neighbors: true } });
+      expect(both.added.map(([kind]) => kind)).toEqual([
+        'topologyNeighborhood',
+        'resourceSummary',
+        'resourceEvents',
+        'podLogs',
+      ]);
+      expect(both.getDependencyGraph).toHaveBeenCalledTimes(1);
+      const explain = playbooksFor('Deployment', workload).templates.find((t) => t.id === 'explain')!;
+      const plain = await ask([[broken, 'danger']], { question: explain });
+      expect(plain.added).toEqual([]);
+      expect(plain.getDependencyGraph).not.toHaveBeenCalled();
+      const service = await ask([[broken, 'danger']], { detail: detailOf('Service') });
+      expect(service.added).toEqual([]);
+    });
   });
 
   it('checks the cluster with the logs of the most urgent crash only', async () => {

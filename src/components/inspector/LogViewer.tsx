@@ -92,7 +92,7 @@ interface LogViewerProps {
   generation: Generation;
   namespace: string;
   podName: string;
-  containers: ContainerSummary[];
+  containers: Pick<ContainerSummary, 'name' | 'state'>[];
   /** Which logs to show first, otherwise the current ones of the first container. */
   initialSource?: LogSource | null;
   highlightSeq?: number | null;
