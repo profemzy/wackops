@@ -306,8 +306,8 @@ mod tests {
     use tokio::net::TcpListener;
     use wackops_domain::{
         AiServiceCount, FindingCategory, FindingSeverity, GpuLive, GpuNode, GpuSharing, GpuSummary,
-        GpuTotals, GpuUnit, GpuWorkload, HealthStatus, IncidentFinding, StartStep, StartStepKind,
-        StartStepState, WaitingGpuPods,
+        GpuTotals, GpuUnit, GpuWorkload, HealthStatus, IncidentFinding, MutationKind,
+        MutationRequest, StartStep, StartStepKind, StartStepState, WaitingGpuPods,
     };
 
     /// An API server with these objects. Any other path is not found, except that `denied` ones
@@ -319,6 +319,9 @@ mod tests {
         services: Option<Vec<Value>>,
         ray_clusters: Option<Vec<Value>>,
         nim_services: Option<Vec<Value>>,
+        /// In the namespace `ai`.
+        deployments: Option<Vec<Value>>,
+        replica_sets: Option<Vec<Value>>,
         denied: Vec<&'static str>,
         /// What the exporter in each of these Pods answers. It never answers if this is empty.
         metrics: HashMap<&'static str, String>,
@@ -364,7 +367,32 @@ mod tests {
                     "NIMService",
                     &self.nim_services,
                 ),
+                ("apps", "v1", "deployments", "Deployment", &self.deployments),
+                (
+                    "apps",
+                    "v1",
+                    "replicasets",
+                    "ReplicaSet",
+                    &self.replica_sets,
+                ),
             ];
+            let mut api_groups: Vec<Value> = Vec::new();
+            for (group, version, plural, kind, items) in &custom {
+                let api = resource(group, version, plural, kind, "Namespaced");
+                let known = api_groups
+                    .iter_mut()
+                    .find(|g| g["metadata"]["name"] == *group);
+                match known {
+                    _ if items.is_none() => {}
+                    Some(known) => {
+                        let resources = known["versions"][0]["resources"].as_array_mut();
+                        resources.unwrap().push(api);
+                    }
+                    None => api_groups.push(json!({
+                        "metadata": { "name": group }, "versions": [{ "version": version, "resources": [api] }]
+                    })),
+                }
+            }
             let in_payments: Vec<Value> = self
                 .pods
                 .iter()
@@ -377,11 +405,7 @@ mod tests {
                     resource("", "v1", "nodes", "Node", "Cluster"),
                     resource("", "v1", "pods", "Pod", "Namespaced"),
                 ]}]})])),
-                ("/apis".into(), groups(custom.iter().filter(|(.., items)| items.is_some()).map(|(group, version, plural, kind, _)| json!({
-                    "metadata": { "name": group }, "versions": [{ "version": version, "resources": [
-                        resource(group, version, plural, kind, "Namespaced")
-                    ]}]
-                })).collect())),
+                ("/apis".into(), groups(api_groups)),
                 ("/api/v1/nodes".into(), list(&self.nodes)),
                 ("/api/v1/pods".into(), list(&self.pods)),
                 ("/api/v1/namespaces/payments/pods".into(), list(&in_payments)),
@@ -391,6 +415,18 @@ mod tests {
             for (group, version, plural, _, items) in &custom {
                 if let Some(items) = items {
                     answers.insert(format!("/apis/{group}/{version}/{plural}"), list(items));
+                }
+                if let Some(items) = items.as_ref().filter(|_| *group == "apps") {
+                    let path = format!("/apis/apps/v1/namespaces/ai/{plural}");
+                    for item in items {
+                        let name = item["metadata"]["name"].as_str().unwrap();
+                        answers.insert(format!("{path}/{name}"), item.clone());
+                    }
+                    answers.insert(path, list(items));
+                    let pods = self.pods.iter();
+                    let in_ai = pods.filter(|p| p["metadata"]["namespace"] == "ai").cloned();
+                    let in_ai: Vec<Value> = in_ai.collect();
+                    answers.insert("/api/v1/namespaces/ai/pods".into(), list(&in_ai));
                 }
             }
             for node in &self.nodes {
@@ -469,6 +505,12 @@ mod tests {
                     });
                     let mut rest = vec![0; length.unwrap_or(0).saturating_sub(body.len())];
                     let _ = socket.read_exact(&mut rest).await;
+                    // A dry run of a whole manifest answers with what it got
+                    let sent = [body.as_bytes(), rest.as_slice()].concat();
+                    let sent = serde_json::from_slice::<Value>(&sent).ok().filter(|sent| {
+                        head.starts_with("PATCH ")
+                            && sent.pointer("/spec/template/spec/containers").is_some()
+                    });
                     let mut path = request.split([' ', '?']).nth(1).unwrap_or("").to_string();
                     let target = request.split(' ').nth(1).unwrap_or("");
                     for query in ["app%3Dnvidia-dcgm-exporter", "dcgm-exporter%2C"] {
@@ -484,8 +526,8 @@ mod tests {
                     let refusal = |code: u16, reason: &str| json!({ "kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Failure", "code": code, "reason": reason, "message": reason });
                     let (status, body) = if denied.contains(&path.as_str()) {
                         ("403 Forbidden", refusal(403, "Forbidden"))
-                    } else if let Some(answer) = answers.get(&path) {
-                        ("200 OK", answer.clone())
+                    } else if let Some(answer) = sent.or_else(|| answers.get(&path).cloned()) {
+                        ("200 OK", answer)
                     } else {
                         ("404 Not Found", refusal(404, "NotFound"))
                     };
@@ -1951,6 +1993,86 @@ mod tests {
             assert_eq!(found.severity, FindingSeverity::Critical, "{found:?}");
             assert!(!found.guidance.contains("maxSurge"), "{found:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_preview_warns_if_a_restart_will_wait_for_a_gpu() {
+        let deployment = |container: Value| {
+            json!({
+                "apiVersion": "apps/v1", "kind": "Deployment",
+                "metadata": { "name": "chat", "namespace": "ai", "uid": "chat" },
+                "spec": { "replicas": 1, "template": { "spec": { "containers": [container] } } }
+            })
+        };
+        let warnings = async |kind: MutationKind, yaml: Option<Value>, denied| {
+            let metadata = |name: &str| json!({ "name": name, "namespace": "ai", "uid": name });
+            let mut set = metadata("rs-v1");
+            set["ownerReferences"] = json!([{
+                "apiVersion": "apps/v1", "kind": "Deployment", "controller": true, "name": "chat", "uid": "chat"
+            }]);
+            let mut pods = vec![of_deployment(
+                pod("ai", "chat-old", "gpu-1", gpus("1")),
+                "chat",
+                "v1",
+            )];
+            let mut cluster = gpu_cluster(Vec::new());
+            // Another namespace holds the GPU of the second node
+            cluster.nodes.push(node("gpu-2", gpus("1"), rtx_labels()));
+            pods.push(pod("payments", "fraud", "gpu-2", gpus("1")));
+            let Connected {
+                engine, context, ..
+            } = Cluster {
+                pods,
+                deployments: Some(vec![deployment(
+                    json!({ "name": "main", "image": "app:1" }),
+                )]),
+                replica_sets: Some(vec![json!({ "metadata": set, "spec": { "replicas": 1 } })]),
+                denied,
+                ..cluster
+            }
+            .connect()
+            .await;
+            let request = MutationRequest {
+                context_id: context.clone(),
+                target: ResourceRef {
+                    context_id: context,
+                    api_version: "apps/v1".into(),
+                    kind: "Deployment".into(),
+                    plural: "deployments".into(),
+                    namespace: Some("ai".into()),
+                    name: "chat".into(),
+                    uid: "chat".into(),
+                    resource_version: None,
+                },
+                mutation_kind: kind,
+                desired_replicas: Some(2),
+                yaml_content: yaml.map(|y| y.to_string()),
+                config_map_data: None,
+                target_revision: None,
+                preview_id: None,
+                ai_attribution: None,
+            };
+            let preview = engine.preview_action(request).await.unwrap();
+            let radius = engine.get_blast_radius(&preview.preview_id).await.unwrap();
+            radius.unwrap().warnings.join(" ")
+        };
+        let waits = warnings(MutationKind::Restart, None, vec![]).await;
+        assert!(waits.starts_with("The update will wait"), "{waits}");
+        let more = warnings(MutationKind::Scale, None, vec![]).await;
+        assert!(more.starts_with("The new Pod has to wait"), "{more}");
+        for path in ["/api/v1/nodes", "/api/v1/pods"] {
+            let unknown = warnings(MutationKind::Restart, None, vec![path]).await;
+            assert!(unknown.contains("It is unknown if"), "{path}: {unknown}");
+        }
+        let edited = async |container| {
+            warnings(MutationKind::ApplyYaml, Some(deployment(container)), vec![]).await
+        };
+        let image = edited(json!({ "name": "main", "image": "app:2" })).await;
+        assert!(image.starts_with("The update will wait"), "{image}");
+        // The new Pods can ask for fewer GPUs
+        let resources = json!({ "limits": { "cpu": "1" } });
+        let fewer = edited(json!({ "name": "main", "image": "app:2", "resources": resources }));
+        assert_eq!(fewer.await, "");
     }
 
     #[tokio::test]

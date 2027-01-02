@@ -38,20 +38,37 @@ export function BlastRadiusSection({ previewId }: { previewId: string }) {
   return (
     <section className="blast-radius" aria-labelledby="blast-radius-title">
       <h2 id="blast-radius-title">What else it affects</h2>
-      <p role="status" className="blast-radius-note">
-        {!shown && 'Checking...'}
-        {shown?.status === 'failed' && `Could not be checked: ${shown.error}`}
-        {shown?.status === 'ready' && shown.radius && summaryOf(shown.radius)}
-      </p>
+      <div role="status">
+        <p className="blast-radius-note">
+          {!shown && 'Checking...'}
+          {shown?.status === 'failed' && `Could not be checked: ${shown.error}`}
+          {shown?.status === 'ready' && shown.radius && summaryOf(shown.radius)}
+        </p>
+        {shown?.status === 'ready' && shown.radius && <Warnings of={shown.radius} />}
+      </div>
       {shown?.status === 'ready' && shown.radius && <Result key={previewId} radius={shown.radius} />}
     </section>
   );
 }
 
-function summaryOf({ facts, affected, unread, namespace }: BlastRadius): string {
+function Warnings({ of: { warnings } }: { of: BlastRadius }) {
+  if (warnings.length === 0) return null;
+  return (
+    <ul className="blast-radius-list" aria-label="Warnings">
+      {warnings.map((warning) => (
+        <li key={warning} className="loss">
+          <AlertTriangle size={14} role="img" aria-label="Warning" />
+          <span>{warning}</span>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function summaryOf({ facts, warnings, affected, unread, namespace }: BlastRadius): string {
   const where = namespace === null ? 'all namespaces' : `namespace ${namespace}`;
   const checked = `workloads, Services, routes and autoscalers in ${where}`;
-  const nothing = facts.length === 0 && affected.length === 0;
+  const nothing = facts.length === 0 && warnings.length === 0 && affected.length === 0;
   if (unread.length > 0) {
     const result = nothing ? 'Found nothing in what' : 'Checked only what';
     return `${result} WackOps could read in ${where}. Could not read ${unread.join(', ')}, so more objects may be affected.`;

@@ -109,6 +109,7 @@ struct CachedPreviewEntry {
     requires_typed_confirmation: bool,
     can_execute: bool,
     change: Option<wackops_graph::Change>,
+    keeps_gpus: bool,
     created_at: Instant,
 }
 
@@ -2306,6 +2307,7 @@ impl WackOpsEngine {
                 requires_typed_confirmation: preview.requires_typed_confirmation,
                 can_execute: preview.can_execute,
                 change: blast::change_of(req, preview),
+                keeps_gpus: blast::keeps_gpus(preview),
                 created_at: now,
             },
         );
