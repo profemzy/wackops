@@ -8,7 +8,7 @@ use wackops_domain::{
 };
 use wackops_graph::{
     DeviceGaps, PodsRead, add_devices, add_queues, add_scaling, build_gpu_overview, claims_gpus,
-    describe_gpu_node, describe_gpu_pod, offers_any_gpu, offers_gpus, uses_claims,
+    describe_gpu_node, describe_gpu_pod, hides_gpus, offers_any_gpu, offers_gpus, uses_claims,
     waits_for_devices,
 };
 use wackops_kube::KubeError;
@@ -306,6 +306,8 @@ impl WackOpsEngine {
         is_likely: bool,
     ) -> Devices {
         let has_claims = uses_claims(pods);
+        let hides_gpus = hides_gpus(nodes);
+        let is_likely = is_likely || hides_gpus;
         let (slices, slices_error) = match slices {
             Ok(slices) => (slices, None),
             Err(error) => (Vec::new(), Some(error)),
@@ -346,7 +348,7 @@ impl WackOpsEngine {
             None => devices.unread = failed,
             Some(error) => {
                 // A Pod that waits for another kind of GPU says nothing about the known ones
-                devices.gaps.slices = claims_gpus || !offers_any_gpu(nodes);
+                devices.gaps.slices = claims_gpus || hides_gpus || !offers_any_gpu(nodes);
                 devices.unread = vec![unread("ResourceSlices", Some(error))];
                 devices.unread.extend(failed);
             }
@@ -3669,6 +3671,9 @@ mod tests {
             cluster.pods.push(pod);
             let mut card = claim("card", devices, &["web"]);
             card["spec"]["devices"]["requests"][0]["exactly"]["deviceClassName"] = json!("dra.net");
+            if devices.is_empty() {
+                card["status"] = json!({});
+            }
             cluster.claims = Some(vec![card]);
             cluster.classes = Some(classes);
             cluster.overview()
@@ -3706,6 +3711,80 @@ mod tests {
             .unwrap();
         let expected = "could not read ResourceSlices";
         assert!(blocked.summary.contains(expected), "{}", blocked.summary);
+    }
+
+    /// The only GPU is in use, and one Pod waits for a partition that no node has.
+    fn full_with_other_waiting() -> Cluster {
+        let mut cluster = ordinary();
+        for field in ["capacity", "allocatable"] {
+            cluster.nodes[0]["status"][field]["nvidia.com/gpu"] = json!("1");
+        }
+        let mut pod = waiting_pod();
+        pod["spec"]["containers"][0]["resources"] =
+            json!({ "limits": { "nvidia.com/mig-2g.20gb": "1" } });
+        cluster.pods.push(pod);
+        cluster
+    }
+
+    #[tokio::test]
+    async fn a_pod_that_waits_for_another_kind_leaves_other_answers_exact() {
+        let warning = warnings_of_restart(full_with_other_waiting()).await;
+        assert!(warning.contains("has 1 x nvidia.com/gpu free"), "{warning}");
+        let mut cluster = full_with_other_waiting();
+        let mut second = waiting_pod();
+        second["metadata"]["name"] = json!("second");
+        second["metadata"]["uid"] = json!("pod-second");
+        cluster.pods.push(second);
+        let c = cluster.connect().await;
+        let all = NamespaceScope::AllNamespaces;
+        let report = c.engine.get_incidents(&c.context, c.generation, &all).await;
+        let findings = report.data.unwrap().findings;
+        let blocked = findings.iter().find(|f| f.target.name == "second").unwrap();
+        let expected = "No node that accepts Pods has";
+        assert!(blocked.summary.contains(expected), "{}", blocked.summary);
+    }
+
+    #[tokio::test]
+    async fn a_node_that_may_have_moved_to_dra_is_unknown_without_its_slices() {
+        let all = NamespaceScope::AllNamespaces;
+        // The kubelet still names the resource of the plugin that is gone
+        let mut moved = ordinary();
+        for field in ["capacity", "allocatable"] {
+            moved.nodes[0]["status"][field]["nvidia.com/gpu"] = json!("0");
+        }
+        moved.pods.clear();
+        // Another node never had a plugin, but has the label
+        let mut mixed = ordinary();
+        mixed.nodes.push(json!({
+            "metadata": { "name": "other", "uid": "other", "labels": { "nvidia.com/gpu.present": "true" } },
+            "status": { "capacity": { "cpu": "4" }, "allocatable": { "cpu": "4" }, "conditions": [{ "type": "Ready", "status": "True" }] }
+        }));
+        for cluster in [moved, mixed] {
+            let c = cluster.connect().await;
+            let overview = c.overview(&all).await;
+            assert!(overview.totals.is_none());
+            assert_eq!(overview.unread[0].resource, "ResourceSlices");
+            let report = c.engine.get_incidents(&c.context, c.generation, &all).await;
+            let findings = report.data.unwrap().findings;
+            let titles: Vec<_> = findings.iter().map(|f| f.title.as_str()).collect();
+            assert!(
+                !titles.iter().any(|t| t.contains("offers no GPUs")),
+                "{titles:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unread_claims_do_not_matter_if_dra_offers_no_gpus() {
+        let mut cluster = ordinary();
+        cluster.denied = vec![DRA_PATHS[1].0, DRA_PATHS[2].0];
+        cluster.slices = Some(Vec::new());
+        let mut pod = claim_pod("web", "card");
+        pod["spec"]["nodeName"] = json!("plugin");
+        cluster.pods.push(pod);
+        let overview = cluster.overview().await;
+        assert!(overview.unread.is_empty(), "{:?}", overview.unread);
+        assert_eq!(overview.totals.unwrap().requested, Some(1));
     }
 
     #[tokio::test]

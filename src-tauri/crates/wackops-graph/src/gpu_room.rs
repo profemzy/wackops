@@ -4,7 +4,7 @@ use crate::blast::plural;
 use crate::dra::{is_offered, kinds_that_hide_gpus};
 use crate::gpu::{Held, accepts_pods, active_pod, has_unknown_devices};
 use std::collections::HashSet;
-use wackops_domain::{GpuCounts, GpuFacts, ResourceSummary};
+use wackops_domain::{GpuCounts, GpuFacts, HeldDevice, ResourceSummary};
 
 /// The GPUs that new Pods need after a change. Pods are known by their uid.
 #[derive(Debug, Clone, PartialEq)]
@@ -240,8 +240,12 @@ impl Room {
             }
             // The numbers of the node do not include these
             let mut seen = HashSet::new();
+            let units = devices.as_ref().map(|d| &d.units);
+            let is_missing = |d: &&HeldDevice| {
+                d.is_gone && units.is_some_and(|units| units.contains_key(&d.resource))
+            };
             for (pod, facts) in &staying {
-                for device in facts.devices.iter().filter(|d| d.is_gone) {
+                for device in facts.devices.iter().filter(is_missing) {
                     if seen.insert((&pod.resource_ref.namespace, &device.claim, &device.name)) {
                         *free.entry(device.resource.clone()).or_default() += 1;
                     }

@@ -1,10 +1,10 @@
 //! Finds GPU problems that the general incident rules miss or cannot explain.
 
 use crate::container_state_field;
-use crate::dra::kinds_that_hide_gpus;
+use crate::dra::{is_offered, kinds_that_hide_gpus};
 use crate::gpu::{
     PodsRead, belongs_to, build_gpu_overview, has_unknown_devices, is_coming_up, is_failing,
-    is_ready, label, model_label,
+    is_marked, is_ready, label,
 };
 use crate::gpu_room::describe;
 use std::collections::{BTreeMap, HashMap};
@@ -173,8 +173,16 @@ impl Cluster<'_> {
                 "Restore the connection to the cluster, then analyze again.",
             );
         }
+        // If the nodes still count as known, other kinds of GPUs are what could not be read
+        let is_known = facts.claims.is_empty()
+            && !self.nodes.iter().any(has_unknown_devices)
+            && facts.requests.keys().all(|r| is_offered(self.nodes, r))
+            && self
+                .unread_devices
+                .iter()
+                .any(|kind| kind == "ResourceSlices");
         let kinds = kinds_that_hide_gpus(self.unread_devices).join(", ");
-        if !kinds.is_empty() {
+        if !kinds.is_empty() && !is_known {
             return Cause::new(
                 format!("WackOps could not read {kinds}, so it is not known if GPUs are free."),
                 read,
@@ -568,11 +576,9 @@ impl Cluster<'_> {
 
         let count = |counts: &GpuCounts| counts.values().sum::<i64>();
         let has_plugin = node.platform.iter().any(|p| p.role == "Device plugin");
-        let is_marked = label(object, "nvidia.com/gpu.present") == Some("true")
-            || model_label(object).is_some();
         // Kubernetes keeps the name of a resource with the number 0 after its plugin is gone.
         // Without that and a plugin, GPUs may be handed out in another way.
-        let should_offer = has_plugin || (is_marked && !capacity.is_empty());
+        let should_offer = has_plugin || (is_marked(object) && !capacity.is_empty());
         let is_new = object
             .age_seconds
             .is_some_and(|age| age < NODE_SETUP_SECONDS);

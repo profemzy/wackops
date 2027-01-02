@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use wackops_domain::{ContextId, GpuFacts, GpuNode, GpuOverview, ResourceSummary};
 use wackops_graph::{
     Change, DeviceGaps, PodsRead, Template, add_devices, add_gpu_incidents, build_gpu_overview,
-    gpu_need, gpu_summary, gpu_warning,
+    claims_gpus, gpu_need, gpu_summary, gpu_warning,
 };
 use wackops_kube::projection::project_dynamic_object;
 
@@ -503,7 +503,16 @@ fn absurd_numbers_do_not_overflow() {
 
 /// What the preview says if a Deployment without Pods starts one that asks for this.
 fn first_pod(limits: Value, pods: Vec<ResourceSummary>, objects: &[ResourceSummary]) -> String {
-    let (mut nodes, mut pods) = ([node(json!({}))], pods);
+    first_pod_on(node(json!({})), limits, pods, objects)
+}
+
+fn first_pod_on(
+    node: ResourceSummary,
+    limits: Value,
+    mut pods: Vec<ResourceSummary>,
+    objects: &[ResourceSummary],
+) -> String {
+    let mut nodes = [node];
     let spec = json!({ "containers": [{ "name": "main", "image": "app", "resources": { "limits": limits } }] });
     let data = json!({ "apiVersion": "apps/v1", "kind": "Deployment", "metadata": { "name": "api", "namespace": "ai", "uid": "api" }, "spec": { "replicas": 0, "template": { "spec": spec } } });
     let data = serde_json::from_value(data).unwrap();
@@ -550,6 +559,10 @@ fn a_gpu_that_is_gone_takes_no_other_one() {
     objects.push(claim("c", NVIDIA, &["gpu-9"], request(json!({}))));
     let pods = ["a", "b"].map(|name| pod(name, true, &["c"], json!({})));
     assert_eq!(first_pod(one_gpu(), pods.to_vec(), &objects), "");
+    // The number of a plugin does include it
+    let plugin = node(one_gpu());
+    let warning = first_pod_on(plugin, one_gpu(), pods.to_vec(), &objects);
+    assert!(warning.contains("has to wait"), "{warning}");
 }
 
 #[test]
@@ -595,4 +608,86 @@ fn a_driver_takes_over_from_a_plugin_that_stopped() {
     let objects = nvidia(vec![gpu(0), gpu(1)]);
     let shown = show_node(stopped, vec![], &objects, DeviceGaps::default());
     assert_eq!(shown.slots(), [("nvidia.com/gpu", 2, Some(0), Some(2))]);
+}
+
+/// A node whose device plugin stopped, with what the kubelet still reports.
+fn node_after_plugin(capacity: Value) -> ResourceSummary {
+    let mut stopped = node(capacity);
+    if let Some(GpuFacts::Node { allocatable, .. }) = &mut stopped.gpu {
+        allocatable.values_mut().for_each(|count| *count = 0);
+    }
+    stopped
+}
+
+#[test]
+fn pods_of_an_old_plugin_keep_their_gpus_after_a_move_to_dra() {
+    let mut objects = nvidia(vec![gpu(0), gpu(1), gpu(2)]);
+    objects.push(claim("c", NVIDIA, &["gpu-2"], request(json!({}))));
+    for left in ["0", "3"] {
+        let after = node_after_plugin(json!({ "nvidia.com/gpu": left }));
+        let pods = vec![
+            pod("old", true, &[], one_gpu()),
+            pod("new", true, &["c"], json!({})),
+        ];
+        let shown = show_node(after.clone(), pods.clone(), &objects, DeviceGaps::default());
+        assert_eq!(shown.slots(), [("nvidia.com/gpu", 3, Some(2), Some(1))]);
+
+        // The old Pod can be in a namespace that was not read
+        let mut nodes = [after];
+        let mut seen = pods[1..].to_vec();
+        add_devices(&mut nodes, &mut seen, &objects, DeviceGaps::default());
+        let overview = build_gpu_overview(Some(&nodes), PodsRead::Partial(&seen), &[], |_| true);
+        assert_eq!(overview.nodes[0].slots[0].requested, None);
+    }
+}
+
+#[test]
+fn partitions_of_an_old_plugin_are_not_missing_if_dra_offers_them() {
+    let mig = |i: usize| {
+        let attributes = json!({ "type": { "string": "mig" }, "profile": { "string": "1g.5gb" }, "parentUUID": { "string": "GPU-0" } });
+        json!({ "name": format!("mig-{i}"), "attributes": attributes })
+    };
+    let after = node_after_plugin(json!({ "nvidia.com/mig-1g.5gb": "2" }));
+    let objects = nvidia(vec![mig(0), mig(1)]);
+    let shown = show_node(after, vec![], &objects, DeviceGaps::default());
+    assert_eq!(
+        shown.slots(),
+        [("gpu.nvidia.com/mig-1g.5gb", 2, Some(0), Some(2))]
+    );
+    assert!(shown.incidents.is_empty(), "{:?}", shown.incidents);
+}
+
+#[test]
+fn claims_are_for_gpus_unless_they_surely_are_not() {
+    let network = || {
+        object(
+            "DeviceClass",
+            "net",
+            json!({ "spec": { "selectors": [{ "cel": { "expression": "device.driver == \"dra.net\"" } }] } }),
+        )
+    };
+    let asks =
+        |class: &str| json!([{ "name": "r", "exactly": { "deviceClassName": class, "count": 1 } }]);
+    let pending = |requests: Value| {
+        object(
+            "ResourceClaim",
+            "c",
+            json!({ "spec": { "devices": { "requests": requests } } }),
+        )
+    };
+    let pods = [pod("p", false, &["c"], json!({}))];
+    let found = |objects: &[ResourceSummary]| claims_gpus(&pods, objects);
+    assert!(!found(&[network(), pending(asks("net"))]));
+    let either = json!([{ "name": "r", "firstAvailable": [
+        { "name": "a", "deviceClassName": "net", "count": 1 },
+        { "name": "b", "deviceClassName": "gpu.nvidia.com", "count": 1 }
+    ] }]);
+    assert!(found(&[network(), pending(either)]));
+    let any = object("DeviceClass", "any", json!({ "spec": {} }));
+    assert!(found(&[any, pending(asks("any"))]));
+    assert!(found(&[network()]), "the claim is not in the list");
+    // It has a device, which is no GPU
+    let mut card = json!({ "spec": { "devices": { "requests": asks("net") } } });
+    card["status"] = json!({ "allocation": { "devices": { "results": [{ "driver": "dra.net", "pool": "n", "device": "eth1" }] } } });
+    assert!(!found(&[object("ResourceClaim", "c", card)]));
 }

@@ -282,6 +282,7 @@ fn describe_slots(slots: &GpuSlots, node: &GpuNode) -> String {
     let tainted: BTreeSet<_> = tainted.map(|d| &d.name).collect();
     let tainted = match tainted.len() {
         0 => String::new(),
+        1 => ", 1 of the held ones has a taint and goes to no new Pod".into(),
         count => format!(", {count} of the held ones have a taint and go to no new Pod"),
     };
     let unit = match slots.unit {
@@ -580,7 +581,7 @@ mod tests {
             &text,
             &[
                 "Dynamic Resource Allocation (DRA) gives Pods GPUs of this node through ResourceClaims",
-                "3 offered to Pods, 1 held by Pods, 2 free, 1 of the held ones have a taint and go to no new Pod, 1 more with a taint that keeps new Pods away",
+                "3 offered to Pods, 1 held by Pods, 2 free, 1 of the held ones has a taint and goes to no new Pod, 1 more with a taint that keeps new Pods away",
                 "1 x nvidia.com/gpu, Running, shared with 1 more through a ResourceClaim, 1 of its GPUs with a taint that keeps new Pods away",
             ],
         );

@@ -1,7 +1,7 @@
 //! Counts the GPUs that Dynamic Resource Allocation (DRA) hands out, and adds them to the Nodes and
 //! Pods in the same form as the ones of a device plugin.
 
-use crate::gpu::active_pod;
+use crate::gpu::{active_pod, is_marked};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use wackops_domain::{
     ClaimedDevice, Counters, Device, DeviceAsk, DeviceClaim, DeviceClass, DevicePick, DeviceSlice,
@@ -43,20 +43,28 @@ pub fn claims_gpus(pods: &[ResourceSummary], objects: &[ResourceSummary]) -> boo
                 claims.insert((&target.namespace, &target.name), claim);
             }
             facts if target.kind == "DeviceClass" => {
-                classes.insert(&target.name, facts.is_some());
+                let is_other = matches!(facts, Some(GpuFacts::OtherDeviceClass));
+                classes.insert(&target.name, !is_other);
             }
             _ => {}
         }
     }
     let is_for_gpus = |claim: &DeviceClaim| {
         // The condition of a class that is gone or could not be read is not known
-        let mut asks = claim.asks.iter();
-        !claim.devices.is_empty() || asks.any(|a| classes.get(&a.class).copied().unwrap_or(true))
+        let is_for_gpus = |class| classes.get(class).copied().unwrap_or(true);
+        let asks = claim.asks.iter();
+        let mut wanted = asks.flat_map(|a| a.other_classes.iter().chain([&a.class]));
+        // What an allocated claim has is known
+        !claim.devices.is_empty() || (!claim.is_allocated && wanted.any(is_for_gpus))
     };
     pods.iter().any(|pod| {
-        let used = active_pod(pod).into_iter().flat_map(|facts| &facts.claims);
-        let mut found = used.filter_map(|c| claims.get(&(&pod.resource_ref.namespace, &c.name)));
-        found.any(|claim| is_for_gpus(claim))
+        let namespace = &pod.resource_ref.namespace;
+        let mut used = active_pod(pod).into_iter().flat_map(|facts| &facts.claims);
+        used.any(|c| {
+            claims
+                .get(&(namespace, &c.name))
+                .is_none_or(|c| is_for_gpus(c))
+        })
     })
 }
 
@@ -69,6 +77,15 @@ pub fn waits_for_devices(nodes: &[ResourceSummary], pods: &[ResourceSummary]) ->
     wanted.any(|resource| !is_offered(nodes, resource))
 }
 
+/// Whether labels say that a Node has GPUs, but it reports none, as if DRA offers them.
+pub fn hides_gpus(nodes: &[ResourceSummary]) -> bool {
+    nodes.iter().any(|node| {
+        let reports_none =
+            matches!(&node.gpu, Some(GpuFacts::Node { capacity, .. }) if capacity.is_empty());
+        reports_none && is_marked(node)
+    })
+}
+
 /// Whether a Node itself reports this resource, as with a device plugin.
 pub fn is_offered(nodes: &[ResourceSummary], resource: &str) -> bool {
     nodes.iter().any(|node| {
@@ -78,7 +95,7 @@ pub fn is_offered(nodes: &[ResourceSummary], resource: &str) -> bool {
 
 pub fn offers_any_gpu(nodes: &[ResourceSummary]) -> bool {
     nodes.iter().any(
-        |node| matches!(&node.gpu, Some(GpuFacts::Node { capacity, .. }) if !capacity.is_empty()),
+        |node| matches!(&node.gpu, Some(GpuFacts::Node { capacity, .. }) if capacity.values().any(|count| *count > 0)),
     )
 }
 
@@ -127,6 +144,17 @@ pub fn add_devices(
         else {
             continue;
         };
+        found.replaced_plugin = inventory.replaces_plugin(&node.resource_ref.name, capacity);
+        if !found.has_plugin && !counts.is_empty() {
+            // The driver offers the same GPUs, maybe by other names
+            let is_old = |resource: &String| {
+                !offers(&plugin, resource)
+                    && inventory
+                        .replaces_plugin(&node.resource_ref.name, &[(resource.clone(), 0)].into())
+            };
+            capacity.retain(|resource, _| !is_old(resource));
+            allocatable.retain(|resource, _| !is_old(resource));
+        }
         for (resource, count) in counts {
             if !offers(&plugin, &resource) {
                 capacity.insert(resource.clone(), count.all);
@@ -148,15 +176,14 @@ fn offers(counts: &GpuCounts, resource: &str) -> bool {
 /// Whether the device plugin of the same vendor offers GPUs. It knows nothing of the driver, so
 /// both offer the same ones.
 fn has_plugin_of(driver: &str, plugin: &GpuCounts) -> bool {
-    plugin
-        .iter()
-        .filter(|(_, count)| **count > 0)
-        .any(|(r, _)| {
-            let vendor = r.split('/').next().unwrap_or_default();
-            driver
-                .strip_suffix(vendor)
-                .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
-        })
+    let mut offered = plugin.iter().filter(|(_, count)| **count > 0);
+    offered.any(|(resource, _)| is_of_vendor(driver, resource))
+}
+
+fn is_of_vendor(driver: &str, resource: &str) -> bool {
+    let vendor = resource.split('/').next().unwrap_or_default();
+    let rest = driver.strip_suffix(vendor);
+    rest.is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
 }
 
 /// How many of one resource a node has.
@@ -288,6 +315,13 @@ impl<'a> Inventory<'a> {
             })
     }
 
+    /// Whether a driver on the node is of the same vendor as one of these resources of a plugin.
+    fn replaces_plugin(&self, node: &str, resources: &GpuCounts) -> bool {
+        let devices = self.by_node.get(node).into_iter().flatten();
+        let mut drivers = devices.map(|(slice, _)| &slice.driver);
+        drivers.any(|driver| resources.keys().any(|r| is_of_vendor(driver, r)))
+    }
+
     fn describe_node(
         &self,
         node: &str,
@@ -348,6 +382,7 @@ impl<'a> Inventory<'a> {
         let devices = NodeDevices {
             is_unknown,
             has_plugin,
+            replaced_plugin: false,
             held: Some(counts.iter().map(|(r, c)| (r.clone(), c.held)).collect()),
             units,
             gpu_count: gpus.map(|gpus| gpus.len() as i64).filter(|n| *n > 0),

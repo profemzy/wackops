@@ -7,9 +7,7 @@ use wackops_domain::{
     Generation, MutationKind, MutationRequest, NamespaceScope, RequestState, ResourceRef,
     ResourceSummary, SimulatedChange,
 };
-use wackops_graph::{
-    Change, Template, blast_radius, gpu_need, gpu_warning, uses_devices, waits_for_devices,
-};
+use wackops_graph::{Change, Template, blast_radius, gpu_need, gpu_warning, uses_devices};
 use wackops_kube::client::list_dynamic_resources;
 
 /// API group, plural and shown name of what is read.
@@ -232,8 +230,7 @@ impl WackOpsEngine {
             let node_list = nodes.as_deref_mut().unwrap_or_default();
             let pod_list = pods.as_deref_mut().unwrap_or_default();
             let need = gpu_need(target, change, &all);
-            let is_likely = waits_for_devices(node_list, pod_list)
-                || need.is_some_and(|need| !need.is_offered_by(node_list));
+            let is_likely = need.is_some_and(|need| !need.is_offered_by(node_list));
             let devices = self
                 .read_devices(
                     context_id,

@@ -181,7 +181,9 @@ fn node_slots(node: &ResourceSummary, pods: PodsRead<'_>) -> Vec<GpuSlots> {
         let by_claims = count(devices.held.as_ref()?, resource);
         // Claims also show the GPUs of Pods that could not be read
         match devices.units.contains_key(resource) && !devices.has_plugin {
-            true => Some(by_claims),
+            // Nobody knows what Pods elsewhere still have from the plugin
+            true if devices.replaced_plugin && pods.all().is_none() => None,
+            true => Some(by_claims + count(&held.by_requests, resource)),
             false => pods.all().map(|_| {
                 count(&held.by_requests, resource) + by_claims.max(count(&held.by_claims, resource))
             }),
@@ -214,6 +216,11 @@ pub(crate) fn has_unknown_devices(node: &ResourceSummary) -> bool {
 
 pub(crate) fn label<'a>(node: &'a ResourceSummary, key: &str) -> Option<&'a str> {
     node.labels.get(key).map(String::as_str)
+}
+
+/// Whether labels say that the node has GPUs.
+pub(crate) fn is_marked(node: &ResourceSummary) -> bool {
+    label(node, "nvidia.com/gpu.present") == Some("true") || model_label(node).is_some()
 }
 
 pub(crate) fn model_label(node: &ResourceSummary) -> Option<&str> {

@@ -45,6 +45,8 @@ pub enum GpuFacts {
     DeviceSlice(DeviceSlice),
     DeviceClaim(DeviceClaim),
     DeviceClass(DeviceClass),
+    /// A DeviceClass that names the driver of other devices, such as network cards.
+    OtherDeviceClass,
     DeviceTaint(DeviceTaint),
 }
 
@@ -91,6 +93,7 @@ pub struct Device {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DeviceClaim {
+    pub is_allocated: bool,
     /// Empty until the scheduler picked the devices.
     pub devices: Vec<ClaimedDevice>,
     pub asks: Vec<DeviceAsk>,
@@ -109,6 +112,8 @@ pub struct ClaimedDevice {
 #[derive(Debug, Clone, PartialEq)]
 pub struct DeviceAsk {
     pub class: String,
+    /// The request can also be met from these.
+    pub other_classes: Vec<String>,
     pub count: i64,
     /// It has conditions of its own, next to the ones of its class.
     pub is_selective: bool,
@@ -147,6 +152,8 @@ pub struct NodeDevices {
     pub is_unknown: bool,
     /// A device plugin offers the same GPUs, so only the ones that claims hold are added.
     pub has_plugin: bool,
+    /// A device plugin offered them before. Pods that got one from it keep it, without a claim.
+    pub replaced_plugin: bool,
     /// How many of each resource claims hold. Pods can share a claim, so their requests can add up
     /// to more. `None` if the claims could not be read.
     pub held: Option<GpuCounts>,

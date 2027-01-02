@@ -28,7 +28,9 @@ pub(crate) fn device_object(kind: &str, data: &Value) -> (String, HealthStatus, 
     let facts = match kind {
         "ResourceSlice" => device_slice(data).map(GpuFacts::DeviceSlice),
         "ResourceClaim" => Some(GpuFacts::DeviceClaim(device_claim(data))),
-        "DeviceClass" => device_class(data).map(GpuFacts::DeviceClass),
+        "DeviceClass" => device_class(data)
+            .map(GpuFacts::DeviceClass)
+            .or_else(|| names_a_driver(data).then_some(GpuFacts::OtherDeviceClass)),
         "DeviceTaintRule" => device_taint(data).map(GpuFacts::DeviceTaint),
         _ => None,
     };
@@ -221,6 +223,11 @@ fn device_claim(data: &Value) -> DeviceClaim {
             let admin = choice.get("adminAccess") == Some(&Value::Bool(true));
             (!admin).then_some(DeviceAsk {
                 class: text(choice, "/deviceClassName")?,
+                other_classes: choices
+                    .iter()
+                    .skip(1)
+                    .filter_map(|c| text(c, "/deviceClassName"))
+                    .collect(),
                 count: choice.get("count").and_then(Value::as_i64).unwrap_or(1),
                 is_selective: has_constraints
                     || choices.len() > 1
@@ -232,18 +239,30 @@ fn device_claim(data: &Value) -> DeviceClaim {
         });
     let pods = items(data, "/status/reservedFor").iter();
     DeviceClaim {
+        is_allocated: data.pointer("/status/allocation").is_some(),
         devices: devices.collect(),
         asks: asks.collect(),
         pods: pods.filter_map(|p| text(p, "/uid")).collect(),
     }
 }
 
+fn conditions(class: &Value) -> Vec<&str> {
+    let selectors = items(class, "/spec/selectors").iter();
+    selectors
+        .filter_map(|selector| selector.pointer("/cel/expression")?.as_str())
+        .collect()
+}
+
+fn names_a_driver(class: &Value) -> bool {
+    conditions(class).iter().any(|condition| {
+        let compact: String = condition.split_whitespace().collect();
+        compact.replace('"', "'").contains("device.driver=='")
+    })
+}
+
 /// A class is a list of conditions, and the ones for GPUs name their driver.
 fn device_class(data: &Value) -> Option<DeviceClass> {
-    let conditions: Vec<&str> = items(data, "/spec/selectors")
-        .iter()
-        .filter_map(|selector| selector.pointer("/cel/expression")?.as_str())
-        .collect();
+    let conditions = conditions(data);
     let driver = conditions.iter().find_map(|condition| {
         let mut quoted = condition.split(['\'', '"']).skip(1).step_by(2);
         quoted.find(|name| is_gpu_driver(name)).map(String::from)

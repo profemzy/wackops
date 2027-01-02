@@ -5,7 +5,7 @@ mod gpu_incidents;
 mod gpu_room;
 pub use blast::{Change, Template, blast_radius, gpu_need, uses_devices};
 pub use dra::{
-    DeviceGaps, add_devices, claims_gpus, offers_any_gpu, offers_gpus, uses_claims,
+    DeviceGaps, add_devices, claims_gpus, hides_gpus, offers_any_gpu, offers_gpus, uses_claims,
     waits_for_devices,
 };
 pub use gpu::{
