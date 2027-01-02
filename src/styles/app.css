@@ -2021,6 +2021,11 @@ textarea {
   color: var(--wackops-ink-muted);
 }
 
+.gpu-cell-owner svg {
+  margin-right: 4px;
+  vertical-align: -1px;
+}
+
 .gpu-cell-sub.wrap {
   display: -webkit-box;
   -webkit-box-orient: vertical;

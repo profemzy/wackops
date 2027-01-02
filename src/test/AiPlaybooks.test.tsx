@@ -10,6 +10,10 @@ import type {
   ContainerSummary,
   DependencyGraph,
   ErrorDetail,
+  GpuDetails,
+  GpuLive,
+  GpuOverview,
+  GpuPodDetails,
   HomeOverview,
   IncidentFinding,
   IncidentReport,
@@ -19,7 +23,9 @@ import type {
   ResourceDetail,
   ResourceRef,
   ResourceSummary,
+  UnreadSource,
 } from '@/types/ipc';
+import { answer, forbidden, gpuNode, gpuPod } from './gpuFixtures';
 
 const container = (over: Partial<ContainerSummary> = {}): ContainerSummary => ({
   name: 'api',
@@ -1095,6 +1101,114 @@ describe('ready-made questions in the details panel', () => {
     const uncounted = await check(found);
     expect(uncounted.request.attachments.map((a) => a.kind)).toEqual(['incidents', 'podLogs']);
     expect(uncounted.gaps).toEqual(['The counts of nodes, Pods and workloads could not be read. no counts']);
+  });
+
+  it('adds what is known about the GPUs, and all of them for a Pod that waits for one', async () => {
+    const node = gpuNode({ pods: [gpuPod('other')] });
+    const ownNode = { ...node, pods: [] };
+    const nobody = { node: null, pod: null, unread: [] as UnreadSource[] };
+    const gpuOf = (gpus: number): GpuPodDetails => ({
+      pod: gpuPod('api-0', { gpus }),
+      server: 'vLLM',
+      runtimeClass: null,
+      start: [],
+    });
+    const live: GpuLive = { enabled: true, nodes: [] };
+    let details: GpuDetails = { ...nobody, node: ownNode, pod: gpuOf(1) };
+    const getGpuDetails = vi.fn(async (target: ResourceRef) =>
+      answer('ctx-1', 1, target.kind === 'Node' ? { ...nobody, node } : details),
+    );
+    const getGpuLive = vi.fn(async () => answer('ctx-1', 1, live));
+    const unread = [{ resource: 'Pods in other namespaces', error: forbidden }];
+    let podsComplete = true;
+    const totals = { allocatable: 8, requested: 8, largestFree: 0, freeShares: 0 };
+    const getGpuOverview = vi.fn(async () => answer('ctx-1', 1, { nodes: [node, node], totals, waiting: [gpuPod('api-0')], podsComplete, unread } as unknown as GpuOverview));
+    const api = { getGpuDetails, getGpuLive, getGpuOverview } as unknown as WackOpsApi;
+    setApiClientForTesting(api);
+    const ask = async (detail: ResourceDetail) => {
+      const { request, gaps } = await buildResourceQuestion({
+        target: detail.summary.resourceRef,
+        detail,
+        generation: 1,
+        question: { taskKind: 'askQuestion', prompt: 'Why?', withoutLogs: true },
+      });
+      return { gpu: request.attachments.find((a) => a.kind === 'gpu'), prompt: request.userPrompt, gaps };
+    };
+    const gpuPodDetail = { ...detailOf('Pod'), usesGpu: true };
+
+    expect((await ask(detailOf('Pod'))).gpu).toBeUndefined();
+    expect(getGpuDetails).not.toHaveBeenCalled();
+    expect(await ask(gpuPodDetail)).toEqual({
+      gpu: { kind: 'gpu', pod: details.pod, nodes: [node], cluster: null, live },
+      prompt: 'Why?',
+      gaps: [],
+    });
+    expect(getGpuLive).toHaveBeenCalledWith('ctx-1', 1, 'gpu-1');
+    expect(getGpuOverview).not.toHaveBeenCalled();
+
+    // It waits for a GPU, so who holds them matters
+    details = { ...nobody, pod: gpuOf(1) };
+    const waiting = await ask(gpuPodDetail);
+    expect(waiting.gpu).toMatchObject({ nodes: [node, node], cluster: { totals, waiting: 1 }, live: null });
+    expect(getGpuOverview).toHaveBeenCalledWith('ctx-1', 1, { kind: 'allNamespaces' });
+    podsComplete = false;
+    expect((await ask(gpuPodDetail)).gpu).toMatchObject({ cluster: { totals, waiting: null } });
+    getGpuOverview.mockClear();
+    expect(waiting.prompt).toContain('Pods in other namespaces could not be read.');
+
+    // An AI server without a GPU waits for nothing, and a node that could not be read is no reason to read all
+    details = { ...nobody, pod: gpuOf(0) };
+    expect((await ask(gpuPodDetail)).gpu).toMatchObject({ nodes: [], pod: details.pod });
+    details = { ...nobody, pod: gpuOf(1), unread: [{ resource: 'Node gpu-1', error: forbidden }] };
+    expect((await ask(gpuPodDetail)).gaps).toEqual([`Node gpu-1 could not be read. ${forbidden.message}`]);
+    expect(getGpuOverview).not.toHaveBeenCalled();
+
+    // What fails is said, and the rest is sent
+    details = { ...nobody, node, pod: null };
+    getGpuLive.mockRejectedValueOnce(new Error('no answer'));
+    const partly = await ask({ ...detailOf('Node'), usesGpu: true });
+    expect(partly.gpu).toEqual({ kind: 'gpu', pod: null, nodes: [node], cluster: null, live: null });
+    expect(partly.gaps).toEqual(['The live GPU data could not be read. no answer']);
+    const error = { ...forbidden, message: 'It needs "get" on "pods/proxy".' };
+    const silent = { enabled: true, nodes: [{ node: 'gpu-1', exporter: 'gpu/dcgm', gpus: [], error }] };
+    getGpuLive.mockResolvedValueOnce(answer('ctx-1', 1, silent));
+    const unmeasured = await ask({ ...detailOf('Node'), usesGpu: true });
+    expect(unmeasured.gpu).toMatchObject({ live: silent });
+    expect(unmeasured.gaps).toEqual([`The live GPU data of node gpu-1 could not be read. ${error.message}`]);
+    expect(unmeasured.prompt).toContain('The live GPU data of node gpu-1 could not be read.');
+    // An old answer that comes with an error is not live
+    getGpuLive.mockResolvedValueOnce(answer('ctx-1', 1, live, 'stale'));
+    expect((await ask({ ...detailOf('Node'), usesGpu: true })).gpu).toMatchObject({ live: null });
+
+    // Without the other Pods on the node, what the Pod itself says still counts
+    details = { ...nobody, node: ownNode, pod: gpuOf(1) };
+    getGpuDetails.mockResolvedValueOnce(answer('ctx-1', 1, details)).mockRejectedValueOnce(new Error('too slow'));
+    const alone = await ask(gpuPodDetail);
+    expect(alone.gpu).toMatchObject({ nodes: [ownNode] });
+    expect(alone.gaps).toEqual(['The other GPU Pods on the node could not be read. too slow']);
+    getGpuDetails
+      .mockResolvedValueOnce(answer('ctx-1', 1, details))
+      .mockResolvedValueOnce(answer('ctx-1', 1, { ...nobody, node, unread }));
+    expect((await ask(gpuPodDetail)).gaps).toEqual([`Pods in other namespaces could not be read. ${forbidden.message}`]);
+
+    details = { ...nobody, pod: gpuOf(1) };
+    getGpuOverview.mockRejectedValueOnce(new Error('too slow'));
+    const unplaced = await ask(gpuPodDetail);
+    expect(unplaced.gpu).toMatchObject({ nodes: [], cluster: null });
+    expect(unplaced.gaps).toEqual(['The GPU nodes could not be read. too slow']);
+
+    // It ended while the question was prepared
+    details = nobody;
+    expect(await ask(gpuPodDetail)).toMatchObject({
+      gpu: undefined,
+      gaps: ['This resource has no GPU data any more.'],
+    });
+    getGpuDetails.mockRejectedValueOnce(new Error('offline'));
+    const nothing = await ask(gpuPodDetail);
+    expect([nothing.gpu, nothing.gaps]).toEqual([undefined, ['The GPU details could not be read. offline']]);
+
+    expect(playbooksFor('Pod', gpuPodDetail).templates[0]!.label).toBe('Check the GPU use');
+    expect(playbooksFor('Pod', detailOf('Pod')).templates.map((t) => t.id)).not.toContain('gpu');
   });
 
   it('does not ask for a resource that was left while its logs were read', async () => {

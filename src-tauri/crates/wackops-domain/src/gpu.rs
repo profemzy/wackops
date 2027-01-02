@@ -1,6 +1,6 @@
 //! GPUs, what holds them and the AI services on them, as far as Kubernetes itself reports it.
 
-use crate::{ErrorDetail, HealthStatus, ResourceRef, UnreadSource};
+use crate::{ErrorDetail, GitOpsOwner, HealthStatus, ResourceRef, UnreadSource};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -165,6 +165,16 @@ pub struct GpuTotals {
     pub free_shares: Option<i64>,
 }
 
+/// What a Pod that waits for a GPU competes for.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GpuClusterUse {
+    /// `None` if the nodes could not be read.
+    pub totals: Option<GpuTotals>,
+    /// Pods without a node that ask for GPUs. `None` if not all Pods could be read.
+    pub waiting: Option<usize>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkloadPods {
@@ -186,6 +196,7 @@ pub struct GpuWorkload {
     pub status_label: String,
     pub server: Option<String>,
     pub load_failure: Option<String>,
+    pub gitops_owner: Option<GitOpsOwner>,
     /// `None` if the Pods could not be read.
     pub pods: Option<WorkloadPods>,
 }

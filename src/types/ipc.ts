@@ -618,6 +618,13 @@ export interface StartStep {
   exitCode: number | null;
 }
 
+/** What a Pod that waits for a GPU competes for. */
+export interface GpuClusterUse {
+  totals: GpuTotals | null;
+  /** Pods without a node that ask for GPUs. `null` if not all Pods could be read. */
+  waiting: number | null;
+}
+
 export interface WorkloadPods {
   total: number;
   ready: number;
@@ -634,6 +641,7 @@ export interface GpuWorkload {
   statusLabel: string;
   server: string | null;
   loadFailure: string | null;
+  gitopsOwner: GitOpsOwner | null;
   /** `null` if the Pods could not be read. */
   pods: WorkloadPods | null;
 }
@@ -1032,6 +1040,7 @@ export type AiAttachmentSpec =
       diff: HelmRevisionDiff;
     }
   | { kind: 'clusterOverview'; scope: NamespaceScope; overview: HomeOverview }
+  | { kind: 'gpu'; pod: GpuPodDetails | null; nodes: GpuNode[]; cluster: GpuClusterUse | null; live: GpuLive | null }
   | { kind: 'conversation'; turns: AiConversationTurn[] };
 
 /** A question of the user with the answer of the AI. */

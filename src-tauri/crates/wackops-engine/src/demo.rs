@@ -961,10 +961,13 @@ fn gpu_resources(ctx_id: &ContextId, now: DateTime<Utc>) -> Vec<ResourceSummary>
                 "startedAt": ago(start), "finishedAt": ago(end) } } })
     };
     let service = |name: &str, ready: &str| {
+        let mut metadata = meta(name, json!({}));
+        metadata["annotations"] = json!({ "argocd.argoproj.io/tracking-id":
+            format!("ai-models:serving.kserve.io/InferenceService:ai-serving/{name}") });
         (
             "InferenceService",
             json!({
-                "metadata": meta(name, json!({})),
+                "metadata": metadata,
                 "status": { "conditions": [{ "type": "Ready", "status": ready }] }
             }),
         )

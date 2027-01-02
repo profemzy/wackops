@@ -334,6 +334,13 @@ const EXPLAIN: AiPlaybook = {
   withoutLogs: true,
 };
 
+const GPU: AiPlaybook = {
+  id: 'gpu',
+  label: 'Check the GPU use',
+  taskKind: 'askQuestion',
+  prompt: 'Check how this uses GPUs: memory, load, sharing, placement and driver. For an AI server, also check how it started and whether its settings fit the GPU. Say what is at risk, what is wasted and the best change. Name conclusions that need live readings if there are none.',
+};
+
 /** Questions that fit every resource of this kind. */
 function templatesFor(kind: string): AiPlaybook[] {
   switch (kind) {
@@ -375,7 +382,7 @@ export interface PlaybookChoice {
 }
 
 export function playbooksFor(kind: string, detail: ResourceDetail | null): PlaybookChoice {
-  return { suggested: detail && suggestedPlaybook(detail), templates: templatesFor(kind) };
+  return { suggested: detail && suggestedPlaybook(detail), templates: [...(detail?.usesGpu ? [GPU] : []), ...templatesFor(kind)] };
 }
 
 /** What an answer about this resource needs in its current state, whatever the question is. */

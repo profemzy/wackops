@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Boxes, CircleDashed, Cpu, Hourglass, MemoryStick, RefreshCw, Rocket } from 'lucide-react';
+import { Boxes, CircleDashed, Cpu, GitBranch, Hourglass, MemoryStick, RefreshCw, Rocket } from 'lucide-react';
 import { getApi } from '@/api/client';
 import { DataTable, type ColumnDef } from '@/components/DataTable';
 import { LiveGpus, LiveSwitch } from '@/components/GpuLiveData';
@@ -29,7 +29,7 @@ import type {
   RequestState,
   ResourceRef,
 } from '@/types/ipc';
-import { allowsNumericCount, scopeLabel } from '@/types/ipc';
+import { allowsNumericCount, gitOpsDriftWarning, gitOpsOwnerName, scopeLabel } from '@/types/ipc';
 
 interface GpuAiViewProps {
   context: ContextInfo | null;
@@ -119,6 +119,16 @@ const WORKLOAD_COLUMNS: ColumnDef<GpuWorkload>[] = [
         <div className="gpu-cell-sub">
           {[w.target.kind, w.server, w.target.namespace].filter(Boolean).join(' · ')}
         </div>
+        {w.gitopsOwner && (
+          <div
+            className="gpu-cell-sub gpu-cell-owner"
+            title={`Managed by ${gitOpsOwnerName(w.gitopsOwner)}. ${gitOpsDriftWarning(w.gitopsOwner)}`}
+          >
+            <GitBranch size={11} aria-hidden="true" />
+            <span className="visually-hidden">Managed by </span>
+            {gitOpsOwnerName(w.gitopsOwner)}
+          </div>
+        )}
       </>
     ),
   },

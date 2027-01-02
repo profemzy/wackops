@@ -681,6 +681,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn names_the_gitops_owner_of_each_workload() {
+        let managed = |mut object: Value, id: &str| {
+            object["metadata"]["annotations"] = json!({ "argocd.argoproj.io/tracking-id": id });
+            object
+        };
+        let chat = managed(
+            service("chat", json!({})),
+            "models:serving.kserve.io/InferenceService:ai/chat",
+        );
+        let notebook = managed(
+            pod("ai", "notebook-0", "gpu-1", gpus("1")),
+            "lab:apps/StatefulSet:ai/notebook",
+        );
+        let connected = Cluster {
+            services: Some(vec![chat, service("by-hand", json!({}))]),
+            ..gpu_cluster(vec![notebook])
+        }
+        .connect()
+        .await;
+        let overview = connected.overview(&NamespaceScope::AllNamespaces).await;
+        let owner = |name| {
+            let owner = workload(&overview, name).gitops_owner.clone()?;
+            Some((owner.tool, owner.app?, owner.created_from))
+        };
+        let argo = |app: &str, from: Option<&str>| {
+            Some((
+                "Argo CD".to_string(),
+                app.to_string(),
+                from.map(String::from),
+            ))
+        };
+        assert_eq!(owner("chat"), argo("models", None));
+        let source = Some("StatefulSet ai/notebook");
+        assert_eq!(owner("notebook-0"), argo("lab", source));
+        assert_eq!(owner("by-hand"), None);
+    }
+
+    #[tokio::test]
     async fn shows_who_holds_the_gpu_and_how_the_model_started() {
         let mut gateway = pod("gateway", "litellm-0", "cpu-1", json!({}));
         gateway["spec"]["containers"][0]["image"] =
